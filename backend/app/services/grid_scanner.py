@@ -4,10 +4,24 @@ import pandas as pd
 import numpy as np
 import time
 import threading
+import logging
+import re
+import requests
+from concurrent.futures import ThreadPoolExecutor
 from tenacity import retry, stop_after_attempt, wait_exponential, retry_if_exception_type
+
+logger = logging.getLogger(__name__)
 
 
 class GridScanner:
+    # 入选门槛：24h 成交额排名 与 市值排名 都必须 <= 该值
+    VOLUME_TOP_N = 200
+    MARKET_CAP_TOP_N = 200
+    # OHLCV 抓取并发数（ccxt enableRateLimit 负责限频兜底）
+    SCAN_WORKERS = 6
+    # 市值排名缓存时长（秒）
+    MCAP_CACHE_TTL = 3600
+
     def __init__(self):
         self.exchange = ccxt.binance({
             'enableRateLimit': True,
@@ -17,14 +31,7 @@ class GridScanner:
         self.limit = 90
         self._cache_lock = threading.Lock()
         self._range_cache = {}
-        # 股指代币、ETF、股票代币黑名单（只交易传统加密货币）
-        self._stock_blacklist = {
-            'AAOI', 'TQQQ', 'SQQQ', 'SOXS', 'KORU', 'SPY', 'QQQ', 'NVDA',
-            'TSLA', 'AAPL', 'MSFT', 'SKHYNIX', 'AMD', 'INTC', 'GOOGL',
-            'META', 'AMZN', 'NFLX', 'COIN', 'MSTR', 'BABA', 'JD',
-            'PDD', 'BIDU', 'NIO', 'XPEV', 'LI', 'BTCC', 'ETHU',
-            'SOLV', 'BCHN'
-        }
+        self._mcap_cache = {'ts': 0.0, 'ranks': None}
 
     def _calculate_hurst(self, price_series):
         try:
@@ -60,68 +67,409 @@ class GridScanner:
         except Exception:
             return 50.0
 
+    # ============================================================
+    # 大趋势三档判定 / 区间相对位置 / 极端行情 / 资金费率
+    # ============================================================
+
+    def _classify_regime(self, df, adx):
+        """
+        大趋势三档：'up' / 'range' / 'down'
+        判据（全部满足才判趋势，避免把回调/横盘误判成单边）：
+          1) EMA20/EMA50 排列：上行要求 EMA20 > EMA50（多头排列），下行反之；
+          2) EMA50 斜率 >= 0.6% / 10 根（4h 上原 0.3 过于敏感），且
+             ADX>=22 或 |斜率|>=0.8 提供趋势强度确认；
+          3) 收盘价在 EMA50 同侧；
+          4) 回撤/反弹过滤：价格距近 30 根高/低点回撤 <=6%，
+             且距 EMA20 偏离 <=2%（偏离过大视为回调/中继，归为震荡）；
+          5) 路径效率 ER<0.25（近 30 根净位移/路径总长过低）视为横盘拉锯，归为震荡。
+        """
+        try:
+            close = df['close']
+            ema_fast = close.ewm(span=20, adjust=False).mean()
+            ema_slow = close.ewm(span=50, adjust=False).mean()
+            lookback = min(10, len(ema_slow) - 1)
+            slope_pct = (ema_slow.iloc[-1] / ema_slow.iloc[-1 - lookback] - 1.0) * 100.0
+            price_vs_slow_pct = (close.iloc[-1] / ema_slow.iloc[-1] - 1.0) * 100.0
+            price_vs_fast_pct = (close.iloc[-1] / ema_fast.iloc[-1] - 1.0) * 100.0
+
+            ema_align_up = ema_fast.iloc[-1] > ema_slow.iloc[-1]
+            ema_align_down = ema_fast.iloc[-1] < ema_slow.iloc[-1]
+
+            # 近 30 根（约 5 天）的极值回撤/反弹幅度
+            seg = df.tail(30)
+            high30 = float(seg['high'].max())
+            low30 = float(seg['low'].min())
+            last_close = float(close.iloc[-1])
+            drawdown_pct = (high30 - last_close) / high30 * 100.0 if high30 > 0 else 100.0
+            rebound_pct = (last_close - low30) / low30 * 100.0 if low30 > 0 else 100.0
+
+            # 路径效率（Kaufman ER）：净位移 / 路径总长，过滤中继横盘/来回拉锯
+            seg_c = close.tail(31)
+            path = float(seg_c.diff().abs().sum())
+            er = abs(float(seg_c.iloc[-1]) - float(seg_c.iloc[0])) / path if path > 0 else 0.0
+            if er < 0.25:
+                return 'range', round(slope_pct, 3)
+
+            trend_confirmed = (adx >= 22.0) or (abs(slope_pct) >= 0.8)
+            if not trend_confirmed:
+                return 'range', round(slope_pct, 3)
+
+            if (ema_align_up and slope_pct >= 0.6
+                    and price_vs_slow_pct > 0
+                    and drawdown_pct <= 6.0
+                    and price_vs_fast_pct > -2.0):
+                return 'up', round(slope_pct, 3)
+            if (ema_align_down and slope_pct <= -0.6
+                    and price_vs_slow_pct < 0
+                    and rebound_pct <= 6.0
+                    and price_vs_fast_pct < 2.0):
+                return 'down', round(slope_pct, 3)
+            return 'range', round(slope_pct, 3)
+        except Exception:
+            return 'range', 0.0
+
+    def _range_position(self, df, n=24):
+        """小周期相对位置：收盘价在近 n 根 K 线高低区间中的百分比 (0~1)"""
+        try:
+            seg = df.tail(n)
+            hi = float(seg['high'].max())
+            lo = float(seg['low'].min())
+            if hi <= lo:
+                return 0.5
+            pos = (float(df['close'].iloc[-1]) - lo) / (hi - lo)
+            return round(min(1.0, max(0.0, pos)), 3)
+        except Exception:
+            return 0.5
+
+    def _extreme_move_metrics(self, df, n=6):
+        """
+        近 n 根 K 线（约 1 天）的极端行情指标：
+        - max_bar_range_pct: 单根 K 线振幅最大值 %
+        - max_bar_ret_pct:   单根 K 线涨跌幅绝对值最大 %
+        - cum_ret_pct:       n 根累计涨跌幅绝对值 %
+        """
+        try:
+            tail = df.tail(n)
+            closes = tail['close']
+            bar_range = ((tail['high'] - tail['low']) / closes * 100.0).max()
+            bar_ret = closes.pct_change().abs().max() * 100.0
+            cum_ret = abs(float(closes.iloc[-1]) / float(closes.iloc[0]) - 1.0) * 100.0 if len(closes) > 1 else 0.0
+            return float(bar_range), float(bar_ret), float(cum_ret)
+        except Exception:
+            return 0.0, 0.0, 0.0
+
+    def _fetch_funding_rates(self):
+        """一次性拉取全市场资金费率 {symbol: fundingRate(小数, 如0.0001=0.01%)}，失败返回空"""
+        try:
+            data = self.exchange.fetch_funding_rates()
+            out = {}
+            for sym, info in (data or {}).items():
+                if not isinstance(info, dict):
+                    continue
+                fr = info.get('fundingRate')
+                if fr is None:
+                    continue
+                try:
+                    out[sym] = float(fr)
+                except Exception:
+                    continue
+            return out
+        except Exception:
+            return {}
+
+    @staticmethod
+    def _coingecko_symbols(base):
+        """
+        币安 base -> CoinGecko symbol 候选列表。
+        处理 1000PEPE/1MBABYDOGE 这类倍数前缀币对。
+        """
+        base = str(base or '').upper()
+        candidates = [base]
+        stripped = re.sub(r'^(\d+M|1000)', '', base)
+        if stripped and stripped != base:
+            candidates.append(stripped)
+        return candidates
+
+    def _fetch_market_cap_ranks(self):
+        """
+        拉取 CoinGecko 市值排名 {SYMBOL: rank(1~250)}，缓存 1 小时。
+        失败返回 None（调用方降级为仅成交量过滤）。
+        """
+        now = time.time()
+        with self._cache_lock:
+            if self._mcap_cache['ranks'] is not None and now - self._mcap_cache['ts'] < self.MCAP_CACHE_TTL:
+                return self._mcap_cache['ranks']
+
+        try:
+            resp = requests.get(
+                'https://api.coingecko.com/api/v3/coins/markets',
+                params={
+                    'vs_currency': 'usd',
+                    'order': 'market_cap_desc',
+                    'per_page': 250,
+                    'page': 1,
+                    'sparkline': 'false',
+                },
+                timeout=15,
+            )
+            resp.raise_for_status()
+            coins = resp.json()
+            ranks = {}
+            for idx, coin in enumerate(coins, start=1):
+                sym = str(coin.get('symbol') or '').upper()
+                if sym and sym not in ranks:
+                    ranks[sym] = idx
+            with self._cache_lock:
+                self._mcap_cache = {'ts': now, 'ranks': ranks}
+            logger.info(f"[GridScanner] 市值排名已更新 | 共 {len(ranks)} 个币种")
+            return ranks
+        except Exception as e:
+            logger.warning(f"[GridScanner] 市值排名拉取失败（降级为仅成交量过滤）: {e}")
+            return None
+
+    def _market_cap_rank(self, symbol, mcap_ranks):
+        """币安 symbol -> 市值排名；查不到返回 None"""
+        base = str(symbol).split('/')[0].split(':')[0]
+        for cand in self._coingecko_symbols(base):
+            rank = mcap_ranks.get(cand)
+            if rank is not None:
+                return rank
+        return None
+
+    # ============================================================
+    # 选币打分与挑选
+    # ============================================================
+
+    # 各方向允许的大趋势档位
+    _DIRECTION_REGIMES = {
+        'LONG': ('up', 'range'),
+        'SHORT': ('down', 'range'),
+    }
+
+    # 极端行情否决阈值（近 6 根 4h ≈ 1 天）
+    _EXTREME_VETO = {'bar_range': 12.0, 'bar_ret': 10.0, 'cum_ret': 25.0}
+    # 中等极端行情扣分阈值
+    _EXTREME_WARN = {'bar_range': 8.0, 'bar_ret': 6.0, 'cum_ret': 12.0}
+
+    # 资金费率：超过该绝对值视为"极端"直接否决；超过 _FUNDING_WARN 扣分
+    _FUNDING_VETO = 0.001    # 0.1% / 8h
+    _FUNDING_WARN = 0.0002   # 0.02% / 8h
+
+    # 分数门槛：低于 MIN_SCORE 一律不选（宁缺毋滥）；>= STRICT_SCORE 为优选
+    _SCORE_STRICT = 55.0
+    _SCORE_MIN = 35.0
+
+    def _position_score(self, range_pos, direction):
+        """
+        小周期相对位置赋分：
+        做多偏好区间偏低位置（<35% 回踩），顶部（>70%）追多扣分；
+        做空偏好区间偏高位置（>65% 冲高），底部（<30%）追空扣分。
+        """
+        if direction == 'LONG':
+            if range_pos <= 0.35:
+                return 15.0
+            if range_pos <= 0.55:
+                return 5.0
+            if range_pos > 0.70:
+                return -15.0
+            return 0.0
+        else:
+            if range_pos >= 0.65:
+                return 15.0
+            if range_pos >= 0.45:
+                return 5.0
+            if range_pos < 0.30:
+                return -15.0
+            return 0.0
+
+    def _funding_score(self, funding_rate, direction):
+        """
+        资金费率成本惩罚：
+        做多时费率为正 = 多头付费给空头，越高越伤；
+        做空时费率为负 = 空头倒贴利息给多头，越负越伤。
+        返回 (score_delta, vetoed)
+        """
+        if funding_rate is None:
+            return 0.0, False
+        bad = funding_rate if direction == 'LONG' else -funding_rate
+        if bad <= 0:
+            return 0.0, False
+        if bad >= self._FUNDING_VETO:
+            return -999.0, True
+        if bad <= self._FUNDING_WARN:
+            return 0.0, False
+        # 0.02%~0.1% 之间线性扣分，最大 -30
+        penalty = min(30.0, (bad - self._FUNDING_WARN) / (self._FUNDING_VETO - self._FUNDING_WARN) * 30.0)
+        return -penalty, False
+
+    def _extreme_score(self, bar_range, bar_ret, cum_ret):
+        """极端行情：触发否决阈值返回 None（应剔除），否则返回扣分值"""
+        if (bar_range >= self._EXTREME_VETO['bar_range']
+                or bar_ret >= self._EXTREME_VETO['bar_ret']
+                or cum_ret >= self._EXTREME_VETO['cum_ret']):
+            return None
+        penalty = 0.0
+        if bar_range >= self._EXTREME_WARN['bar_range'] or bar_ret >= self._EXTREME_WARN['bar_ret']:
+            penalty += 10.0
+        if cum_ret >= self._EXTREME_WARN['cum_ret']:
+            penalty += 10.0
+        return penalty
+
+    def _candidate_score(self, c, direction):
+        """综合赋分：基础分(波动/震荡适配) + 趋势方向加成 + 区间位置 + 资金费率 - 极端扣分"""
+        score = float(c.get('base_score', 0.0) or 0.0)
+
+        # 大趋势方向加成：顺大方向做额外奖励，趋势越强(ADX越高)奖励越高
+        regime = c.get('regime')
+        if (regime == 'up' and direction == 'LONG') or (regime == 'down' and direction == 'SHORT'):
+            adx = float(c.get('adx', 0.0) or 0.0)
+            score += 20.0 + min(15.0, max(0.0, adx - 20.0) * 0.75)
+
+        score += self._position_score(float(c.get('range_pos', 0.5) or 0.5), direction)
+
+        f_delta, f_veto = self._funding_score(c.get('funding_rate'), direction)
+        score += f_delta
+        if f_veto:
+            return None
+
+        e_penalty = self._extreme_score(
+            float(c.get('bar_range_pct', 0.0) or 0.0),
+            float(c.get('bar_ret_pct', 0.0) or 0.0),
+            float(c.get('cum_ret_pct', 0.0) or 0.0),
+        )
+        if e_penalty is None:
+            return None
+        score -= e_penalty
+
+        return score
+
     def _select_candidates(self, pool, target_count, direction):
-        """智能挑选器：优先挑极佳的，如果不够强制用后备池补齐"""
+        """
+        分档挑选器（不再无条件兜底）：
+        1) 大趋势档位过滤：上行只多 / 下行只空 / 震荡双向；
+        2) 综合赋分排序，>= STRICT_SCORE 为优选，>= MIN_SCORE 为次优；
+        3) 低于 MIN_SCORE 宁可少选也不塞入劣质标的，等下一轮扫描补位。
+        """
         if target_count <= 0:
             return []
+
+        allowed_regimes = self._DIRECTION_REGIMES.get(direction, ('range',))
+        scored = []
+        for c in pool:
+            if c.get('regime') not in allowed_regimes:
+                continue
+            # Z-Score 过度延伸保护：多头不追 z>1.5 的过热币，空头不追 z<-1.5 的超跌币
+            z = float(c.get('z_score', 0.0) or 0.0)
+            if direction == 'LONG' and z > 1.5:
+                continue
+            if direction == 'SHORT' and z < -1.5:
+                continue
+            # 区间极值硬门槛：做多不接区间顶部(>80%)，做空不接区间底部(<20%)
+            rp = float(c.get('range_pos', 0.5) or 0.5)
+            if direction == 'LONG' and rp > 0.80:
+                continue
+            if direction == 'SHORT' and rp < 0.20:
+                continue
+            score = self._candidate_score(c, direction)
+            if score is None:
+                continue
+            c_copy = c.copy()
+            c_copy['score'] = round(score, 2)
+            c_copy['direction'] = direction
+            scored.append(c_copy)
+
+        scored.sort(key=lambda x: x['score'], reverse=True)
 
         selected = []
         used_symbols = set()
 
-        # 定义梯队阈值 (Z-Score, RSI)
-        if direction == 'LONG':
-            tiers = [(-1.2, 40), (-0.8, 45), (-0.4, 50)]
-        else:
-            tiers = [(1.2, 60), (0.8, 55), (0.4, 50)]
+        def _take(item, is_fallback):
+            cp = item.copy()
+            cp['is_fallback'] = is_fallback
+            selected.append(cp)
+            used_symbols.add(item['symbol'])
 
-        # 1. 按梯队寻找理想标的
-        for z_thresh, rsi_thresh in tiers:
+        # 第一档：严格优选（不重复币种）
+        for c in scored:
             if len(selected) >= target_count:
                 break
-            for c in pool:
-                if c['symbol'] in used_symbols:
-                    continue
-                is_match = False
-                if direction == 'LONG':
-                    if c['z_score'] < z_thresh and c['rsi'] < rsi_thresh: is_match = True
-                else:
-                    if c['z_score'] > z_thresh and c['rsi'] > rsi_thresh: is_match = True
+            if c['score'] >= self._SCORE_STRICT and c['symbol'] not in used_symbols:
+                _take(c, False)
 
-                if is_match:
-                    c_copy = c.copy()
-                    c_copy['score'] = round(c['base_score'] + min(30, abs(c['z_score']) * 10), 2)
-                    c_copy['direction'] = direction
-                    c_copy['is_fallback'] = False
-                    selected.append(c_copy)
-                    used_symbols.add(c['symbol'])
-                    if len(selected) >= target_count:
-                        break
-
-        # 2. 如果数量还不够，启动【强制兜底补位】
+        # 第二档：宽松补位（仍受 MIN_SCORE 质量下限约束，低于下限不选）
         if len(selected) < target_count:
-            # 从剩下的池子里，按照基础分排序
-            remaining = [c for c in pool if c['symbol'] not in used_symbols]
-            # 如果是做多，Z-Score 越小（超卖）优先级越高；如果是做空，Z-Score 越大优先级越高
-            if direction == 'LONG':
-                remaining.sort(key=lambda x: x['z_score'])  # Z最小排前面
-            else:
-                remaining.sort(key=lambda x: x['z_score'], reverse=True)  # Z最大排前面
-
-            for c in remaining:
+            for c in scored:
                 if len(selected) >= target_count:
                     break
-                c_copy = c.copy()
-                c_copy['score'] = round(c['base_score'] + min(30, abs(c['z_score']) * 10), 2)
-                c_copy['direction'] = direction
-                c_copy['is_fallback'] = True  # ★ 标记为补位
-                selected.append(c_copy)
-                used_symbols.add(c['symbol'])
+                if self._SCORE_MIN <= c['score'] < self._SCORE_STRICT and c['symbol'] not in used_symbols:
+                    _take(c, True)
 
-        # 根据分数重排序，让最高分的显示在最前面
-        selected.sort(key=lambda x: x['score'], reverse=True)
         return selected
 
-    def scan(self, target_long=3, target_short=0, top_n=100):
+    def _analyze_symbol(self, symbol, funding_map):
+        """单币种多因子分析，返回候选池条目；不满足基础条件返回 None"""
+        try:
+            ohlcv = self.exchange.fetch_ohlcv(symbol, self.timeframe, limit=self.limit)
+            if len(ohlcv) < 50:
+                return None
+
+            df = pd.DataFrame(ohlcv, columns=['timestamp', 'open', 'high', 'low', 'close', 'volume'])
+            closes = df['close'].values
+            price = closes[-1]
+
+            tr = pd.concat([df['high'] - df['low'], abs(df['high'] - df['close'].shift()),
+                            abs(df['low'] - df['close'].shift())], axis=1).max(axis=1)
+            atr_pct = (tr.rolling(14).mean().iloc[-1] / price) * 100
+
+            hurst = self._calculate_hurst(closes)
+            adx = self._calculate_adx(df)
+
+            # 基础过滤：波动太小或持续性过强（单边极端）的币直接丢弃。
+            # ★ 不再硬性排除 ADX>25：大趋势档位（上行/下行）现在允许顺势单边交易，
+            #   ADX 只作为趋势强度因子进入打分，不再一刀切。
+            if atr_pct < 3.0 or hurst > 0.65:
+                return None
+
+            z_score = (price - np.mean(closes)) / np.std(closes) if np.std(closes) > 0 else 0
+            rsi = self._calculate_rsi(df)
+
+            # 大趋势三档 + 小周期相对位置 + 近 N 根极端行情指标 + 资金费率
+            regime, ema_slope = self._classify_regime(df, adx)
+            range_pos = self._range_position(df)
+            bar_range_pct, bar_ret_pct, cum_ret_pct = self._extreme_move_metrics(df)
+            funding_rate = funding_map.get(symbol)
+            if funding_rate is None:
+                funding_rate = funding_map.get(symbol.replace(':USDT', ''))
+
+            # 波动/震荡适配基础分（均值回归因子只对震荡市有意义，故 clamp 非负）
+            base_score = (min(30, atr_pct * 3)
+                          + max(0.0, (0.5 - hurst)) * 80
+                          + max(0.0, (25 - adx) * 1.5))
+
+            return {
+                'symbol': symbol,
+                'price': price,
+                'base_score': round(base_score, 2),
+                'atr_pct': round(atr_pct, 2),
+                'hurst': round(hurst, 3),
+                'adx': round(adx, 2),
+                'z_score': round(z_score, 2),
+                'rsi': round(rsi, 2),
+                'regime': regime,
+                'ema_slope_pct': ema_slope,
+                'range_pos': range_pos,
+                'funding_rate': funding_rate,
+                'funding_rate_pct': round(funding_rate * 100, 4) if funding_rate is not None else None,
+                'bar_range_pct': round(bar_range_pct, 2),
+                'bar_ret_pct': round(bar_ret_pct, 2),
+                'cum_ret_pct': round(cum_ret_pct, 2),
+            }
+        except Exception:
+            return None
+
+    def scan(self, target_long=3, target_short=0, top_n=None):
+        if top_n is None:
+            top_n = self.VOLUME_TOP_N
         markets = self.exchange.load_markets()
         tickers = self.exchange.fetch_tickers()
 
@@ -140,48 +488,33 @@ class GridScanner:
             # ★ 删掉黑名单和 ETF 过滤，所有交易对都进入候选池
             usdt_futures.append({'symbol': s, 'volume': t['quoteVolume']})
 
-        # 按 24 小时成交量从大到小排序，取前 top_n 个主流币
+        # 按 24 小时成交量从大到小排序，取前 top_n 个（成交量入选门槛）
         usdt_futures.sort(key=lambda x: x['volume'], reverse=True)
         symbols = [item['symbol'] for item in usdt_futures[:top_n]]
 
+        # 市值门槛：市值排名也必须 <= MARKET_CAP_TOP_N（CoinGecko，缓存 1h）
+        # 拉取失败时降级为仅成交量过滤，不阻断扫描
+        mcap_ranks = self._fetch_market_cap_ranks()
+        if mcap_ranks is not None:
+            before = len(symbols)
+            symbols = [
+                s for s in symbols
+                if (self._market_cap_rank(s, mcap_ranks) or 10 ** 9) <= self.MARKET_CAP_TOP_N
+            ]
+            logger.info(
+                f"[GridScanner] 市值过滤 | 成交量top{top_n}={before} -> "
+                f"成交量+市值top{self.MARKET_CAP_TOP_N}={len(symbols)}"
+            )
+
+        # 资金费率全市场一次性拉取（做多防极正费率 / 做空防极负费率）
+        funding_map = self._fetch_funding_rates()
+
+        # 并发抓取 OHLCV 并做单币种分析（缩短白名单切换等待窗口）
         valid_pool = []
-        for symbol in symbols:
-            try:
-                ohlcv = self.exchange.fetch_ohlcv(symbol, self.timeframe, limit=self.limit)
-                if len(ohlcv) < 50: continue
-
-                df = pd.DataFrame(ohlcv, columns=['timestamp', 'open', 'high', 'low', 'close', 'volume'])
-                closes = df['close'].values
-                price = closes[-1]
-
-                tr = pd.concat([df['high'] - df['low'], abs(df['high'] - df['close'].shift()),
-                                abs(df['low'] - df['close'].shift())], axis=1).max(axis=1)
-                atr_pct = (tr.rolling(14).mean().iloc[-1] / price) * 100
-
-                hurst = self._calculate_hurst(closes)
-                adx = self._calculate_adx(df)
-
-                if atr_pct < 3.0 or hurst > 0.5 or adx > 25:
-                    continue
-
-                z_score = (price - np.mean(closes)) / np.std(closes) if np.std(closes) > 0 else 0
-                rsi = self._calculate_rsi(df)
-
-                base_score = min(30, atr_pct * 3) + (0.5 - hurst) * 80 + max(0, (25 - adx) * 1.5)
-
-                valid_pool.append({
-                    'symbol': symbol,
-                    'price': price,
-                    'base_score': base_score,
-                    'atr_pct': round(atr_pct, 2),
-                    'hurst': round(hurst, 3),
-                    'adx': round(adx, 2),
-                    'z_score': round(z_score, 2),
-                    'rsi': round(rsi, 2)
-                })
-                time.sleep(self.exchange.rateLimit / 1000)
-            except Exception:
-                continue
+        with ThreadPoolExecutor(max_workers=self.SCAN_WORKERS) as ex:
+            for result in ex.map(lambda sym: self._analyze_symbol(sym, funding_map), symbols):
+                if result is not None:
+                    valid_pool.append(result)
 
         final_longs = self._select_candidates(valid_pool, target_long, 'LONG')
         final_shorts = self._select_candidates(valid_pool, target_short, 'SHORT')
@@ -197,7 +530,7 @@ class GridScanner:
             exclude_pairs = []
 
         # 获取候选池（扫描 100 个币）
-        result = self.scan(target_long=10, target_short=10, top_n=100)
+        result = self.scan(target_long=10, target_short=10)
 
         candidates = result['longs'] if direction == 'LONG' else result['shorts']
 
@@ -216,7 +549,9 @@ class GridScanner:
             'score': best['score'],
             'price': best['price'],
             'z_score': best['z_score'],
-            'rsi': best['rsi']
+            'rsi': best['rsi'],
+            'regime': best.get('regime'),
+            'range_pos': best.get('range_pos'),
         }
 
     def select_top_pairs(self, direction='LONG', count=5, exclude_pairs=None):
@@ -233,7 +568,6 @@ class GridScanner:
         result = self.scan(
             target_long=count if direction == 'LONG' else 0,
             target_short=count if direction == 'SHORT' else 0,
-            top_n=100,
         )
         candidates = result['longs'] if direction == 'LONG' else result['shorts']
         exclude_set = set(exclude_pairs)

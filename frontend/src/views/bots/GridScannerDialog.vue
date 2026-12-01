@@ -41,6 +41,31 @@
       <el-table-column prop="z_score" label="Z-Score" width="90" />
       <el-table-column prop="rsi" label="RSI" width="80" />
 
+      <el-table-column label="大趋势" width="80" align="center">
+        <template #default="{ row }">
+          <el-tag
+            :type="row.regime === 'up' ? 'success' : row.regime === 'down' ? 'danger' : 'info'"
+            size="small"
+          >
+            {{ row.regime === 'up' ? '上行' : row.regime === 'down' ? '下行' : '震荡' }}
+          </el-tag>
+        </template>
+      </el-table-column>
+
+      <el-table-column label="区间位置" width="90" align="center">
+        <template #default="{ row }">
+          {{ row.range_pos != null ? Math.round(row.range_pos * 100) + '%' : '-' }}
+        </template>
+      </el-table-column>
+
+      <el-table-column label="资金费率%" width="95" align="center">
+        <template #default="{ row }">
+          <span :style="{ color: row.funding_rate_pct > 0.03 ? '#f56c6c' : row.funding_rate_pct < -0.03 ? '#67c23a' : '' }">
+            {{ row.funding_rate_pct != null ? row.funding_rate_pct + '%' : '-' }}
+          </span>
+        </template>
+      </el-table-column>
+
       <!-- ★ 新增：状态列 -->
       <el-table-column label="状态" width="90" align="center">
         <template #default="{ row }">
