@@ -1050,8 +1050,15 @@ class GridBotBase(DcaTpBotBase):
                 self._pending_reduce.pop(trade.id, None)
                 self._set(trade, "grid_pending_reduce", [])
 
-            # 使用 action_price 或 current_rate 来判断
-            check_price = action_price
+            # 减仓触发要求"已完成K线收盘"与"当前可成交价"同时越过减仓线：
+            # 多头取两者较低值、空头取两者较高值，任一未越线即不触发。
+            # 防止上一根K线的陈旧收盘价在价格已反向后仍锁存触发条件，
+            # 导致按当时高/低市价连环减仓（与加仓的激进极值判定镜像）。
+            check_price = (
+                max(close_price, executable_price)
+                if self._is_short
+                else min(close_price, executable_price)
+            )
 
             # 锚定跟踪网格：减仓触发价 = 最近成交价 ± 一个步长（多头向上、空头向下）
             anchor_levels = self._grid_anchor_levels(trade, dyn_lower, dyn_upper)
@@ -1076,6 +1083,9 @@ class GridBotBase(DcaTpBotBase):
                 pass
 
             if to_close:
+                # 减仓分支同样按 K 线节流：一根 K 线最多触发一批减仓，
+                # 防止触发条件在整根 K 线内持续成立时每次迭代都砍一格。
+                self._last_candle_str[trade.pair] = candle_str
                 try:
                     actual_amount_chk = float(getattr(trade, "amount", 0) or 0)
                 except (TypeError, ValueError):
@@ -1783,21 +1793,38 @@ class GridBotBase(DcaTpBotBase):
                     trade, "grid_dyn_upper",
                     self._cfg_float(self._grid_cfg(), "upper_price", 0.0),
                 )
-                self._set(trade, "grid_last_fill_price", filled_price)
+                # 减仓成交不应反向"喂养"锚点：成交价若把锚点推向更容易再次
+                # 触发减仓的方向（空头回补价高于旧锚点 / 多头止盈价低于旧锚点，
+                # 通常源于信号滞后导致的异常价位成交），则保留旧锚点，
+                # 防止 next_reduce 被推近当前价形成自激连环减仓。
+                prev_anchor = self._get_float(trade, "grid_last_fill_price", 0.0)
+                if self._is_short:
+                    anchor_accept = prev_anchor <= 0 or filled_price <= prev_anchor
+                else:
+                    anchor_accept = prev_anchor <= 0 or filled_price >= prev_anchor
+                anchor_price = float(filled_price) if anchor_accept else float(prev_anchor)
+                if anchor_accept:
+                    self._set(trade, "grid_last_fill_price", filled_price)
+                elif prev_anchor > 0:
+                    logger.warning(
+                        f"{GRID_TAG} 减仓成交价={filled_price:.4f} 位于旧锚点={prev_anchor:.4f} 的"
+                        f"{'上方' if self._is_short else '下方'}，保留旧锚点防止减仓条件自激"
+                    )
+
                 step_rt = self._get_grid_step_for_bounds(runtime_lower, runtime_upper)
-                if step_rt > 0:
+                if step_rt > 0 and anchor_price > 0:
                     self._set(
                         trade, "grid_next_add_price",
-                        filled_price + step_rt if self._is_short else filled_price - step_rt,
+                        anchor_price + step_rt if self._is_short else anchor_price - step_rt,
                     )
                     self._set(
                         trade, "grid_next_reduce_price",
-                        filled_price - step_rt if self._is_short else filled_price + step_rt,
+                        anchor_price - step_rt if self._is_short else anchor_price + step_rt,
                     )
                 self._set_bot_grid_runtime(
                     runtime_lower,
                     runtime_upper,
-                    last_fill_price=filled_price,
+                    last_fill_price=anchor_price,
                     fill_token=f"{int(current_time.timestamp())}:{getattr(order, 'order_id', '')}",
                     **self._runtime_action_levels(trade, runtime_lower, runtime_upper),
                 )
