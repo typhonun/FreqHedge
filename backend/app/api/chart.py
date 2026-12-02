@@ -205,7 +205,8 @@ def create_event(event: TradeEventCreate, db: Session = Depends(get_db)):
             TradeEvent.strategy == event.strategy,
             TradeEvent.pair == event.pair,
             TradeEvent.event_type == event.event_type,
-            TradeEvent.candle_time == event.candle_time
+            TradeEvent.candle_time == event.candle_time,
+            TradeEvent.trade_id == event.trade_id
         ).first()
         if exists:
             return exists
@@ -217,7 +218,8 @@ def create_event(event: TradeEventCreate, db: Session = Depends(get_db)):
             TradeEvent.strategy == event.strategy,
             TradeEvent.pair == event.pair,
             TradeEvent.event_type == event.event_type,
-            TradeEvent.time >= time_threshold
+            TradeEvent.time >= time_threshold,
+            TradeEvent.trade_id == event.trade_id
         ).first()
         if exists:
             return exists

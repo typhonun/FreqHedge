@@ -123,7 +123,15 @@ const formatExitReason = (row, column, value) => {
         return "-"
     }
 
-    const key = String(value).toLowerCase()
+    const raw = String(value)
+
+    // 联合止盈：combo_{组名}
+    if (raw.startsWith("combo_")) {
+        const name = raw.slice(6)
+        return name ? `联合止盈(${name})` : "联合止盈"
+    }
+
+    const key = raw.toLowerCase()
 
     return EXIT_REASON_MAP[key] || value
 }

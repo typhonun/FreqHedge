@@ -602,7 +602,7 @@ function buildMarkers(rawEvents, candleData) {
     // 无法区分来源。这里按 trade_id + 时间窗口把对应的 manual_exit/manual_reduce
     // 成交标记改标为真实的风控原因，避免图上显示成"手动平仓"。
     const RISK_EXIT_TYPES = new Set(["bot_tp", "bot_sl", "bot_trail", "combo_tp"])
-    const RISK_EXIT_WINDOW = 10 * 60 // 秒：风控事件与成交的最大时间差
+    const RISK_EXIT_WINDOW = 15 * 60 // 秒：风控事件之后允许成交的最大延迟（联合止盈需逐笔平仓多个仓位）
 
     const riskExitsByTrade = new Map()
     filteredEvents.forEach(e => {
@@ -645,7 +645,8 @@ function buildMarkers(rawEvents, candleData) {
         // 这里按 trade_id + 时间窗关联，改标为真实原因
         if (e.event_type === "manual_exit" || e.event_type === "manual_reduce") {
             const risk = (riskExitsByTrade.get(e.trade_id) || []).find(
-                r => Math.abs(markerTime - r.time) <= RISK_EXIT_WINDOW
+                // 只匹配风控事件之后的成交，避免把之前的手动减仓误标为风控平仓
+                r => markerTime >= r.time - 60 && markerTime - r.time <= RISK_EXIT_WINDOW
             )
             if (risk) {
                 e = { ...e, event_type: risk.event_type, message: risk.message || e.message }

@@ -359,7 +359,8 @@ class RiskService:
             try:
                 record_event(strategy=strategy, pair=pair, trade_id=tid,
                              event_type=event_type, side=side, price=float(price),
-                             amount=float(amount), message=message, current_time=current_time)
+                             amount=float(amount), message=message, current_time=current_time,
+                             bot_id=bot_id)
             except Exception as e:
                 logger.error(f"[Risk] record_event 失败: {e}")
 
