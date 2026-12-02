@@ -1693,6 +1693,14 @@ class GridBotBase(DcaTpBotBase):
                         f"is_open={getattr(trade, 'is_open', True)} | status={order_status}"
                     )
 
+                self._record_chart_marker(
+                    event_type="exit_fill", pair=pair, trade_id=trade.id,
+                    side=self._side_str, price=entry_price, amount=margin,
+                    current_time=current_time, message="网格尾仓整笔平仓",
+                    candle_time=current_time
+                )
+                logger.info(f"{GRID_TAG} ✖ 碎片尾仓整笔平仓成交 | 价格={entry_price:.4f}")
+
             elif reason.startswith("grid_reduce_multi"):
                 self._clear_full_reduce_retry(trade)
                 pending_reduce_set = self._pending_reduce.pop(trade.id, set())

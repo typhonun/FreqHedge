@@ -8,7 +8,7 @@
 
     <el-table-column
         prop="pair"
-        label="交易對"
+        label="交易对"
     >
         <template #default="scope">
 

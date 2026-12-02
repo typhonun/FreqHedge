@@ -8,7 +8,7 @@
 
     <el-table-column
         prop="pair"
-        label="交易對"
+        label="交易对"
     />
 
     <el-table-column
@@ -24,13 +24,13 @@
 
     <el-table-column
         prop="open_date"
-        label="開倉時間"
+        label="开仓时间"
         :formatter="formatOpenDate"
     />
 
     <el-table-column
         prop="close_date"
-        label="平倉時間"
+        label="平仓时间"
         :formatter="formatCloseDate"
     />
 
@@ -56,7 +56,7 @@
 
     <el-table-column
         prop="exit_reason"
-        label="平倉原因"
+        label="平仓原因"
         :formatter="formatExitReason"
     />
 
@@ -111,6 +111,10 @@ const EXIT_REASON_MAP = {
     emergency_exit: "紧急退出",
     liquidation: "爆仓",
     exit_timeout: "超时退出",
+    grid_pair_tp: "单币止盈",
+    grid_stop_lower: "跌破下沿止损",
+    grid_stop_upper: "突破上沿止损",
+    time_stop: "时间止损",
 }
 
 const formatExitReason = (row, column, value) => {

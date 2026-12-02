@@ -597,13 +597,36 @@ function buildMarkers(rawEvents, candleData) {
 
     const filteredEvents = rawEvents.filter(e => !isSignalFromManualEntry(e))
 
+    // 后端风控/联合止盈事件（bot_tp/bot_sl/bot_trail/combo_tp）在触发平仓前写入，
+    // 实际成交回调里 freqtrade forceexit 的 order tag 统一是 force_exit，
+    // 无法区分来源。这里按 trade_id + 时间窗口把对应的 manual_exit/manual_reduce
+    // 成交标记改标为真实的风控原因，避免图上显示成"手动平仓"。
+    const RISK_EXIT_TYPES = new Set(["bot_tp", "bot_sl", "bot_trail", "combo_tp"])
+    const RISK_EXIT_WINDOW = 10 * 60 // 秒：风控事件与成交的最大时间差
+
+    const riskExitsByTrade = new Map()
+    filteredEvents.forEach(e => {
+        if (!RISK_EXIT_TYPES.has(e.event_type)) return
+        const t = parseEventTime(e.time || e.candle_time)
+        if (t === null || e.trade_id === null || e.trade_id === undefined) return
+        if (!riskExitsByTrade.has(e.trade_id)) riskExitsByTrade.set(e.trade_id, [])
+        riskExitsByTrade.get(e.trade_id).push({
+            time: t,
+            event_type: e.event_type,
+            message: e.message
+        })
+    })
+
     const normalMarkers = []
     const gridBuckets = {}
 
     filteredEvents.forEach(e => {
+        // 风控事件本身不单独画箭头，统一由关联到的成交标记承载
+        if (RISK_EXIT_TYPES.has(e.event_type)) return
+
         // 1. 获取事件时间
         const isFillEvent = [
-            'grid_entry', 'grid_add', 'grid_sell', 'grid_reduce',
+            'grid_entry', 'grid_add', 'grid_sell', 'grid_reduce', 'exit_fill',
             'manual_entry', 'manual_add', 'manual_reduce', 'manual_exit',
             'dca', 'trend_add', 'kdj_reduce'
         ].includes(e.event_type)
@@ -617,6 +640,17 @@ function buildMarkers(rawEvents, candleData) {
         // 2. Assign the event to the candle that contains the fill time.
         const candleTime = findCandleTime(markerTime, candleData)
         if (candleTime === null) return
+
+        // 后端风控/联合止盈触发的平仓在 order tag 上与手动平仓无法区分，
+        // 这里按 trade_id + 时间窗关联，改标为真实原因
+        if (e.event_type === "manual_exit" || e.event_type === "manual_reduce") {
+            const risk = (riskExitsByTrade.get(e.trade_id) || []).find(
+                r => Math.abs(markerTime - r.time) <= RISK_EXIT_WINDOW
+            )
+            if (risk) {
+                e = { ...e, event_type: risk.event_type, message: risk.message || e.message }
+            }
+        }
 
         // 3. 过滤中间信号
         // 我们只关心真实的成交（entry/add/sell），不画触发信号
@@ -768,6 +802,43 @@ function buildMarkerConfig(e) {
                 text: `${e.message || "手动减仓/平仓成交"} ${priceStr}`,
                 title: `价格:${priceStr}\n数量:${e.amount}`,
                 size: 2
+            }
+        case "exit_fill":
+            return {
+                position: "aboveBar",
+                color: "#00c853",
+                shape: "arrowDown",
+                text: `${e.message || "平仓成交"} ${priceStr}`,
+                title: `价格:${priceStr || '-'}\n数量:${e.amount ?? '-'}`,
+                size: 2
+            }
+        case "bot_tp":
+        case "combo_tp":
+            return {
+                position: "aboveBar",
+                color: "#00c853",
+                shape: "arrowDown",
+                text: `${e.message || "止盈平仓"} ${priceStr}`,
+                title: `价格:${priceStr || '-'}\n数量:${e.amount ?? '-'}`,
+                size: 3
+            }
+        case "bot_sl":
+            return {
+                position: "aboveBar",
+                color: "#ff9800",
+                shape: "arrowDown",
+                text: `${e.message || "止损平仓"} ${priceStr}`,
+                title: `价格:${priceStr || '-'}\n数量:${e.amount ?? '-'}`,
+                size: 3
+            }
+        case "bot_trail":
+            return {
+                position: "aboveBar",
+                color: "#ff9800",
+                shape: "arrowDown",
+                text: `${e.message || "追踪止损平仓"} ${priceStr}`,
+                title: `价格:${priceStr || '-'}\n数量:${e.amount ?? '-'}`,
+                size: 3
             }
         case "tp":
             return { position: "aboveBar", color: "#00c853", shape: "arrowDown", text: `${e.message || "TP"} ${priceStr}` }

@@ -400,6 +400,7 @@ class RiskService:
                 logger.info(f"[Combo] 🎯 触发组合【{group.get('name')}】联合止盈！当前利润={total_profit:.2f}")
 
                 for bid in group.get("bot_ids"):
+                    cls.record_exit_events(bid, "combo_tp", f"联合止盈:{group.get('name')}")
                     cls.force_exit_all(bid, reason=f"combo_{group.get('name')}")
 
                 for bid in group.get("bot_ids"):
