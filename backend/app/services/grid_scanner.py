@@ -31,7 +31,7 @@ class GridScanner:
         self.limit = 90
         self._cache_lock = threading.Lock()
         self._range_cache = {}
-        self._mcap_cache = {'ts': 0.0, 'ranks': None}
+        self._mcap_cache = {'ts': 0.0, 'data': None}
 
     def _calculate_hurst(self, price_series):
         try:
@@ -197,8 +197,8 @@ class GridScanner:
         """
         now = time.time()
         with self._cache_lock:
-            if self._mcap_cache['ranks'] is not None and now - self._mcap_cache['ts'] < self.MCAP_CACHE_TTL:
-                return self._mcap_cache['ranks']
+            if self._mcap_cache['data'] is not None and now - self._mcap_cache['ts'] < self.MCAP_CACHE_TTL:
+                return self._mcap_cache['data']
 
         try:
             resp = requests.get(
@@ -220,7 +220,7 @@ class GridScanner:
                 if sym and sym not in ranks:
                     ranks[sym] = idx
             with self._cache_lock:
-                self._mcap_cache = {'ts': now, 'ranks': ranks}
+                self._mcap_cache = {'ts': now, 'data': ranks}
             logger.info(f"[GridScanner] 市值排名已更新 | 共 {len(ranks)} 个币种")
             return ranks
         except Exception as e:
@@ -467,9 +467,18 @@ class GridScanner:
         except Exception:
             return None
 
-    def scan(self, target_long=3, target_short=0, top_n=None):
+    def scan(self, target_long=3, target_short=0, top_n=None, mcap_max_rank=None):
+        """
+        多因子扫描。
+        过滤参数（None = 使用默认值；传 0 表示关闭该维度）：
+        - top_n:         24h 成交额排名上限（默认 VOLUME_TOP_N；0 = 不限）
+        - mcap_max_rank: 市值排名上限（默认 MARKET_CAP_TOP_N；0 = 不限市值）
+        """
         if top_n is None:
             top_n = self.VOLUME_TOP_N
+        if mcap_max_rank is None:
+            mcap_max_rank = self.MARKET_CAP_TOP_N
+
         markets = self.exchange.load_markets()
         tickers = self.exchange.fetch_tickers()
 
@@ -488,23 +497,27 @@ class GridScanner:
             # ★ 删掉黑名单和 ETF 过滤，所有交易对都进入候选池
             usdt_futures.append({'symbol': s, 'volume': t['quoteVolume']})
 
-        # 按 24 小时成交量从大到小排序，取前 top_n 个（成交量入选门槛）
+        # 按 24 小时成交量从大到小排序，取前 top_n 个（top_n<=0 表示不限数量）
         usdt_futures.sort(key=lambda x: x['volume'], reverse=True)
-        symbols = [item['symbol'] for item in usdt_futures[:top_n]]
+        pool = usdt_futures[:top_n] if top_n > 0 else usdt_futures
+        symbols = [item['symbol'] for item in pool]
 
-        # 市值门槛：市值排名也必须 <= MARKET_CAP_TOP_N（CoinGecko，缓存 1h）
-        # 拉取失败时降级为仅成交量过滤，不阻断扫描
-        mcap_ranks = self._fetch_market_cap_ranks()
-        if mcap_ranks is not None:
-            before = len(symbols)
-            symbols = [
-                s for s in symbols
-                if (self._market_cap_rank(s, mcap_ranks) or 10 ** 9) <= self.MARKET_CAP_TOP_N
-            ]
-            logger.info(
-                f"[GridScanner] 市值过滤 | 成交量top{top_n}={before} -> "
-                f"成交量+市值top{self.MARKET_CAP_TOP_N}={len(symbols)}"
-            )
+        # 市值门槛：市值排名 <= mcap_max_rank（CoinGecko，缓存 1h）。
+        # mcap_max_rank=0 时跳过市值过滤；拉取失败时降级为仅成交量过滤
+        if mcap_max_rank > 0:
+            mcap_ranks = self._fetch_market_cap_ranks()
+            if mcap_ranks is not None:
+                before = len(symbols)
+                symbols = [
+                    s for s in symbols
+                    if (self._market_cap_rank(s, mcap_ranks) or 10 ** 9) <= mcap_max_rank
+                ]
+                logger.info(
+                    f"[GridScanner] 市值过滤 | 成交量top{top_n}={before} -> "
+                    f"市值top{mcap_max_rank}={len(symbols)}"
+                )
+            else:
+                logger.warning("[GridScanner] 市值数据不可用，跳过市值过滤")
 
         # 资金费率全市场一次性拉取（做多防极正费率 / 做空防极负费率）
         funding_map = self._fetch_funding_rates()

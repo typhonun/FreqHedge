@@ -1,17 +1,48 @@
 <template>
   <el-dialog v-model="visible" title="多因子选币" width="800px" @close="onClose">
     <div class="controls">
-      <div class="control-group">
-        <span>目标做多数量：</span>
-        <el-input-number v-model="longCount" :min="0" :max="10" size="small" />
+      <div class="control-block">
+        <div class="block-title">筛选范围</div>
+        <div class="fields">
+          <div class="field">
+            <span class="field-label">24h成交量 TopN</span>
+            <el-input-number
+              v-model="filters.volumeTopN" :min="50" :max="2000"
+              size="small" controls-position="right" class="num-input"
+            />
+          </div>
+          <div class="field">
+            <span class="field-label">市值 TopN</span>
+            <el-input-number
+              v-model="filters.mcapTopN" :min="50" :max="2000"
+              size="small" controls-position="right" class="num-input"
+            />
+          </div>
+        </div>
       </div>
-      <div class="control-group">
-        <span>目标做空数量：</span>
-        <el-input-number v-model="shortCount" :min="0" :max="10" size="small" />
+
+      <div class="control-block">
+        <div class="block-title">目标数量</div>
+        <div class="fields">
+          <div class="field">
+            <span class="field-label">做多</span>
+            <el-input-number
+              v-model="longCount" :min="0" :max="10"
+              size="small" controls-position="right" class="num-input short"
+            />
+          </div>
+          <div class="field">
+            <span class="field-label">做空</span>
+            <el-input-number
+              v-model="shortCount" :min="0" :max="10"
+              size="small" controls-position="right" class="num-input short"
+            />
+          </div>
+          <el-button type="primary" :loading="loading" @click="startScan" class="scan-btn">
+            {{ loading ? '扫描中...' : '立即扫描' }}
+          </el-button>
+        </div>
       </div>
-      <el-button type="primary" :loading="loading" @click="startScan">
-        {{ loading ? '扫描中(约需1分钟)...' : '立即扫描市场' }}
-      </el-button>
     </div>
 
     <el-table
@@ -24,14 +55,20 @@
       <el-table-column type="selection" width="45" />
       <el-table-column prop="symbol" label="币种" min-width="130" />
 
-      <!-- ★ 新增：分数列 -->
-      <el-table-column prop="score" label="评分" width="80" sortable align="center" />
-
       <el-table-column label="建议方向" width="90" align="center">
         <template #default="{ row }">
           <el-tag :type="row.direction === 'LONG' ? 'success' : 'danger'" size="small">
             {{ row.direction === 'LONG' ? '做多' : '做空' }}
           </el-tag>
+        </template>
+      </el-table-column>
+
+      <el-table-column prop="score" label="评分" width="80" sortable align="center" />
+      
+      <el-table-column label="状态" width="90" align="center">
+        <template #default="{ row }">
+          <el-tag v-if="row.is_fallback" type="warning" size="small">补位</el-tag>
+          <el-tag v-else type="success" size="small">极佳</el-tag>
         </template>
       </el-table-column>
 
@@ -41,7 +78,7 @@
       <el-table-column prop="z_score" label="Z-Score" width="90" />
       <el-table-column prop="rsi" label="RSI" width="80" />
 
-      <el-table-column label="大趋势" width="80" align="center">
+      <el-table-column label="趋势" width="80" align="center">
         <template #default="{ row }">
           <el-tag
             :type="row.regime === 'up' ? 'success' : row.regime === 'down' ? 'danger' : 'info'"
@@ -65,14 +102,6 @@
           </span>
         </template>
       </el-table-column>
-
-      <!-- ★ 新增：状态列 -->
-      <el-table-column label="状态" width="90" align="center">
-        <template #default="{ row }">
-          <el-tag v-if="row.is_fallback" type="warning" size="small">补位</el-tag>
-          <el-tag v-else type="success" size="small">极佳</el-tag>
-        </template>
-      </el-table-column>
     </el-table>
 
     <template #footer>
@@ -90,6 +119,29 @@ import axios from 'axios'
 import { ElMessage } from 'element-plus'
 
 const API = 'http://localhost:9000/api/scanner'
+const FILTER_STORAGE_KEY = 'grid_scanner_filters_v1'
+
+const defaultFilters = () => ({
+  volumeTopN: 200,
+  mcapTopN: 200,
+})
+
+const loadFilters = () => {
+  const f = defaultFilters()
+  try {
+    const raw = localStorage.getItem(FILTER_STORAGE_KEY)
+    if (raw) Object.assign(f, JSON.parse(raw))
+  } catch (e) { /* ignore */ }
+  f.volumeTopN = Math.min(2000, Math.max(50, Number(f.volumeTopN) || 200))
+  f.mcapTopN = Math.min(2000, Math.max(50, Number(f.mcapTopN) || 200))
+  return f
+}
+
+const saveFilters = () => {
+  try {
+    localStorage.setItem(FILTER_STORAGE_KEY, JSON.stringify(filters))
+  } catch (e) { /* ignore */ }
+}
 const emit = defineEmits(['confirm'])
 
 const visible = defineModel({ type: Boolean, default: false })
@@ -114,13 +166,21 @@ watch(
 const loading = ref(false)
 const results = ref([])
 const selectedRows = ref([])
+const filters = ref(loadFilters())
 
 const startScan = async () => {
   loading.value = true
+  saveFilters()
   try {
-    const { data } = await axios.get(`${API}/grid`, {
-      params: { long_count: longCount.value, short_count: shortCount.value }
-    })
+    const f = filters.value
+    const params = {
+      long_count: longCount.value,
+      short_count: shortCount.value,
+      volume_top_n: f.volumeTopN,
+      mcap_max_rank: f.mcapTopN,
+    }
+
+    const { data } = await axios.get(`${API}/grid`, { params })
 
     // 把多和空合并成一个列表方便展示
     const merged = []
@@ -158,17 +218,45 @@ const onClose = () => {
 <style scoped>
 .controls {
   display: flex;
-  align-items: center;
-  gap: 20px;
+  flex-direction: column;
+  gap: 12px;
   margin-bottom: 16px;
-  background: var(--el-fill-color-light);
-  padding: 12px;
-  border-radius: 8px;
 }
-.control-group {
+.control-block {
+  background: var(--el-fill-color-light);
+  border: 1px solid var(--el-border-color-lighter);
+  border-radius: 8px;
+  padding: 10px 14px;
+}
+.block-title {
+  font-size: 12px;
+  color: var(--el-text-color-secondary);
+  margin-bottom: 8px;
+  letter-spacing: 0.5px;
+}
+.fields {
+  display: flex;
+  align-items: center;
+  gap: 16px;
+  flex-wrap: wrap;
+}
+.field {
   display: flex;
   align-items: center;
   gap: 8px;
-  font-size: 14px;
+}
+.field-label {
+  font-size: 13px;
+  color: var(--el-text-color-regular);
+  white-space: nowrap;
+}
+.num-input {
+  width: 130px;
+}
+.num-input.short {
+  width: 90px;
+}
+.scan-btn {
+  margin-left: auto;
 }
 </style>

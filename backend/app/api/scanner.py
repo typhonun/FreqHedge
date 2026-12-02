@@ -19,10 +19,17 @@ class BotBoundsRequest(BaseModel):
 @router.get("/grid")
 async def scan_grid_pairs(
     long_count: int = Query(3, ge=0, le=10),
-    short_count: int = Query(0, ge=0, le=10)
+    short_count: int = Query(0, ge=0, le=10),
+    volume_top_n: int = Query(200, ge=50, le=2000),
+    mcap_max_rank: int = Query(200, ge=50, le=2000),
 ):
     # 放到线程池执行，防止阻塞 FastAPI 主事件循环
-    result = await asyncio.to_thread(scanner.scan, long_count, short_count)
+    result = await asyncio.to_thread(
+        scanner.scan,
+        long_count, short_count,
+        top_n=volume_top_n,
+        mcap_max_rank=mcap_max_rank,
+    )
     return result
 
 
