@@ -547,6 +547,7 @@
             :bot-id="botId"
             :leverage="botBaseInfo.leverage"
             :is-scanner="pairSelectMode === 'scanner'"
+            :max-open-trades="botBaseInfo.maxOpenTrades || 1"
             @save="handleSaveStrategy"
             @timeframe-change="onTimeframeChange"
             @min-capital-change="onMinCapitalChange"
@@ -1795,9 +1796,13 @@ const buildPayload = () => {
   } else if (strategyConfig.grid) {
     // ★ 手动网格模式下，清掉 smart_range_mode，避免误判
     delete strategyConfig.grid.smart_range_mode
-    // ★ 手动模式不支持单币止盈（与机器人风控止盈重复），强制关闭
+    // ★ 手动模式不支持单币止盈（与机器人风控止盈重复），强制关闭；
+    //   手动模式单币运行，也不需要全部持仓占用率限制
     if (strategyConfig.grid.pair_tp_enabled) {
       strategyConfig.grid.pair_tp_enabled = false
+    }
+    if (strategyConfig.grid.total_margin_limit_enable) {
+      strategyConfig.grid.total_margin_limit_enable = false
     }
   }
 

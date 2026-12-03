@@ -63,6 +63,7 @@ class GridBotBase(DcaTpBotBase):
         self._pending_reduce = {}  # {trade_id: set([idx1, idx2])}
         self._pending_add = {}  # {trade_id: {"idx": list, "timestamp": float}}
         self._full_reduce_retry_after = {}  # {trade_id: unix timestamp}
+        self._margin_limit_active = {}  # {pair: set(['pair','total'])} 保证金占用限制命中状态（用于限频日志）
 
     def bot_start(self, **kwargs) -> None:
         ft_cfg = self.config or {}
@@ -633,6 +634,137 @@ class GridBotBase(DcaTpBotBase):
             "reduce_levels": reduce_levels,
         }
 
+    # ============================================================
+    # 保证金占用风控（单交易对 / 全部持仓）
+    # ============================================================
+
+    def _grid_allocated_funds(self) -> float:
+        """分配给本机器人的可用资金：优先取配置的 dry_run_wallet（=机器人分配资金），
+        缺失时回退钱包总额。"""
+        try:
+            v = float((self.config or {}).get("dry_run_wallet", 0) or 0)
+            if v > 0 and np.isfinite(v):
+                return v
+        except Exception:
+            pass
+        return self._collateral_total()
+
+    def _trade_margin_usdt(self, trade, price=None) -> float:
+        """单个交易的保证金占用（USDT）。优先用 freqtrade 维护的 stake_amount，
+        缺失时按 名义价值/杠杆 估算。"""
+        try:
+            stake = float(getattr(trade, "stake_amount", 0) or 0)
+            if stake > 0 and np.isfinite(stake):
+                return stake
+        except Exception:
+            pass
+        try:
+            qty = abs(float(getattr(trade, "amount", 0) or 0))
+            lev = float(getattr(trade, "leverage", 1.0) or 1.0)
+            if lev <= 0 or not np.isfinite(lev):
+                lev = 1.0
+            p = float(price or getattr(trade, "open_rate", 0.0) or 0.0)
+            if qty > 0 and p > 0:
+                return (qty * p) / lev
+        except Exception:
+            pass
+        return 0.0
+
+    def _grid_margin_usage(self, trade=None, price=0.0):
+        """返回 (pair_margin, total_margin)：本交易对与本进程全部持仓的保证金占用（USDT）。"""
+        pair_margin = 0.0
+        total_margin = 0.0
+        try:
+            open_trades = list(Trade.get_trades_proxy(is_open=True))
+        except Exception:
+            open_trades = []
+        seen = False
+        for t in open_trades:
+            is_target = trade is not None and getattr(t, "id", None) == getattr(trade, "id", None)
+            m = self._trade_margin_usdt(t, float(price) if is_target else None)
+            total_margin += m
+            if is_target:
+                pair_margin = m
+                seen = True
+        if trade is not None and not seen:
+            pair_margin = self._trade_margin_usdt(trade, price)
+            total_margin += pair_margin
+        return pair_margin, total_margin
+
+    def _grid_margin_limit_block(self, pair, trade=None, price=0.0) -> bool:
+        """保证金占用风控：单交易对 / 全部持仓占用率超限时返回 True（禁止加仓/开新仓）。
+        所有数据均来自本地账本与钱包缓存，不产生交易所请求（避免限频压力）；
+        日志仅在命中集合变化时输出，防止每根 K 线刷屏。"""
+        g = self._grid_cfg()
+        pair_en = bool(g.get("pair_margin_limit_enable", False))
+        # 全部持仓占用率仅多因子模式有意义：手动模式单币运行（无 smart_range_mode），
+        # 与单交易对限制重复，直接忽略
+        total_en = bool(g.get("total_margin_limit_enable", False)) and bool(g.get("smart_range_mode"))
+        key = pair or (getattr(trade, "pair", "") or "")
+        if not (pair_en or total_en):
+            self._margin_limit_active.pop(key, None)
+            return False
+
+        allocated = self._grid_allocated_funds()
+        if allocated <= 0:
+            return False
+
+        try:
+            pair_ratio = float(g.get("pair_margin_ratio", 10.0) or 0.0)
+        except Exception:
+            pair_ratio = 10.0
+        pair_ratio = max(0.0, pair_ratio)
+
+        try:
+            total_ratio = float(g.get("total_margin_ratio", 0.0) or 0.0)
+        except Exception:
+            total_ratio = 0.0
+        if total_ratio <= 0:
+            # 兜底自动值 = 单交易对占用率 × 最大持仓数（并发持仓/交易对数）
+            try:
+                max_pos = int((self.config or {}).get("max_open_trades", 0) or 0)
+            except Exception:
+                max_pos = 0
+            if max_pos <= 0:
+                max_pos = self._cfg_int(g, "max_open_grids", 0)
+            if max_pos <= 0:
+                max_pos = self._cfg_int(g, "grid_count", 20)
+            total_ratio = pair_ratio * max(1, max_pos)
+
+        pair_margin, total_margin = self._grid_margin_usage(trade, price)
+
+        hits = []
+        pair_limit = allocated * pair_ratio / 100.0
+        total_limit = allocated * total_ratio / 100.0
+        if pair_en and pair_ratio > 0 and pair_margin >= pair_limit:
+            hits.append("pair")
+        if total_en and total_ratio > 0 and total_margin >= total_limit:
+            hits.append("total")
+
+        # 限频日志：仅在命中集合变化时输出
+        prev = self._margin_limit_active.get(key, set())
+        cur = set(hits)
+        for kind in sorted(prev - cur):
+            logger.info(f"{GRID_TAG} [{key}] 保证金占用{kind}限制已恢复 | 可继续加仓")
+        for kind in sorted(cur - prev):
+            if kind == "pair":
+                logger.warning(
+                    f"{GRID_TAG} [{key}] 单交易对保证金占用超限，停止加仓 | "
+                    f"占用={pair_margin:.2f} USDT >= 上限={pair_limit:.2f} "
+                    f"(可用资金={allocated:.2f} × {pair_ratio:.1f}%)"
+                )
+            else:
+                logger.warning(
+                    f"{GRID_TAG} [{key}] 全部持仓保证金占用超限，停止加仓 | "
+                    f"占用={total_margin:.2f} USDT >= 上限={total_limit:.2f} "
+                    f"(可用资金={allocated:.2f} × {total_ratio:.1f}%)"
+                )
+        if cur:
+            self._margin_limit_active[key] = cur
+        else:
+            self._margin_limit_active.pop(key, None)
+        return bool(cur)
+
     # ★ 重写：基于动态开仓价计算止盈价
     def _grid_tp_price(self, entry_price: float, trade=None) -> float:
         step = self._trade_grid_step(trade) if trade is not None else self._get_grid_step()
@@ -856,6 +988,10 @@ class GridBotBase(DcaTpBotBase):
                 logger.exception(f"{GRID_TAG} [安全拦截] 名义价值校验异常: {e}，强制拒绝开仓以防崩坏")
                 return False
 
+            # ★ 保证金占用风控：全部持仓占用超限时禁止新开仓
+            if self._grid_margin_limit_block(pair, None, rate):
+                return False
+
             self._last_candle_str[pair] = candle_str
             return True
         except Exception:
@@ -996,6 +1132,10 @@ class GridBotBase(DcaTpBotBase):
                     restart_price = action_price
                     buy_usdt = self._calc_grid_amount(trade, restart_price)
                     if buy_usdt <= 0 or pd.isna(buy_usdt) or np.isinf(buy_usdt):
+                        return None
+
+                    # ★ 保证金占用风控：超限时禁止重启首仓
+                    if self._grid_margin_limit_block(trade.pair, trade, restart_price):
                         return None
 
                     logger.info(
@@ -1357,6 +1497,10 @@ class GridBotBase(DcaTpBotBase):
                 or (self._is_short and add_price >= next_add_price)
             )
             if not should_add:
+                return None
+
+            # ★ 保证金占用风控：单交易对/全部持仓占用超限时停止加仓
+            if self._grid_margin_limit_block(trade.pair, trade, close_price):
                 return None
 
             # ---- 极端行情防穿仓机制（仅记录跳空格数，不放大金额）----

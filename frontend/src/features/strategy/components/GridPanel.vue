@@ -98,7 +98,61 @@
         </div>
       </div>
 
-<!-- ── 3. 止盈止损 ── -->
+      <!-- ── 3. 保证金占用 ── -->
+      <div class="section-block">
+        <div class="section-header">
+          <div class="section-title">保证金占用</div>
+        </div>
+
+        <div class="form-row">
+          <!-- 单交易对最大保证金占用率 -->
+          <el-form-item label="单交易对占用率" class="form-item-half" label-width="120px">
+            <div class="input-with-icon">
+              <el-switch v-model="config.grid.pair_margin_limit_enable" />
+              <el-input-number
+                v-model="config.grid.pair_margin_ratio"
+                :min="0.1" :max="100" :step="1" :precision="1"
+                controls-position="right" class="num-input"
+                :disabled="!config.grid.pair_margin_limit_enable"
+              />
+              <span class="unit-text">%</span>
+              <el-tooltip placement="top" effect="dark">
+                <template #content>
+                  单个交易对的保证金占用超过「机器人可用资金 × 占用率」时，<br/>
+                  该交易对停止加仓（默认上限 10%）
+                </template>
+                <el-icon class="section-label__info"><InfoFilled /></el-icon>
+              </el-tooltip>
+            </div>
+          </el-form-item>
+
+          <!-- 所有持仓最大保证金占用比例（仅多因子模式：手动模式单币无需总量限制） -->
+          <el-form-item v-if="isScanner" label="全部持仓占用率" class="form-item-half" label-width="120px">
+            <div class="input-with-icon">
+              <el-switch v-model="config.grid.total_margin_limit_enable" />
+              <el-input-number
+                v-model="config.grid.total_margin_ratio"
+                :min="0" :max="1000" :step="1" :precision="1"
+                controls-position="right" class="num-input"
+                :disabled="!config.grid.total_margin_limit_enable"
+                placeholder="自动"
+                @change="onTotalRatioManual"
+              />
+              <span class="unit-text">%</span>
+              <el-tooltip placement="top" effect="dark">
+                <template #content>
+                  全部持仓的保证金占用超过「机器人可用资金 × 占用率」时，<br/>
+                  所有交易对停止加仓。启用后自动 = 单交易对占用率 × 最大持仓数<br/>
+                  （当前自动值 ≈ {{ totalMarginAutoRatio.toFixed(1) }}%），手动输入后不再自动调整
+                </template>
+                <el-icon class="section-label__info"><InfoFilled /></el-icon>
+              </el-tooltip>
+            </div>
+          </el-form-item>
+        </div>
+      </div>
+
+<!-- ── 4. 止盈止损 ── -->
       <div class="section-block">
         <div class="section-header">
           <div class="section-title">止盈止损</div>
@@ -389,6 +443,7 @@ const props = defineProps({
   leverage:  { type: Number, default: 1 },
   isScanner: { type: Boolean, default: false },
   botId: { type: [Number, String], default: null },
+  maxOpenTrades: { type: Number, default: 1 },
 })
 
 const emit = defineEmits(['timeframe-change', 'min-capital-change'])
@@ -418,6 +473,51 @@ const perGrid = computed(() => {
   const cap = Number(props.capital || 0)
   return cap / count
 })
+
+// 全部持仓占用率自动值 = 单交易对占用率 × 最大持仓数（并发持仓/交易对数）
+const totalMarginAutoRatio = computed(() => {
+  const g = props.config?.grid || {}
+  const pairRatio = Number(g.pair_margin_ratio ?? 10)
+  const maxPos = Math.max(1, Number(props.maxOpenTrades || g.max_open_grids || g.grid_count || 1))
+  return pairRatio * maxPos
+})
+
+// 用户手动修改全部持仓占用率后置位，之后不再被自动值覆盖（值随配置持久化）
+const onTotalRatioManual = () => {
+  const g = props.config?.grid
+  if (g) g.total_margin_ratio_manual = true
+}
+
+// 启用时自动调整为「单交易对占用率 × 最大持仓数」；未启用恢复默认 50；
+// 用户手动输入过（total_margin_ratio_manual）则保持用户值
+watch(
+  () => props.config?.grid?.total_margin_limit_enable,
+  (val) => {
+    const g = props.config?.grid
+    if (!g) return
+    if (val && !g.total_margin_ratio_manual) {
+      g.total_margin_ratio = totalMarginAutoRatio.value
+    } else if (!val && !g.total_margin_ratio_manual) {
+      g.total_margin_ratio = 50
+    }
+  },
+  { immediate: true }
+)
+
+// 自动模式下，单交易对占用率或最大持仓数变化时联动更新
+watch(
+  () => [
+    props.config?.grid?.pair_margin_ratio,
+    props.maxOpenTrades,
+    props.config?.grid?.total_margin_ratio_manual,
+  ],
+  () => {
+    const g = props.config?.grid
+    if (g?.total_margin_limit_enable && !g.total_margin_ratio_manual) {
+      g.total_margin_ratio = totalMarginAutoRatio.value
+    }
+  }
+)
 
 const triggerPriceTip = computed(() => {
   const g = props.config?.grid
@@ -867,12 +967,13 @@ const isProfitTooLow = computed(() => {
 })
 
 // 手动模式（非多因子筛选）不支持单币止盈：隐藏开关并强制关闭，
-// 避免与机器人风控止盈重复触发
+// 避免与机器人风控止盈重复触发；同时手动模式单币运行，不需要全部持仓占用率
 watch(
   () => props.isScanner,
   (scanner) => {
     if (!scanner && props.config?.grid) {
       props.config.grid.pair_tp_enabled = false
+      props.config.grid.total_margin_limit_enable = false
     }
   },
   { immediate: true }
@@ -900,6 +1001,12 @@ watch(
     if (g.pair_tp_ratio === undefined) g.pair_tp_ratio = 3.0
     if (g.pair_tp_amount === undefined) g.pair_tp_amount = 10
     if (g.dynamic_whitelist_interval_hours == null) g.dynamic_whitelist_interval_hours = 2
+    // 保证金占用风控兜底（老配置无此字段）
+    if (g.pair_margin_limit_enable === undefined) g.pair_margin_limit_enable = false
+    if (g.pair_margin_ratio === undefined) g.pair_margin_ratio = 10
+    if (g.total_margin_limit_enable === undefined) g.total_margin_limit_enable = false
+    if (g.total_margin_ratio === undefined) g.total_margin_ratio = 50
+    if (g.total_margin_ratio_manual === undefined) g.total_margin_ratio_manual = false
   },
   { immediate: true }
 )
