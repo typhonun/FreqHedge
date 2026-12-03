@@ -519,16 +519,32 @@ class PositionService:
                 if anchor <= 0:
                     continue
 
+                # ★ 动态加仓步长：与 GridBotBase._grid_add_step_mult 同口径，
+                #   mult = 1 + factor * streak^1.5，仅加仓链使用，减仓链不变
+                add_step = step
+                if bool(g.get("dynamic_step_enable")):
+                    try:
+                        streak = int(float(custom.get("grid_add_streak") or 0))
+                    except (TypeError, ValueError):
+                        streak = 0
+                    if streak > 0:
+                        try:
+                            factor = float(g.get("dynamic_step_factor", 0.2) or 0.0)
+                        except (TypeError, ValueError):
+                            factor = 0.2
+                        if factor > 0:
+                            add_step = step * (1.0 + factor * (streak ** 1.5))
+
                 lo = lower if lower > 0 else 0.0
                 hi = upper if upper > 0 else float("inf")
                 add_chain, reduce_lines = [], []
                 if is_short:
-                    p = anchor + step
+                    p = anchor + add_step
                     for _ in range(count + 2):
                         if p > hi:
                             break
                         add_chain.append(p)
-                        p += step
+                        p += add_step
                     p = anchor - step
                     for _ in range(count + 2):
                         if p < lo:
@@ -536,12 +552,12 @@ class PositionService:
                         reduce_lines.append(p)
                         p -= step
                 else:
-                    p = anchor - step
+                    p = anchor - add_step
                     for _ in range(count + 2):
                         if p < lo:
                             break
                         add_chain.append(p)
-                        p -= step
+                        p -= add_step
                     p = anchor + step
                     for _ in range(count + 2):
                         if p > hi:
