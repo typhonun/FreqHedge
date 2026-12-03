@@ -592,6 +592,28 @@ class GridBotBase(DcaTpBotBase):
         add_step = step * self._grid_add_step_mult(trade)
         return anchor_price + add_step if self._is_short else anchor_price - add_step
 
+    def _grid_unrealized_usdt(self, trade, rate: float) -> float:
+        """分格口径浮动盈亏（USDT）：Σ (rate-entry)*qty - 预估手续费。
+        与 grid_reduce_multi 的已实现记账公式一致（gross - est_fee）。"""
+        positions = self._get_grid_positions(trade)
+        if rate <= 0 or not positions:
+            return 0.0
+        fee_rate = float(getattr(trade, "fee_close", 0.0005) or 0.0005) + float(
+            getattr(trade, "fee_open", 0.0005) or 0.0005
+        )
+        total = 0.0
+        for slot in positions.values():
+            if not isinstance(slot, dict):
+                continue
+            entry = float(slot.get("entry", 0.0) or 0.0)
+            qty = float(slot.get("qty", 0.0) or 0.0)
+            if entry <= 0 or qty <= 0 or not np.isfinite(entry) or not np.isfinite(qty):
+                continue
+            gross = (entry - rate) * qty if self._is_short else (rate - entry) * qty
+            est_fee = (entry + rate) * qty * (fee_rate / 2.0)
+            total += gross - est_fee
+        return total
+
     def _anchor_level_chains(self, anchor, step, lower, upper, add_step=None):
         """从锚点向两侧生成预期加/减仓价位链（限制在动态区间内，最多 count+2 条）。
         add_step 为加仓侧动态步长，缺省回退 step。"""
@@ -1842,6 +1864,27 @@ class GridBotBase(DcaTpBotBase):
                 filled_price = entry_price
                 self._clear_full_reduce_retry(trade)
                 self._set(trade, "grid_pending_reduce", [])
+                # ★ 尾仓整笔平仓前先按分格口径累加已实现盈亏，避免单币止盈少算
+                _rp = self._get_grid_positions(trade)
+                if _rp:
+                    _fee_rate = float(getattr(trade, "fee_close", 0.0005) or 0.0005) + float(
+                        getattr(trade, "fee_open", 0.0005) or 0.0005
+                    )
+                    _realized = 0.0
+                    for _slot in _rp.values():
+                        if not isinstance(_slot, dict):
+                            continue
+                        _e = float(_slot.get("entry", 0.0) or 0.0)
+                        _q = float(_slot.get("qty", 0.0) or 0.0)
+                        if _e <= 0 or _q <= 0:
+                            continue
+                        _gross = (filled_price - _e) * _q if not self._is_short else (_e - filled_price) * _q
+                        _realized += _gross - (_e + filled_price) * _q * (_fee_rate / 2.0)
+                    if np.isfinite(_realized):
+                        self._set(
+                            trade, "grid_realized_profit",
+                            self._get_float(trade, "grid_realized_profit", 0.0) + _realized,
+                        )
                 self._set_grid_positions(trade, {})
                 # ★ 动态加仓步长：尾仓全平后完全复位
                 self._set(trade, "grid_add_streak", 0)
@@ -2362,21 +2405,28 @@ class GridBotBase(DcaTpBotBase):
                 positions = self._get_grid_positions(trade)
                 actual_amount = float(getattr(trade, "amount", 0) or 0)
                 if positions and actual_amount > 0:
-                    # 统一使用 Freqtrade 加权均价口径：
-                    # realized_profit = 已平仓订单的真实累计盈亏(USDT，含手续费，
-                    # 由 recalc_trade_from_orders 在每次成交后刷新)
-                    # calculate_profit(rate) = 未实现盈亏，同样基于 trade.open_rate
-                    # 两者相加才是该交易对的真实总盈亏，避免分格账本与均价账本混算。
-                    realized_usdt = float(getattr(trade, "realized_profit", 0.0) or 0.0)
+                    # ★ 分格口径总盈亏 = grid_realized_profit（已实现，按每格 entry 记账）
+                    #   + 分格浮盈。不能用 freqtrade trade 级 realized_profit：网格减仓价常低于
+                    #   加权均价，trade 级会把每次减仓记成亏损
+                    #   导致阈值被显著低估、止盈严重滞后。
                     try:
-                        prof = trade.calculate_profit(rate)
-                        unrealized_usdt = float(prof.profit_abs or 0.0)
-                        total_pair_profit_usdt = float(prof.total_profit or 0.0)
+                        realized_usdt = self._get_float(trade, "grid_realized_profit", 0.0)
+                        unrealized_usdt = self._grid_unrealized_usdt(trade, rate)
+                        if not np.isfinite(unrealized_usdt):
+                            raise ValueError("unrealized not finite")
+                        total_pair_profit_usdt = realized_usdt + unrealized_usdt
                     except Exception:
-                        unrealized_usdt = 0.0
-                        total_pair_profit_usdt = realized_usdt + float(
-                            trade.calc_profit(rate) or 0.0
-                        )
+                        # 兜底：freqtrade 加权均价口径
+                        realized_usdt = float(getattr(trade, "realized_profit", 0.0) or 0.0)
+                        try:
+                            prof = trade.calculate_profit(rate)
+                            unrealized_usdt = float(prof.profit_abs or 0.0)
+                            total_pair_profit_usdt = float(prof.total_profit or 0.0)
+                        except Exception:
+                            unrealized_usdt = 0.0
+                            total_pair_profit_usdt = realized_usdt + float(
+                                trade.calc_profit(rate) or 0.0
+                            )
 
                     tp_mode = str(g.get("pair_tp_mode", "ratio")).lower()
                     if tp_mode == "amount":

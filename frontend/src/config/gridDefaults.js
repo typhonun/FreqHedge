@@ -34,7 +34,7 @@ export const GRID_DEFAULTS = Object.freeze({
   pair_margin_ratio: 10,            // 单交易对占用率上限（%），默认 10%
   total_margin_limit_enable: false, // 全部持仓最大保证金占用比例开关
   total_margin_ratio: 50,          // 全部持仓占用率上限（%），默认 50%；启用时自动=pair_margin_ratio×最大持仓数
-  total_margin_ratio_manual: false, // 用户是否手动指定过占用率（自动调整用，后端忽略）
+  total_margin_ratio_manual: false,
 
   // ★ 动态加仓步长（连续加仓时加宽间距，仅影响加仓，减仓不变）
   dynamic_step_enable: false,     // 动态加仓步长开关
