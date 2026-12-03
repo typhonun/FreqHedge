@@ -96,6 +96,29 @@
             </el-select>
           </el-form-item>
         </div>
+
+        <!-- 第三行：动态加仓步长 -->
+        <div class="form-row">
+          <el-form-item label="动态加仓步长" class="form-item-half" label-width="120px">
+            <div class="input-with-icon">
+              <el-switch v-model="config.grid.dynamic_step_enable" />
+              <el-input-number
+                v-model="config.grid.dynamic_step_factor"
+                :min="0" :max="2" :step="0.05" :precision="2"
+                controls-position="right" class="num-input"
+                :disabled="!config.grid.dynamic_step_enable"
+              />
+              <el-tooltip placement="top" effect="dark">
+                <template #content>
+                  连续加仓时自动加宽加仓间距：mult = 1 + 系数 × 持仓格数^1.5<br/>
+                  每次减仓（止盈/手动）回退一阶计数；手动全平、单币止盈、<br/>
+                  全局止损、空仓后完全复位。仅影响加仓，减仓步长不变
+                </template>
+                <el-icon class="section-label__info"><InfoFilled /></el-icon>
+              </el-tooltip>
+            </div>
+          </el-form-item>
+        </div>
       </div>
 
       <!-- ── 3. 保证金占用 ── -->
@@ -1007,6 +1030,9 @@ watch(
     if (g.total_margin_limit_enable === undefined) g.total_margin_limit_enable = false
     if (g.total_margin_ratio === undefined) g.total_margin_ratio = 50
     if (g.total_margin_ratio_manual === undefined) g.total_margin_ratio_manual = false
+    // 动态加仓步长兜底（老配置无此字段）
+    if (g.dynamic_step_enable === undefined) g.dynamic_step_enable = false
+    if (g.dynamic_step_factor === undefined) g.dynamic_step_factor = 0.2
   },
   { immediate: true }
 )
