@@ -490,6 +490,7 @@ async def dynamic_whitelist_scan(bot_id: int, payload: DynamicWhitelistRequest):
         whitelist_enabled = bool(grid_config.get("dynamic_whitelist", False))
         # 对冲模式：多空两个独立机器人共用同一对冲评分榜，固定单币轮换
         is_hedge_grid = bool(grid_config.get("hedge_mode"))
+        whitelist_enabled = whitelist_enabled or is_hedge_grid
     else:
         side_cfg = bot.get(f"{side}Config") or bot.get("longConfig") or {}
         ps_cfg = side_cfg.get("pair_switch") or {}
@@ -514,12 +515,8 @@ async def dynamic_whitelist_scan(bot_id: int, payload: DynamicWhitelistRequest):
     })
 
     try:
-        # 对冲模式：联合止盈换币 —— 对侧机器人仍有持仓时延迟换币。
-        # 先 flat 一侧写入 hedge_pending_switch_{group} 标记（策略侧据此禁止在旧币重开），
-        # 等对侧 flat 触发扫描时发现本侧已 flat，即可联合换币。
-        # 对侧已停止或无持仓时直接放行（单边续跑，对侧白名单仍会同步，重启后同币）。
-        # hedge_joint_switch=False 时关闭联合等待：各自平仓即换，对侧随后同步同一白名单。
-        joint_switch = is_hedge_grid and bool(grid_config.get("hedge_joint_switch", True))
+        # 对冲模式仅在 combo_tp 完成两侧平仓后扫描；仍需防止并发调用时对侧持仓。
+        joint_switch = is_hedge_grid
         if joint_switch:
             peer_bot = _find_hedge_peer(bot, grid_config, side)
             peer_running = bool(peer_bot and peer_bot.get("status") == "running")
@@ -675,19 +672,48 @@ async def dynamic_whitelist_scan(bot_id: int, payload: DynamicWhitelistRequest):
             except Exception as e:
                 print(f"[API] 同步区间到 kv 失败（非致命）: {e}")
 
-        # 白名单无变化：不清运行时 KV、不重写配置、不重启，仅刷新状态时间戳
+        # 白名单无变化时，对冲仍需同步配置并重启两侧，以复位 combo_tp 平仓后的网格状态。
         if whitelist_unchanged:
-            # 对冲模式：白名单未变也视为联合换币完成（最优币未换），清除挂起标记放行开仓
+            restarted = False
+            peer_restarted = False
             if is_hedge_grid:
-                try:
-                    group = str(grid_config.get("hedge_group") or f"bot_{bot_id}")
-                    ConfigManager.set_bot_kv(f"hedge_pending_switch_{group}", {"pending": False})
-                except Exception:
-                    pass
+                latest_bot = BotManager.get(bot_id)
+                if latest_bot and latest_bot.get("status") == "running":
+                    await asyncio.to_thread(BotManager.restart, bot_id, True)
+                    restarted = True
+
+                peer_bot = _find_hedge_peer(bot, grid_config, side)
+                if not peer_bot:
+                    ConfigManager.set_bot_kv(lock_key, {"scanning": False, "updated_at": _time.time()})
+                    return {"success": False, "error": "未找到对冲对侧机器人，无法同步换币"}
+                peer_side = "short" if side == "long" else "long"
+                peer_ok = await asyncio.to_thread(
+                    ConfigService.update_whitelist,
+                    peer_bot["id"], peer_side, new_whitelist,
+                )
+                if not peer_ok:
+                    ConfigManager.set_bot_kv(lock_key, {"scanning": False, "updated_at": _time.time()})
+                    return {"success": False, "error": "对冲对侧白名单同步失败"}
+                peer_latest = BotManager.get(peer_bot["id"])
+                if peer_latest and peer_latest.get("status") == "running":
+                    await asyncio.to_thread(BotManager.restart, peer_bot["id"], True)
+                    peer_restarted = True
+                ConfigManager.set_bot_kv(
+                    _whitelist_state_key(peer_bot["id"], peer_side),
+                    {
+                        "whitelist": new_whitelist,
+                        "new_pair": new_pair,
+                        "restarted": peer_restarted,
+                        "synced_from": bot_id,
+                        "applied_at": _time.time(),
+                    },
+                )
+                group = str(grid_config.get("hedge_group") or f"bot_{bot_id}")
+                ConfigManager.set_bot_kv(f"hedge_pending_switch_{group}", {"pending": False})
             ConfigManager.set_bot_kv(state_key, {
                 "whitelist": new_whitelist,
                 "new_pair": new_pair,
-                "restarted": False,
+                "restarted": restarted,
                 "unchanged": True,
                 "applied_at": _time.time(),
             })
@@ -703,9 +729,14 @@ async def dynamic_whitelist_scan(bot_id: int, payload: DynamicWhitelistRequest):
                 "new_pair": new_pair,
                 "new_pair_range": new_pair_range,
                 "new_whitelist": new_whitelist,
-                "restarted": False,
+                "restarted": restarted and (peer_restarted if is_hedge_grid else True),
                 "unchanged": True,
-                "message": f"白名单无变化（{new_pair} 已在有效名单内），无需重启",
+                "message": f"白名单无变化（{new_pair} 已在有效名单内）"
+                           + (
+                               "，对冲两侧已重启"
+                               if is_hedge_grid and restarted and peer_restarted
+                               else ("，对冲白名单已同步" if is_hedge_grid else "，无需重启")
+                           ),
             }
 
         # 重启前清理旧的动态区间 KV，防止重启后回退到历史区间（仅网格）
@@ -730,40 +761,36 @@ async def dynamic_whitelist_scan(bot_id: int, payload: DynamicWhitelistRequest):
 
         # 对冲模式：把对侧机器人同步切换到同一白名单，保证多空始终对冲同一交易对
         if is_hedge_grid:
-            try:
-                peer_bot = _find_hedge_peer(bot, grid_config, side)
-                if peer_bot:
-                    peer_side = "short" if side == "long" else "long"
-                    peer_ok = await asyncio.to_thread(
-                        ConfigService.update_whitelist,
-                        peer_bot["id"], peer_side, new_whitelist,
-                    )
-                    peer_restarted = False
-                    if peer_ok:
-                        peer_latest = BotManager.get(peer_bot["id"])
-                        if peer_latest and peer_latest.get("status") == "running":
-                            await asyncio.to_thread(BotManager.restart, peer_bot["id"], True)
-                            peer_restarted = True
-                        ConfigManager.set_bot_kv(
-                            _whitelist_state_key(peer_bot["id"], peer_side),
-                            {
-                                "whitelist": new_whitelist,
-                                "new_pair": new_pair,
-                                "restarted": peer_restarted,
-                                "synced_from": bot_id,
-                                "applied_at": _time.time(),
-                            },
-                        )
-                        print(f"[API] 对冲对侧机器人已同步 | peer={peer_bot['id']} side={peer_side} pairs={new_whitelist}")
-            except Exception as e:
-                print(f"[API] 对冲对侧机器人同步失败（非致命）: {e}")
+            peer_bot = _find_hedge_peer(bot, grid_config, side)
+            if not peer_bot:
+                raise RuntimeError("未找到对冲对侧机器人，无法同步换币")
+            peer_side = "short" if side == "long" else "long"
+            peer_ok = await asyncio.to_thread(
+                ConfigService.update_whitelist,
+                peer_bot["id"], peer_side, new_whitelist,
+            )
+            if not peer_ok:
+                raise RuntimeError("对冲对侧白名单同步失败")
+            peer_latest = BotManager.get(peer_bot["id"])
+            peer_restarted = False
+            if peer_latest and peer_latest.get("status") == "running":
+                await asyncio.to_thread(BotManager.restart, peer_bot["id"], True)
+                peer_restarted = True
+            ConfigManager.set_bot_kv(
+                _whitelist_state_key(peer_bot["id"], peer_side),
+                {
+                    "whitelist": new_whitelist,
+                    "new_pair": new_pair,
+                    "restarted": peer_restarted,
+                    "synced_from": bot_id,
+                    "applied_at": _time.time(),
+                },
+            )
+            print(f"[API] 对冲对侧机器人已同步 | peer={peer_bot['id']} side={peer_side} pairs={new_whitelist}")
 
-            # 联合换币完成：清除挂起标记，放行两侧在新白名单开仓
-            try:
-                group = str(grid_config.get("hedge_group") or f"bot_{bot_id}")
-                ConfigManager.set_bot_kv(f"hedge_pending_switch_{group}", {"pending": False})
-            except Exception:
-                pass
+            # 两侧白名单和重启均成功后，清除挂起标记放行开仓
+            group = str(grid_config.get("hedge_group") or f"bot_{bot_id}")
+            ConfigManager.set_bot_kv(f"hedge_pending_switch_{group}", {"pending": False})
 
         ConfigManager.set_bot_kv(state_key, {
             "whitelist": new_whitelist,

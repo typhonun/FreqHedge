@@ -193,7 +193,7 @@
           </el-form-item>
 
           <!-- 所有持仓最大保证金占用比例（仅多因子模式：手动模式单币无需总量限制） -->
-          <el-form-item v-if="isScanner" label="全部持仓占用率" class="form-item-half" label-width="120px">
+          <el-form-item v-if="isScanner && !isHedgeMode" label="全部持仓占用率" class="form-item-half" label-width="120px">
             <div class="input-with-icon">
               <el-switch v-model="config.grid.total_margin_limit_enable" />
               <el-input-number
@@ -226,7 +226,7 @@
 
         <div class="form-row">
           <!-- 单交易对整体止盈开关（仅多因子筛选模式显示，手动模式由机器人风控止盈兜底） -->
-          <el-form-item v-if="isScanner" label="单币止盈" class="form-item-half" label-width="110px">
+          <el-form-item v-if="isScanner && !isHedgeMode" label="单币止盈" class="form-item-half" label-width="110px">
             <div class="input-with-icon">
               <el-switch v-model="config.grid.pair_tp_enabled" />
               <el-tooltip
@@ -261,7 +261,7 @@
         </div>
 
         <!-- 开启单币止盈后的阈值配置区（仅多因子筛选模式） -->
-        <div v-if="isScanner && config.grid.pair_tp_enabled" class="pair-tp-subbox">
+        <div v-if="isScanner && !isHedgeMode && config.grid.pair_tp_enabled" class="pair-tp-subbox">
           <div class="pair-tp-row">
             <el-radio-group v-model="config.grid.pair_tp_mode" size="small">
               <el-radio-button value="ratio">收益率 (%)</el-radio-button>
@@ -377,22 +377,22 @@
           </el-form-item>
 
           <!-- 动态白名单开关（仅多因子模式显示） -->
-          <el-form-item v-if="isScanner" label="动态白名单" class="form-item-half" label-width="110px">
+          <el-form-item v-if="isScanner && !isHedgeMode" label="动态白名单" class="form-item-half" label-width="110px">
             <div class="input-with-icon">
               <el-switch v-model="config.grid.dynamic_whitelist" />
-              <el-tooltip placement="top" effect="dark" :content="config.grid?.hedge_mode ? '对冲模式：多空两侧均止盈归零（联合止盈）后自动重新扫描最优对冲币并同步换币' : '平仓后或按设定间隔自动重新扫描，选择最优交易对替换白名单'">
+              <el-tooltip placement="top" effect="dark" content="平仓后或按设定间隔自动重新扫描，选择最优交易对替换白名单">
                 <el-icon class="section-label__info"><InfoFilled /></el-icon>
               </el-tooltip>
             </div>
           </el-form-item>
         </div>
 
-        <!-- 对冲模式：联合止盈换币（两侧均空仓才刷新白名单；关闭则各自平仓即换，对侧随后同步） -->
-        <div v-if="isScanner && config.grid.hedge_mode" class="form-row">
+        <!-- 对冲模式：联合止盈换币（combo_tp 触发后是否自动换币） -->
+        <div v-if="isScanner && isHedgeMode" class="form-row">
           <el-form-item label="联合止盈换币" class="form-item-half" label-width="110px">
             <div class="input-with-icon">
               <el-switch v-model="config.grid.hedge_joint_switch" />
-              <el-tooltip placement="top" effect="dark" content="开启：多空两侧均空仓（联合止盈）后才重新扫描并同步换币；关闭：任一侧平仓即换币，对侧随后同步到同一交易对">
+              <el-tooltip placement="top" effect="dark" content="开启：组合风控「联合止盈」达标统一平仓后，重新扫描并同步切换对冲币；关闭：不自动换币">
                 <el-icon class="section-label__info"><InfoFilled /></el-icon>
               </el-tooltip>
             </div>
@@ -524,6 +524,8 @@ const props = defineProps({
   botId: { type: [Number, String], default: null },
   maxOpenTrades: { type: Number, default: 1 },
 })
+
+const isHedgeMode = computed(() => !!props.config?.grid?.hedge_mode)
 
 const emit = defineEmits(['timeframe-change', 'min-capital-change'])
 const minNotionalFromApi = ref(10)
@@ -1088,8 +1090,11 @@ watch(
   () => props.config?.grid?.hedge_mode,
   (val) => {
     const g = props.config?.grid
-    if (val && g && g.hedge_joint_switch == null) {
-      g.hedge_joint_switch = true
+    if (val && g) {
+      g.dynamic_whitelist = true
+      g.pair_tp_enabled = false
+      g.total_margin_limit_enable = false
+      if (g.hedge_joint_switch == null) g.hedge_joint_switch = true
     }
   },
   { immediate: true }

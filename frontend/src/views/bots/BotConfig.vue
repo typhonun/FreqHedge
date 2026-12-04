@@ -1258,9 +1258,12 @@ const loadBotDetail = async () => {
         botBaseInfo.value.tradingMode = 'futures'
       }
       cachedHedgePairs.value = JSON.parse(JSON.stringify(botBaseInfo.value.pair))
-      // 旧对冲配置可能没有该字段，默认开启联合止盈换币（与后端默认一致）
-      if (strategyConfig.grid && strategyConfig.grid.hedge_joint_switch == null) {
-        strategyConfig.grid.hedge_joint_switch = true
+      // 还原原始组名（去掉 -多/-空 后缀）和原始总资金（单边 × 2）
+      const origName = String(data.name || '').replace(/-多$|-空$/, '') || 'hedge'
+      botBaseInfo.value.name = origName
+      const singleCapital = Number(data.capital) || 0
+      if (singleCapital > 0) {
+        botBaseInfo.value.capital = singleCapital * 2
       }
     } else if (
       (rawPairs.length > 0 && typeof rawPairs[0] === 'object' && rawPairs[0].direction)
@@ -1884,6 +1887,15 @@ const buildPayload = () => {
     }
   }
 
+  if (pairSelectMode.value === 'hedge' && strategyConfig.grid) {
+    strategyConfig.grid.dynamic_whitelist = true
+    strategyConfig.grid.pair_tp_enabled = false
+    strategyConfig.grid.total_margin_limit_enable = false
+    if (strategyConfig.grid.hedge_joint_switch == null) {
+      strategyConfig.grid.hedge_joint_switch = true
+    }
+  }
+
   // ★ 非对冲模式清除对冲标记（含从对冲切走/复制对冲机器人），避免后端误判
   if (strategyConfig.grid && pairSelectMode.value !== 'hedge') {
     strategyConfig.grid.hedge_mode = false
@@ -1993,7 +2005,10 @@ const buildHedgePayloads = () => {
     g.hedge_side = side
     g.hedge_group = group
     g.hedge_peer_id = peerId
-    g.hedge_joint_switch = grid.hedge_joint_switch ?? true
+    g.dynamic_whitelist = true
+    g.pair_tp_enabled = false
+    g.total_margin_limit_enable = false
+    if (g.hedge_joint_switch == null) g.hedge_joint_switch = true
     g.smart_range_mode = g.smart_range_mode || 'moderate'
     g.lower_price = 0
     g.upper_price = 0
@@ -2238,6 +2253,8 @@ const saveHedgeBots = async () => {
     strategyConfig.grid.hedge_peer_id = peerId
     startBot(ownId)
     startBot(peerId)
+    // 更新 savedPayload 避免互写 peer_id 后被视为有未保存修改
+    updateSnapshot()
   } else {
     // 新建：先创建两个机器人，再互写 peer_id 回写配置
     const createdLong = await createBot(longItem.data)
@@ -2420,6 +2437,7 @@ const syncConfig = async ({ silent = true } = {}) => {
       if (peer && peerId) {
         await axios.put(`${API}/bots/${peerId}`, peer.data)
       }
+      updateSnapshot()
       return true
     }
 
@@ -2608,10 +2626,6 @@ watch(pairSelectMode, (mode, oldMode) => {
     if (botBaseInfo.value.tradingMode === 'spot') {
       botBaseInfo.value.tradingMode = 'futures'
       ElMessage.info('对冲模式需要合约交易（含做空），已切换为合约模式')
-    }
-    // 对冲模式默认开启联合止盈换币（与后端默认一致）
-    if (strategyConfig.grid && strategyConfig.grid.hedge_joint_switch == null) {
-      strategyConfig.grid.hedge_joint_switch = true
     }
   } else if (mode === 'scanner') {
     stashOutgoing()

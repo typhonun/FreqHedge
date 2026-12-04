@@ -329,6 +329,8 @@ class GridBotBase(DcaTpBotBase):
 
     def _dynamic_whitelist_enabled(self) -> bool:
         """网格策略：多因子模式下读取 grid.dynamic_whitelist（DCA 走 pair_switch 配置）"""
+        if self._grid_cfg().get("hedge_mode"):
+            return True
         if super()._dynamic_whitelist_enabled():
             return True
         return bool(self._grid_cfg().get("dynamic_whitelist", False))
@@ -794,7 +796,11 @@ class GridBotBase(DcaTpBotBase):
         pair_en = bool(g.get("pair_margin_limit_enable", False))
         # 全部持仓占用率仅多因子模式有意义：手动模式单币运行（无 smart_range_mode），
         # 与单交易对限制重复，直接忽略
-        total_en = bool(g.get("total_margin_limit_enable", False)) and bool(g.get("smart_range_mode"))
+        total_en = (
+            bool(g.get("total_margin_limit_enable", False))
+            and bool(g.get("smart_range_mode"))
+            and not bool(g.get("hedge_mode"))
+        )
         key = pair or (getattr(trade, "pair", "") or "")
         if not (pair_en or total_en):
             self._margin_limit_active.pop(key, None)
@@ -2455,6 +2461,7 @@ class GridBotBase(DcaTpBotBase):
             is_scanner_mode = bool(g.get("smart_range_mode"))
             if (
                     is_scanner_mode
+                    and not bool(g.get("hedge_mode"))
                     and bool(g.get("pair_tp_enabled", False))
                     and self._get_bool(trade, "grid_n_initialized", False)
             ):

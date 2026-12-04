@@ -449,7 +449,7 @@ class DcaTpBotBase(IStrategy):
         try:
             if self._bot_id is None or not self._dynamic_whitelist_enabled():
                 return
-            # 对冲模式：只在联合止盈（两侧均 flat）时由平仓触发换币，不做定时刷新
+            # 对冲模式只由 combo_tp 扫描入口换币，不做定时刷新
             if self._hedge_group():
                 return
             interval_h = self._dynamic_whitelist_interval_hours()
@@ -766,6 +766,11 @@ class DcaTpBotBase(IStrategy):
         动态白名单模式：平仓后先上锁阻止开仓，再触发扫描 -> 写配置 -> 生效 -> 解锁
         """
         try:
+            if self._hedge_group():
+                logger.info(
+                    f"{PAIR_SWITCH_TAG} 对冲模式仅由 combo_tp 事件触发换币扫描，忽略普通平仓"
+                )
+                return
             if not self._dynamic_whitelist_enabled():
                 logger.info(f"{PAIR_SWITCH_TAG} 动态白名单未启用，跳过扫描")
                 return
