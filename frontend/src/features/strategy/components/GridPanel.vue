@@ -118,6 +118,27 @@
               </el-tooltip>
             </div>
           </el-form-item>
+
+          <!-- 加仓金额衰减（倒金字塔） -->
+          <el-form-item label="加仓金额衰减" class="form-item-half" label-width="120px">
+            <div class="input-with-icon">
+              <el-switch v-model="config.grid.add_size_decay_enable" />
+              <el-input-number
+                v-model="config.grid.add_size_decay_factor"
+                :min="0.1" :max="1" :step="0.05" :precision="2"
+                controls-position="right" class="num-input"
+                :disabled="!config.grid.add_size_decay_enable"
+              />
+              <el-tooltip placement="top" effect="dark">
+                <template #content>
+                  倒金字塔资金递减：单次加仓保证金 = 基础金额 × 系数^持仓格数<br/>
+                  例如系数 0.9：第 1 次加仓 ×0.9，第 2 次 ×0.81，越深越小；<br/>
+                  减仓释放格子后自动回升。仅影响加仓，首仓/减仓不变
+                </template>
+                <el-icon class="section-label__info"><InfoFilled /></el-icon>
+              </el-tooltip>
+            </div>
+          </el-form-item>
         </div>
       </div>
 
@@ -1033,6 +1054,9 @@ watch(
     // 动态加仓步长兜底（老配置无此字段）
     if (g.dynamic_step_enable === undefined) g.dynamic_step_enable = false
     if (g.dynamic_step_factor === undefined) g.dynamic_step_factor = 0.2
+    // 加仓金额衰减兜底（老配置无此字段）
+    if (g.add_size_decay_enable === undefined) g.add_size_decay_enable = false
+    if (g.add_size_decay_factor === undefined) g.add_size_decay_factor = 0.9
   },
   { immediate: true }
 )

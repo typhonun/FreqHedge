@@ -592,6 +592,32 @@ class GridBotBase(DcaTpBotBase):
         add_step = step * self._grid_add_step_mult(trade)
         return anchor_price + add_step if self._is_short else anchor_price - add_step
 
+    def _grid_add_size_mult(self, trade) -> float:
+        """加仓金额衰减系数（倒金字塔 Anti-Martingale）：
+        mult = factor ^ 当前持仓格数。仅作用于加仓保证金，首仓/减仓不受影响；
+        减仓释放格子后系数自动回升。"""
+        g = self._grid_cfg()
+        if not bool(g.get("add_size_decay_enable", False)):
+            return 1.0
+        try:
+            n = len(self._get_grid_positions(trade))
+        except Exception:
+            n = 0
+        if n <= 0:
+            return 1.0
+        try:
+            factor = float(g.get("add_size_decay_factor", 0.9) or 0.0)
+        except Exception:
+            factor = 0.9
+        if factor <= 0 or not np.isfinite(factor):
+            return 1.0
+        mult = factor ** n
+        return mult if np.isfinite(mult) and mult > 0 else 1.0
+
+    def _calc_grid_add_amount(self, trade, price: float) -> float:
+        """加仓保证金 = 基础单格保证金 × 衰减系数（decay 在最小保证金钳制前应用）。"""
+        return self._calc_grid_amount(trade, price, decay=True)
+
     def _grid_unrealized_usdt(self, trade, rate: float) -> float:
         """分格口径浮动盈亏（USDT）：Σ (rate-entry)*qty - 预估手续费。
         与 grid_reduce_multi 的已实现记账公式一致（gross - est_fee）。"""
@@ -1189,7 +1215,7 @@ class GridBotBase(DcaTpBotBase):
                         return None
 
                     restart_price = action_price
-                    buy_usdt = self._calc_grid_amount(trade, restart_price)
+                    buy_usdt = self._calc_grid_add_amount(trade, restart_price)
                     if buy_usdt <= 0 or pd.isna(buy_usdt) or np.isinf(buy_usdt):
                         return None
 
@@ -1573,7 +1599,7 @@ class GridBotBase(DcaTpBotBase):
 
             # 跳空时本根 K 线只加 1 格，金额固定 1 格，绝不放大
             # 成交后由 order_filled 以实际成交价重新锚定基准
-            base_buy_usdt = self._calc_grid_amount(trade, close_price)
+            base_buy_usdt = self._calc_grid_add_amount(trade, close_price)
             if base_buy_usdt <= 0 or pd.isna(base_buy_usdt):
                 return None
 
@@ -2483,7 +2509,7 @@ class GridBotBase(DcaTpBotBase):
     # 工具函数
     # ============================================================
 
-    def _calc_grid_amount(self, trade, price: float) -> float:
+    def _calc_grid_amount(self, trade, price: float, decay: bool = False) -> float:
         g = self._grid_cfg()
         amount_per_grid = self._cfg_float(g, "amount_per_grid", 0.0)
         mode = self._amount_mode()
@@ -2531,6 +2557,10 @@ class GridBotBase(DcaTpBotBase):
             min_notional = 5.0
 
         min_margin_needed = min_notional / leverage
+
+        # ★ 倒金字塔衰减：在最小保证金钳制之前应用，保证不低于交易所下限
+        if decay:
+            per_grid *= self._grid_add_size_mult(trade)
 
         if per_grid < min_margin_needed:
             per_grid = min_margin_needed

@@ -39,6 +39,10 @@ export const GRID_DEFAULTS = Object.freeze({
   // ★ 动态加仓步长（连续加仓时加宽间距，仅影响加仓，减仓不变）
   dynamic_step_enable: false,     // 动态加仓步长开关
   dynamic_step_factor: 0.2,       // 步长增长系数：mult = 1 + factor * streak^1.5
+
+  // ★ 加仓金额衰减（倒金字塔 Anti-Martingale：越深仓位单次加仓越小）
+  add_size_decay_enable: false,   // 加仓金额衰减开关
+  add_size_decay_factor: 0.9,     // 每格衰减比例：金额 = 基础金额 × factor^持仓格数
 })
 
 export function getDefaultGridConfig() {
