@@ -34,10 +34,10 @@
       <!-- 绝对价格输入框，多因子模式下隐藏 -->
       <div class="form-row" v-if="!isScanner">
         <el-form-item label="网格下限价" class="form-item-half">
-          <el-input-number v-model="config.grid.lower_price" :min="0" :step="100" controls-position="right" class="num-input" />
+          <el-input-number v-model="config.grid.lower_price" :min="0" :step="100" controls-position="right" class="num-input" :precision="priceInputPrecision" />
         </el-form-item>
         <el-form-item label="网格上限价" class="form-item-half">
-          <el-input-number v-model="config.grid.upper_price" :min="0" :step="100" controls-position="right" class="num-input" />
+          <el-input-number v-model="config.grid.upper_price" :min="0" :step="100" controls-position="right" class="num-input" :precision="priceInputPrecision" />
         </el-form-item>
       </div>
     </div>
@@ -345,6 +345,7 @@
                 :min="0" :step="10"
                 controls-position="right"
                 class="num-input"
+                :precision="priceInputPrecision"
                 :class="triggerPriceError ? 'is-error' : ''"
               />
               <div v-if="triggerPriceTip" class="inline-hint" :class="triggerPriceError ? 'is-error' : 'is-info'">
@@ -522,6 +523,25 @@ let pairLimitsTimer = null
 const loadingSuggest = ref(0)
 const lastSuggestInfo = ref('')
 const currentPrice = ref(null)
+// ★ tick 精度对应的价格小数位（null = 未知）
+const pricePrecision = ref(null)
+const priceInputPrecision = computed(() =>
+  Number.isInteger(pricePrecision.value) ? pricePrecision.value : undefined
+)
+
+const loadPricePrecision = async () => {
+  pricePrecision.value = null
+  if (!props.botId || !props.pair) return
+  try {
+    const { data } = await axios.get(`${API}/chart/pair-precision/${props.botId}`, {
+      params: { pair: props.pair, side: props.direction },
+    })
+    const d = data?.decimals
+    pricePrecision.value = (d === null || d === undefined) ? null : Number(d)
+  } catch (e) {
+    pricePrecision.value = null
+  }
+}
 const showGridPreview = ref(false)
 const PRICE_REFRESH_INTERVAL = 30000
 let priceRefreshTimer = null
@@ -889,6 +909,7 @@ watch(() => props.config.grid.stop_below_lower, (val) => {
 })
 
 onMounted(async () => {
+  loadPricePrecision()
   await initDefaultRange()
   await refreshCurrentPrice()
   await refreshRuntimeGrid()
@@ -896,6 +917,9 @@ onMounted(async () => {
   priceRefreshTimer = setInterval(refreshCurrentPrice, PRICE_REFRESH_INTERVAL)
   runtimeGridTimer = setInterval(refreshRuntimeGrid, PRICE_REFRESH_INTERVAL)
 })
+
+// 交易对/机器人/方向变化时重新拉取 tick 精度
+watch([() => props.pair, () => props.botId, () => props.direction], loadPricePrecision)
 
 onBeforeUnmount(() => {
   if (priceRefreshTimer) {
@@ -949,9 +973,11 @@ const gridPreview = computed(() => {
     for (let i = 0; i <= count; i++) levels.push(currentLower + stepSize * i)
   }
 
+  // ★ 价格类文本按 tick 精度小数位渲染，未知时回退 4 位
+  const pd = Number.isInteger(pricePrecision.value) ? pricePrecision.value : 4
   const step0 = levels[1] - levels[0]
   const stepPct = (step0 / levels[0]) * 100
-  const stepText = `${step0.toFixed(2)} (${stepPct.toFixed(2)}%)`
+  const stepText = `${step0.toFixed(pd)} (${stepPct.toFixed(2)}%)`
 
   const profitMinPct = (step0 / levels[1]) * 100
   const profitMaxPct = (step0 / levels[0]) * 100
@@ -971,7 +997,7 @@ const gridPreview = computed(() => {
   let splitIdx = levels.findIndex(lv => lv >= refPrice)
   if (splitIdx === -1) splitIdx = count
 
-  const formatLv = (lv) => lv.toFixed(2)
+  const formatLv = (lv) => lv.toFixed(pd)
 
   let topLevels = []
   let bottomLevels = []
@@ -1015,7 +1041,7 @@ const gridPreview = computed(() => {
     bottomLevels,
     topLabel,
     bottomLabel,
-    refPriceText: refPrice.toFixed(2),
+    refPriceText: refPrice.toFixed(pd),
     tooNarrow,
     profitUsdt, // 返回毛利润
     feeCost,    // 返回手续费

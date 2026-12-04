@@ -146,6 +146,21 @@ def get_grid_levels(bot_id: int, dry_run: bool | None = Query(None)):
     return PositionService.get_grid_levels(bot_id=bot_id, dry_run=dry_run)
 
 
+@router.get("/pair-precision/{bot_id}")
+def get_pair_precision(
+    bot_id: int,
+    pair: str,
+    side: str | None = Query(None),
+    dry_run: bool | None = Query(None),
+):
+    """交易对 tick 精度对应的价格小数位（PRICE_FILTER），前端价格展示用"""
+    bot = BotManager.get(bot_id)
+    if not bot or (dry_run is not None and bool(bot.get("dryRun")) != dry_run):
+        return {"pair": pair, "decimals": None}
+    decimals = PositionService.get_price_decimals(bot_id=bot_id, pair=pair, side=side)
+    return {"pair": pair, "decimals": decimals}
+
+
 @router.get("/bot-positions/{bot_id}")
 def get_bot_positions(bot_id: int, dry_run: bool | None = Query(None)):
     bot = BotManager.get(bot_id)

@@ -246,7 +246,9 @@ const formatNumber = (row, column, value) => {
 
 const formatPrice = (row, column, value) => {
     if (value === null || value === undefined) return "-"
-    return Number(Number(value).toFixed(4))
+    // ★ 按交易所 tick 精度（price_decimals）渲染，未知时回退 4 位
+    const d = Number.isInteger(row?.price_decimals) ? row.price_decimals : 4
+    return Number(Number(value).toFixed(d))
 }
 
 const formatPercent = (row, column, value) => {
@@ -436,7 +438,9 @@ watch(
             // 额外处理限价退出的默认价格
             if (newAction === "limit_exit" && !actionForm.value.price) {
                 const rate = Number(currentTrade.value?.current_rate || currentTrade.value?.open_rate || 0)
-                actionForm.value.price = rate > 0 ? Number(rate.toFixed(4)) : null
+                const d = Number.isInteger(currentTrade.value?.price_decimals)
+                    ? currentTrade.value.price_decimals : 4
+                actionForm.value.price = rate > 0 ? Number(rate.toFixed(d)) : null
             }
         }
     }

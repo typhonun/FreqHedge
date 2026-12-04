@@ -22,6 +22,7 @@ from app.services.bot_runtime import (
     list_all_bots,
 )
 from app.services.exchange_service import ExchangeService
+from app.services.config_service import ConfigService
 
 # =========================================================
 # 缓存与锁
@@ -37,6 +38,7 @@ CUSTOM_DATA_CACHE_SECONDS = 3
 SNAPSHOT_CACHE_SECONDS = 5
 MAX_CURVE_POINTS = 500
 _offline_bots_cache = {}
+_price_decimals_cache = {}  # {(exchange, trading_mode, pair): decimals|None}
 
 # ★ 新增：线程锁与正在执行的字典（防止并发击穿）
 _snapshot_locks = {}  # {(bot_id, dry_run): threading.Lock()}
@@ -367,6 +369,62 @@ class PositionService:
         return value
 
     @staticmethod
+    def _bot_exchange_ctx(bot, side=None):
+        """解析 bot 的交易所名与交易模式（futures/spot），供精度查询使用。"""
+        exchange = None
+        trading_mode = None
+        acct = (bot or {}).get("exchangeAccountJson") or {}
+        if isinstance(acct, dict):
+            exchange = acct.get("exchange")
+        bot_id = (bot or {}).get("id")
+        if bot_id:
+            try:
+                cfg_path = ConfigService.config_path(int(bot_id), side or "long")
+                if cfg_path.exists():
+                    cfg = json.loads(cfg_path.read_text(encoding="utf-8"))
+                    if not exchange:
+                        exchange = (cfg.get("exchange") or {}).get("name")
+                    trading_mode = cfg.get("trading_mode") or trading_mode
+            except Exception:
+                pass
+        return exchange or "binance", (trading_mode or "futures")
+
+    @staticmethod
+    def _price_decimals(bot, pair, side=None):
+        """交易对 tick 精度对应的小数位数；无法解析返回 None。"""
+        if not pair:
+            return None
+        exchange, mode = PositionService._bot_exchange_ctx(bot, side)
+        key = (exchange, mode, pair)
+        if key not in _price_decimals_cache:
+            try:
+                _price_decimals_cache[key] = ExchangeService.get_price_decimals(
+                    pair, trading_mode=mode, exchange=exchange
+                )
+            except Exception:
+                _price_decimals_cache[key] = None
+        return _price_decimals_cache[key]
+
+    @staticmethod
+    def get_price_decimals(bot_id: int, pair: str, side: str | None = None):
+        """公开接口：按 bot 解析交易对价格小数位（tick 精度）。"""
+        bot = BotManager.get(bot_id)
+        if not bot:
+            return None
+        return PositionService._price_decimals(bot, pair, side)
+
+    @staticmethod
+    def _round_price(value, decimals):
+        """按 tick 精度舍入；decimals 为 None 时退回 8 位。"""
+        try:
+            v = float(value)
+        except (TypeError, ValueError):
+            return value
+        if decimals is None:
+            return round(v, 8)
+        return round(v, int(decimals))
+
+    @staticmethod
     def _grid_cfg(bot):
         cfg = (bot or {}).get("gridConfig") or {}
         if not isinstance(cfg, dict):
@@ -501,6 +559,8 @@ class PositionService:
                 pair = t.get("pair")
                 if not pair:
                     continue
+                # ★ tick 精度：图表线/预览价按交易所 PRICE_FILTER 小数位渲染
+                price_decimals = PositionService._price_decimals(bot, pair, side)
                 custom = custom_map.get(t.get("trade_id")) or {}
                 positions = PositionService._stored_json(custom.get("grid_positions"))
                 if not isinstance(positions, dict) or not positions:
@@ -583,14 +643,24 @@ class PositionService:
                 result.append({
                     "pair": pair,
                     "side": side,
-                    "anchor": round(anchor, 8),
+                    "price_decimals": price_decimals,
+                    "anchor": PositionService._round_price(anchor, price_decimals),
                     "lower": lower,
                     "upper": upper,
-                    "next_reduce": round(next_reduce, 8) if next_reduce else None,
+                    "next_reduce": (
+                        PositionService._round_price(next_reduce, price_decimals)
+                        if next_reduce else None
+                    ),
                     "actual_reduce_count": actual_reduce_count,
-                    "grid_lines": [round(v, 8) for v in grid_lines],
-                    "add_lines": sorted({round(v, 8) for v in add_lines}),
-                    "reduce_lines": sorted({round(v, 8) for v in reduce_lines}),
+                    "grid_lines": [
+                        PositionService._round_price(v, price_decimals) for v in grid_lines
+                    ],
+                    "add_lines": sorted({
+                        PositionService._round_price(v, price_decimals) for v in add_lines
+                    }),
+                    "reduce_lines": sorted({
+                        PositionService._round_price(v, price_decimals) for v in reduce_lines
+                    }),
                 })
         return result
 
@@ -701,6 +771,10 @@ class PositionService:
 
         def _enrich(trades, roi_levels, custom_map, side):
             for t in trades:
+                # ★ tick 精度小数位，前端价格列按此渲染
+                t["price_decimals"] = PositionService._price_decimals(
+                    bot, t.get("pair"), side
+                )
                 base_ts = _pick_base_ts(t)
                 round_minutes = (
                     PositionService._holding_minutes_from_ts(base_ts)
@@ -1103,9 +1177,17 @@ class PositionService:
         snapshot = PositionService.get_snapshot(bot_id=bot_id, dry_run=dry_run)
         long_trades = PositionService._extract_trades(snapshot["long_trades"])
         short_trades = PositionService._extract_trades(snapshot["short_trades"])
+        bot = BotManager.get(bot_id)
 
         def enrich(trade, side):
-            trade = {**trade, "side": side, "bot_id": bot_id}
+            trade = {
+                **trade,
+                "side": side,
+                "bot_id": bot_id,
+                "price_decimals": PositionService._price_decimals(
+                    bot, trade.get("pair"), side
+                ),
+            }
             tid = trade.get("trade_id")
             if tid is not None:
                 reason = runtime.get_exit_reason(bot_id, tid)  # ★ 改这里

@@ -120,6 +120,8 @@ const pairs = ref([])
 const pair = ref("")
 const timeframe = ref("30m")
 const strategyPositions = ref([])
+// ★ tick 精度对应的价格小数位（null = 未知，回退 4 位）
+const priceDecimals = ref(null)
 
 const timeframes = [
     "1m", "5m", "15m", "30m", "1h", "4h", "1d"
@@ -139,6 +141,44 @@ let lastGridLevelsFetch = 0
 let loadingHistory = false // ★ 防止并发请求
 let hasMoreHistory = true  // ★ 是否还有更早的数据
 let allCandleData = []     // ★ 存储当前图表的所有数据
+
+// =========================================================
+// 价格精度（tick precision）
+// =========================================================
+const FALLBACK_PRICE_DECIMALS = 4
+
+const applyPricePrecision = () => {
+    if (!candleSeries) return
+    const d = (priceDecimals.value === null || priceDecimals.value === undefined)
+        ? FALLBACK_PRICE_DECIMALS
+        : Number(priceDecimals.value)
+    candleSeries.applyOptions({
+        priceFormat: {
+            type: "price",
+            precision: d,
+            minMove: Math.pow(10, -d)
+        }
+    })
+}
+
+const loadPricePrecision = async () => {
+    if (!botId.value || !pair.value) {
+        priceDecimals.value = null
+        applyPricePrecision()
+        return
+    }
+    try {
+        const res = await axios.get(`${API}/chart/pair-precision/${botId.value}`, {
+            params: { pair: pair.value, dry_run: modeStore.isSimulation.value },
+            ...modeStore.getRequestConfig()
+        })
+        const d = res.data?.decimals
+        priceDecimals.value = (d === null || d === undefined) ? null : Number(d)
+    } catch (e) {
+        priceDecimals.value = null
+    }
+    applyPricePrecision()
+}
 
 // =========================================================
 // 机器人列表
@@ -311,6 +351,12 @@ const renderGridLines = (items) => {
         ? pair.value.name
         : pair.value
     const mine = (items || []).filter(it => it.pair === currentPair)
+    // ★ 网格线接口返回的 tick 精度优先于独立查询结果
+    const gridDecimals = mine.find(it => it.price_decimals !== null && it.price_decimals !== undefined)?.price_decimals
+    if (gridDecimals !== undefined) {
+        priceDecimals.value = Number(gridDecimals)
+        applyPricePrecision()
+    }
     for (const it of mine) {
         // 网格参考线：整个动态区间按 grid_count 等分，灰色点线垫底
         ;(it.grid_lines || []).forEach(price => {
@@ -429,6 +475,7 @@ const loadChart = async () => {
     candleSeries.setData(allCandleData)
     lastCandleData = allCandleData[allCandleData.length - 1] || null;
 
+    loadPricePrecision()
     const eventRes = await axios.get(`${API}/chart/events`, {
         params: {
             bot_id: botId.value,
@@ -693,7 +740,9 @@ function buildMarkers(rawEvents, candleData) {
 
     // 处理聚合后的网格事件
     Object.values(gridBuckets).forEach(b => {
-        const avgPrice = (b.prices.reduce((sum, p) => sum + p, 0) / b.prices.length).toFixed(4)
+        const avgPrice = Number(
+            (b.prices.reduce((sum, p) => sum + p, 0) / b.prices.length)
+        ).toFixed(priceDecimals.value ?? FALLBACK_PRICE_DECIMALS)
 
         // ★ 修复：不再强制改写 message，如果数量 > 1，附加在后缀上
         let msgText = b.message

@@ -2,6 +2,7 @@
 import time
 import requests
 import ccxt
+from decimal import Decimal
 
 BINANCE_FAPI = "https://fapi.binance.com"
 BINANCE_SPOT_API = "https://api.binance.com"
@@ -15,6 +16,17 @@ _spot_cache = {
     "limits": {},
     "time": 0,
 }
+_spot_limits_cache = {}
+_spot_limits_cache_ts = 0
+
+
+def _tick_to_decimals(tick_size):
+    """tickSize → 价格小数位数。0.0001→4, 0.01→2, 0.5→1, 100→0"""
+    try:
+        d = Decimal(str(tick_size)).normalize()
+        return max(0, -int(d.as_tuple().exponent))
+    except Exception:
+        return None
 CACHE_SECONDS = 600  # 10 分钟缓存
 _pair_limits_cache = {}
 _pair_limits_cache_ts = 0
@@ -77,60 +89,93 @@ class ExchangeService:
         return wallets
 
     @staticmethod
-    def get_binance_usdt_futures_pair_limits(pair: str):
+    def _ensure_pair_limits():
+        """构建/刷新 _pair_limits_cache（含 min_qty/min_notional/price_tick/price_decimals）"""
         global _pair_limits_cache, _pair_limits_cache_ts
         now = time.time()
-        if now - _pair_limits_cache_ts >= _PAIR_LIMITS_TTL or not _pair_limits_cache:
-            try:
-                resp = requests.get(
-                    f"{BINANCE_FAPI}/fapi/v1/exchangeInfo",
-                    timeout=5,
-                )
-                resp.raise_for_status()
-                data = resp.json()
-                new_cache = {}
-                for sym in data.get("symbols", []):
-                    name = sym.get("symbol", "")
-                    if (
+        if now - _pair_limits_cache_ts < _PAIR_LIMITS_TTL and _pair_limits_cache:
+            return
+        try:
+            resp = requests.get(
+                f"{BINANCE_FAPI}/fapi/v1/exchangeInfo",
+                timeout=5,
+            )
+            resp.raise_for_status()
+            data = resp.json()
+            new_cache = {}
+            for sym in data.get("symbols", []):
+                name = sym.get("symbol", "")
+                if (
                         not name.endswith("USDT")
                         or sym.get("quoteAsset") != "USDT"
                         or sym.get("contractType") != "PERPETUAL"
                         or sym.get("status") != "TRADING"
-                    ):
-                        continue
-                    # 转换成 Freqtrade 格式：BTC/USDT:USDT
-                    ft_pair = f"{name[:-4]}/USDT:USDT"
-                    filters = sym.get("filters", [])
-                    min_qty = None
-                    min_notional = None
-                    for f in filters:
-                        if f.get("filterType") in ("LOT_SIZE", "MARKET_LOT_SIZE"):
-                            try:
-                                value = float(f.get("minQty", 0.001))
-                                min_qty = value if min_qty is None else max(min_qty, value)
-                            except (TypeError, ValueError):
-                                continue
-                        elif f.get("filterType") in ("MIN_NOTIONAL", "NOTIONAL"):
-                            try:
-                                value = f.get("notional") or f.get("minNotional")
-                                value = float(value)
-                                min_notional = (
-                                    value if min_notional is None
-                                    else max(min_notional, value)
-                                )
-                            except (TypeError, ValueError):
-                                continue
-                    new_cache[ft_pair] = {
-                        "symbol": name,
-                        "min_qty": min_qty or 0.001,
-                        "min_notional": min_notional or 10.0,
-                    }
-                _pair_limits_cache = new_cache
-                _pair_limits_cache_ts = now
-            except (requests.RequestException, ValueError) as e:
-                print(f"[ExchangeService] fetch pair limits failed: {e}")
-                return None
+                ):
+                    continue
+                # 转换成 Freqtrade 格式：BTC/USDT:USDT
+                ft_pair = f"{name[:-4]}/USDT:USDT"
+                filters = sym.get("filters", [])
+                min_qty = None
+                min_notional = None
+                price_tick = None
+                for f in filters:
+                    if f.get("filterType") in ("LOT_SIZE", "MARKET_LOT_SIZE"):
+                        try:
+                            value = float(f.get("minQty", 0.001))
+                            min_qty = value if min_qty is None else max(min_qty, value)
+                        except (TypeError, ValueError):
+                            continue
+                    elif f.get("filterType") in ("MIN_NOTIONAL", "NOTIONAL"):
+                        try:
+                            value = f.get("notional") or f.get("minNotional")
+                            value = float(value)
+                            min_notional = (
+                                value if min_notional is None
+                                else max(min_notional, value)
+                            )
+                        except (TypeError, ValueError):
+                            continue
+                    elif f.get("filterType") == "PRICE_FILTER":
+                        try:
+                            price_tick = float(f.get("tickSize"))
+                        except (TypeError, ValueError):
+                            price_tick = None
+                new_cache[ft_pair] = {
+                    "symbol": name,
+                    "min_qty": min_qty or 0.001,
+                    "min_notional": min_notional or 10.0,
+                    "price_tick": price_tick,
+                    "price_decimals": _tick_to_decimals(price_tick) if price_tick else None,
+                }
+            _pair_limits_cache = new_cache
+            _pair_limits_cache_ts = now
+        except (requests.RequestException, ValueError) as e:
+            print(f"[ExchangeService] fetch pair limits failed: {e}")
 
+    @staticmethod
+    def get_price_decimals(pair: str, trading_mode: str = "futures", exchange: str = "binance"):
+        """按交易所 tick 精度返回价格小数位数；无法解析时返回 None。"""
+        exchange_name = {"gate": "gateio", "huobi": "htx"}.get(exchange, exchange)
+        if exchange_name != "binance":
+            return None
+        try:
+            if trading_mode == "spot":
+                ExchangeService._ensure_spot_limits()
+                info = _spot_limits_cache.get(pair)
+            else:
+                ExchangeService._ensure_pair_limits()
+                info = _pair_limits_cache.get(pair)
+            if not info:
+                return None
+            decimals = info.get("price_decimals")
+            return int(decimals) if decimals is not None else None
+        except Exception:
+            return None
+
+    @staticmethod
+    def get_binance_usdt_futures_pair_limits(pair: str):
+        ExchangeService._ensure_pair_limits()
+        now = time.time()
         result = _pair_limits_cache.get(pair)
         if not result:
             return None
@@ -246,6 +291,55 @@ class ExchangeService:
                 return _cache["pairs"]
 
             raise e
+
+    @staticmethod
+    def _ensure_spot_limits():
+        """构建/刷新 _spot_limits_cache（现货 exchangeInfo，含 price_decimals）"""
+        global _spot_limits_cache, _spot_limits_cache_ts
+        now = time.time()
+        if now - _spot_limits_cache_ts < _PAIR_LIMITS_TTL and _spot_limits_cache:
+            return
+        try:
+            resp = requests.get(
+                f"{BINANCE_SPOT_API}/api/v3/exchangeInfo",
+                headers={
+                    "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0.0.0 Safari/537.36"
+                },
+                timeout=10,
+            )
+            resp.raise_for_status()
+            data = resp.json()
+            new_cache = {}
+            for sym in data.get("symbols", []):
+                if sym.get("quoteAsset") != "USDT" or sym.get("status") != "TRADING":
+                    continue
+                symbol = sym.get("symbol")
+                if not symbol:
+                    continue
+                ft_pair = f"{sym['baseAsset']}/USDT"
+                min_qty = None
+                price_tick = None
+                for f in sym.get("filters", []):
+                    if f.get("filterType") == "LOT_SIZE":
+                        try:
+                            min_qty = float(f.get("minQty"))
+                        except (TypeError, ValueError):
+                            pass
+                    elif f.get("filterType") == "PRICE_FILTER":
+                        try:
+                            price_tick = float(f.get("tickSize"))
+                        except (TypeError, ValueError):
+                            pass
+                new_cache[ft_pair] = {
+                    "symbol": symbol,
+                    "min_qty": min_qty,
+                    "price_tick": price_tick,
+                    "price_decimals": _tick_to_decimals(price_tick) if price_tick else None,
+                }
+            _spot_limits_cache = new_cache
+            _spot_limits_cache_ts = now
+        except Exception as e:
+            print(f"[ExchangeService] fetch spot limits failed: {e}")
 
     # ★ 新增：获取币安现货交易对
     @staticmethod
