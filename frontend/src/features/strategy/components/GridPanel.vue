@@ -140,6 +140,28 @@
             </div>
           </el-form-item>
         </div>
+
+        <!-- 第四行：加仓冷却 -->
+        <div class="form-row">
+          <el-form-item label="加仓冷却时间" class="form-item-half" label-width="120px">
+            <div class="input-with-icon">
+              <el-input-number
+                v-model="config.grid.add_cooldown_minutes"
+                :min="0" :max="1440" :step="1" :precision="1"
+                controls-position="right" class="num-input"
+              />
+              <span class="unit-text">分钟</span>
+              <el-tooltip placement="top" effect="dark">
+                <template #content>
+                  即使价格击穿加仓线，距上一次建仓/加仓成交不足该时间时忽略本次加仓；<br/>
+                  冷却结束后价格仍在线下方则立刻补加（暂缓而非跳过）。<br/>
+                  0 = 关闭。减仓止盈不受冷却影响
+                </template>
+                <el-icon class="section-label__info"><InfoFilled /></el-icon>
+              </el-tooltip>
+            </div>
+          </el-form-item>
+        </div>
       </div>
 
       <!-- ── 3. 保证金占用 ── -->
@@ -1057,6 +1079,8 @@ watch(
     // 加仓金额衰减兜底（老配置无此字段）
     if (g.add_size_decay_enable === undefined) g.add_size_decay_enable = false
     if (g.add_size_decay_factor === undefined) g.add_size_decay_factor = 0.9
+    // 加仓冷却兜底（老配置无此字段）
+    if (g.add_cooldown_minutes === undefined) g.add_cooldown_minutes = 5
   },
   { immediate: true }
 )

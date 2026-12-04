@@ -1584,6 +1584,18 @@ class GridBotBase(DcaTpBotBase):
             if not should_add:
                 return None
 
+            # ★ 加仓冷却：击穿加仓线但距上一次建仓/加仓成交不足冷却时间时忽略本次信号。
+            #   只 return 不更新 grid_last_fill_price / grid_next_add_price，
+            #   锚点保持上一次真实成交价；冷却结束后价格仍在线下则立刻补加，
+            #   冷却只是"暂缓"而非"跳过"。减仓不受冷却影响。
+            cooldown_min = self._cfg_float(g, "add_cooldown_minutes", 0.0)
+            if cooldown_min > 0:
+                last_fill_ts = self._get_float(trade, "grid_last_add_time", 0.0)
+                if last_fill_ts > 0:
+                    elapsed_min = (current_time.timestamp() - last_fill_ts) / 60.0
+                    if 0 <= elapsed_min < cooldown_min:
+                        return None
+
             # ★ 保证金占用风控：单交易对/全部持仓占用超限时停止加仓
             if self._grid_margin_limit_block(trade.pair, trade, close_price):
                 return None
@@ -1766,6 +1778,8 @@ class GridBotBase(DcaTpBotBase):
                 self._set(trade, "grid_realized_profit", 0.0)
                 # ★ 动态加仓步长：首仓计为 1 格持仓风险
                 self._set(trade, "grid_add_streak", 1)
+                # ★ 加仓冷却：记录最近一次建仓/加仓成交时间
+                self._set(trade, "grid_last_add_time", current_time.timestamp())
                 g = self._grid_cfg()
                 # 动态白名单新币优先使用后端预取的专属区间
                 runtime_lower, runtime_upper = self._runtime_grid_bounds(trade.pair)
@@ -1827,6 +1841,8 @@ class GridBotBase(DcaTpBotBase):
                 # ★ 动态加仓步长：每格加仓 +1，供步长系数使用
                 streak = self._get_int(trade, "grid_add_streak", 0) + len(idx_list)
                 self._set(trade, "grid_add_streak", streak)
+                # ★ 加仓冷却：记录最近一次加仓成交时间
+                self._set(trade, "grid_last_add_time", current_time.timestamp())
 
                 self._pending_add.pop(trade.id, None)
                 self._set(trade, "grid_pending_add", None)

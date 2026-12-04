@@ -83,6 +83,9 @@ GRID_DEFAULTS = {
     # ★ 加仓金额衰减（倒金字塔 Anti-Martingale：越深仓位单次加仓越小）
     "add_size_decay_enable": False,        # 加仓金额衰减开关
     "add_size_decay_factor": 0.9,          # 每格衰减比例：金额 = 基础金额 × factor^持仓格数
+
+    # ★ 加仓冷却（击穿加仓线但距上次建仓/加仓不足该分钟数时忽略，冷却结束后补加）
+    "add_cooldown_minutes": 5.0,           # 加仓冷却时间（分钟），默认 5；0=关闭
 }
 
 
