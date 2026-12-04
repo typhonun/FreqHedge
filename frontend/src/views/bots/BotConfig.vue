@@ -81,6 +81,7 @@
                       <el-radio-group v-model="pairSelectMode" size="small">
                         <el-radio-button value="manual">手动选择</el-radio-button>
                         <el-radio-button value="scanner">多因子筛选</el-radio-button>
+                        <el-radio-button v-if="strategyType === 'grid' && !isCopy" value="hedge">对冲模式</el-radio-button>
                       </el-radio-group>
                     </div>
 
@@ -118,6 +119,28 @@
                         <el-icon><Aim /></el-icon> 打开多因子扫描
                       </el-button>
                     </div>
+
+                    <!-- 对冲模式（仅网格）：单币多空对冲，保存时自动创建多/空两个机器人 -->
+                    <div v-if="isHedgeMode" class="scanner-preview-box">
+                      <div v-if="botBaseInfo.pair.length > 0" class="scanner-tags">
+                        <el-tag
+                          v-for="p in botBaseInfo.pair"
+                          :key="p.name"
+                          type="warning"
+                          closable
+                          @close="removePair(p.name)"
+                        >
+                          {{ p.name }} (对冲)
+                        </el-tag>
+                      </div>
+                      <el-button type="primary" plain @click="hedgeScannerVisible = true">
+                        <el-icon><Aim /></el-icon> 打开对冲扫描
+                      </el-button>
+                      <div class="inline-field__hint" style="margin-top: 6px;">
+                        对冲模式将创建「名称-多」「名称-空」两个机器人对冲同一交易对，资金对半分；
+                        仅支持从对冲扫描结果中选择 1 个交易对
+                      </div>
+                    </div>
                   </div>
                 </div>
               </div>
@@ -136,7 +159,7 @@
                         <span class="inline-field__label">模式</span>
                         <el-radio-group v-model="botBaseInfo.tradingMode" :disabled="isLocked">
                           <el-radio-button value="futures">合约</el-radio-button>
-                          <el-radio-button value="spot">现货</el-radio-button>
+                          <el-radio-button value="spot" :disabled="isHedgeMode">现货</el-radio-button>
                         </el-radio-group>
                       </div>
 
@@ -153,23 +176,26 @@
 
                       <div class="inline-field">
                         <span class="inline-field__label">方向</span>
-                        <el-radio-group v-model="botBaseInfo.direction" :disabled="isLocked">
+                        <el-radio-group v-model="botBaseInfo.direction" :disabled="isLocked || isHedgeMode">
                           <el-radio-button value="long">做多</el-radio-button>
                           <el-radio-button
                             value="short"
-                            :disabled="botBaseInfo.tradingMode === 'spot' || isLocked"
+                            :disabled="botBaseInfo.tradingMode === 'spot' || isLocked || isHedgeMode"
                           >
                             做空
                           </el-radio-button>
                           <el-radio-button
                             value="both"
-                            :disabled="botBaseInfo.tradingMode === 'spot' || isLocked"
+                            :disabled="botBaseInfo.tradingMode === 'spot' || isLocked || isHedgeMode"
                           >
                             双向
                           </el-radio-button>
                         </el-radio-group>
                         <!-- ★ 新增：被锁定时的提示 -->
-                        <span v-if="isLocked" class="inline-field__hint text-warning">
+                        <span v-if="isHedgeMode" class="inline-field__hint text-warning" style="margin-top: 4px;">
+                          对冲模式固定多空双向（将创建两个机器人）
+                        </span>
+                        <span v-else-if="isLocked" class="inline-field__hint text-warning">
                           持仓中，不可修改模式/方向
                         </span>
                       </div>
@@ -200,7 +226,11 @@
                           :style="{ color: botBaseInfo.capital < minGridCapital ? 'var(--el-color-danger)' : 'var(--el-text-color-placeholder)' }"
                           style="margin-top: 4px;"
                         >
-                          <template v-if="pairSelectMode === 'scanner'">
+                          <template v-if="isHedgeMode">
+                            当前配置建议最低总资金：<b>{{ minGridCapital.toFixed(2) }} USDT</b>
+                            <span class="text-secondary">(多/空两个机器人各分一半，单边约 {{ (minGridCapital / 2).toFixed(2) }} U)</span>
+                          </template>
+                          <template v-else-if="pairSelectMode === 'scanner'">
                             当前配置建议最低总资金：<b>{{ minGridCapital.toFixed(2) }} USDT</b>
                             <span class="text-secondary">(并发 {{ botBaseInfo.maxOpenTrades }} 个币，单币约 {{ (minGridCapital / botBaseInfo.maxOpenTrades).toFixed(2) }} U)</span>
                           </template>
@@ -219,8 +249,9 @@
                         <template v-if="strategyType === 'grid'">
                           <span class="inline-field__label">每格金额 (USDT)</span>
                           <el-input :model-value="gridPerGridText" readonly style="width: 100%" />
-                          <span class="inline-field__hint" v-if="pairSelectMode === 'scanner'">
-                            (当前按 {{ botBaseInfo.maxOpenTrades }} 个交易对均摊)
+                          <span class="inline-field__hint" v-if="isScannerLikeMode">
+                            <template v-if="isHedgeMode">(当前按多/空两个机器人均摊)</template>
+                            <template v-else>(当前按 {{ botBaseInfo.maxOpenTrades }} 个交易对均摊)</template>
                           </span>
                         </template>
                         <template v-else>
@@ -541,13 +572,13 @@
           <component
             :is="strategyDef.panel"
             :config="strategyConfig"
-            :capital="pairSelectMode === 'scanner' ? (botBaseInfo.capital / Math.max(1, botBaseInfo.maxOpenTrades)) : botBaseInfo.capital"
+            :capital="isHedgeMode ? (botBaseInfo.capital / 2) : (isScannerMode ? (botBaseInfo.capital / Math.max(1, botBaseInfo.maxOpenTrades)) : botBaseInfo.capital)"
             :pair="botBaseInfo.pair?.[0]?.name || botBaseInfo.pair?.[0] || ''"
-            :direction="botBaseInfo.direction"
+            :direction="isHedgeMode ? (strategyConfig.grid?.hedge_side === 'short' ? 'short' : 'long') : botBaseInfo.direction"
             :bot-id="botId"
             :leverage="botBaseInfo.leverage"
-            :is-scanner="pairSelectMode === 'scanner'"
-            :max-open-trades="botBaseInfo.maxOpenTrades || 1"
+            :is-scanner="isScannerLikeMode"
+            :max-open-trades="isHedgeMode ? 1 : (botBaseInfo.maxOpenTrades || 1)"
             @save="handleSaveStrategy"
             @timeframe-change="onTimeframeChange"
             @min-capital-change="onMinCapitalChange"
@@ -914,6 +945,11 @@
       :initial-short="scannerTargets.short"
       @confirm="handleScannerConfirm"
     />
+
+    <HedgeScannerDialog
+      v-model="hedgeScannerVisible"
+      @confirm="handleHedgeConfirm"
+    />
   </div>
 </template>
 
@@ -938,6 +974,7 @@ import {
   downloadData
 } from '@/api/backtest.js'
 import GridScannerDialog from './GridScannerDialog.vue'
+import HedgeScannerDialog from './HedgeScannerDialog.vue'
 import { Aim } from '@element-plus/icons-vue'
 import { useBotStore } from '@/stores/botStore.js'
 import { useModeStore } from '@/stores/modeStore'
@@ -974,9 +1011,11 @@ const exchangeLabel = (v) => ({
 
 const pairSelectMode = ref('manual')
 const scannerVisible = ref(false)
+const hedgeScannerVisible = ref(false)
 // 多因子扫描目标数量（随策略配置持久化，默认 0）
 const scannerTargets = ref({ long: 0, short: 0 })
 const cachedScannerPairs = ref([])
+const cachedHedgePairs = ref([])
 const manualPairs = ref([])
 
 const DRY_RUN_VALUE = '__dry_run__'
@@ -1009,6 +1048,18 @@ const isSinglePair = computed(() =>
   !!strategyDef.value.singlePair && pairSelectMode.value === 'manual'
 )
 
+// 对冲模式：仅网格策略可用，单币多空对冲，保存时自动创建多/空两个机器人
+const isHedgeMode = computed(() =>
+  pairSelectMode.value === 'hedge' && strategyType.value === 'grid' && !isCopy.value
+)
+// 多因子/对冲都走「智能区间 + 动态白名单」的扫描器式配置
+const isScannerLikeMode = computed(() =>
+  ['scanner', 'hedge'].includes(pairSelectMode.value) && ['grid', 'dca'].includes(strategyType.value)
+)
+const isScannerMode = computed(() =>
+  pairSelectMode.value === 'scanner' && ['grid', 'dca'].includes(strategyType.value)
+)
+
 const copyFromId = computed(() => route.query.copyFrom)
 const isCopy = computed(() => !!copyFromId.value)
 const isEdit = computed(() => !!botId.value && !isCopy.value)
@@ -1030,12 +1081,15 @@ const gridPerGridText = computed(() => {
   const gridCount = Math.max(1, Number(grid.grid_count || 20))
   const capital = Number(botBaseInfo.value.capital || 0)
 
-  // ★ 核心修改：如果是多因子模式，总资金要按最大持仓数（币种数）均摊
-  const pairCount = pairSelectMode.value === 'scanner'
-      ? Math.max(1, Number(botBaseInfo.value.maxOpenTrades || 1))
-      : 1
+  // ★ 核心修改：如果是多因子模式，总资金要按最大持仓数（币种数）均摊；
+  //   对冲模式拆分为多/空两个机器人，每个机器人只分到一半资金
+  let capitalPerPair = capital
+  if (isHedgeMode.value) {
+    capitalPerPair = capital / 2
+  } else if (pairSelectMode.value === 'scanner') {
+    capitalPerPair = capital / Math.max(1, Number(botBaseInfo.value.maxOpenTrades || 1))
+  }
 
-  const capitalPerPair = capital / pairCount
   const v = capitalPerPair / gridCount
 
   if (!Number.isFinite(v) || v <= 0) return '—'
@@ -1063,10 +1117,14 @@ const minGridCapital = computed(() => {
 
   const singlePairMin = Number(dynamicMinGridCapital.value) || 0
 
-  // ★ 核心修改：如果是多因子模式，总需求 = 单币要求 * 并发数量
+  // ★ 核心修改：如果是多因子模式，总需求 = 单币要求 * 并发数量；
+  //   对冲模式 = 多/空两个机器人各自需要一份单币最低资金
   if (pairSelectMode.value === 'scanner') {
     const maxTrades = Math.max(1, Number(botBaseInfo.value.maxOpenTrades || 1))
     return singlePairMin * maxTrades
+  }
+  if (isHedgeMode.value) {
+    return singlePairMin * 2
   }
 
   return singlePairMin
@@ -1159,6 +1217,9 @@ const loadBotDetail = async () => {
     const persistedScannerMode =
       (strategyType.value === 'grid' && !!persistedGridConfig?.grid?.smart_range_mode) ||
       persistedDcaScanner
+    // 对冲模式：gridConfig.grid.hedge_mode 标记（复制时剥离，按普通多因子处理）
+    const persistedGridHedge =
+      strategyType.value === 'grid' && !isCopy.value && !!persistedGridConfig?.grid?.hedge_mode
 
     botBaseInfo.value = {
       name: isCopy.value ? '' : data.name,
@@ -1182,9 +1243,26 @@ const loadBotDetail = async () => {
       hedgeMode: data.hedgeMode ?? true,
     }
 
-    // ★ 自动识别是否是多因子模式
+    // ★ 自动识别是否是多因子/对冲模式
     const rawPairs = Array.isArray(data.pair) ? data.pair : (data.pair ? [data.pair] : []);
-    if (
+    if (persistedGridHedge) {
+      // 对冲机器人：单币种，对外统一展示为「对冲」，方向固定多空双向
+      pairSelectMode.value = 'hedge'
+      botBaseInfo.value.pair = rawPairs.map(p => ({
+        name: typeof p === 'string' ? p : p.name,
+        direction: 'HEDGE'
+      }))
+      botBaseInfo.value.direction = 'both'
+      botBaseInfo.value.maxOpenTrades = 1
+      if (botBaseInfo.value.tradingMode === 'spot') {
+        botBaseInfo.value.tradingMode = 'futures'
+      }
+      cachedHedgePairs.value = JSON.parse(JSON.stringify(botBaseInfo.value.pair))
+      // 旧对冲配置可能没有该字段，默认开启联合止盈换币（与后端默认一致）
+      if (strategyConfig.grid && strategyConfig.grid.hedge_joint_switch == null) {
+        strategyConfig.grid.hedge_joint_switch = true
+      }
+    } else if (
       (rawPairs.length > 0 && typeof rawPairs[0] === 'object' && rawPairs[0].direction)
       || persistedScannerMode
     ) {
@@ -1768,8 +1846,8 @@ const buildPayload = () => {
   const dryRun = isDryRun.value
 
   // ★ 核心修复：先补齐多因子标识，再构造基础配置
-  const isGridScanner = pairSelectMode.value === 'scanner' && strategyType.value === 'grid'
-  const isScannerMode = pairSelectMode.value === 'scanner' && ['grid', 'dca'].includes(strategyType.value)
+  // 对冲模式复用多因子的「智能区间 + 动态白名单」机制，但 pairSelectionMode 单独标记
+  const isGridScanner = ['scanner', 'hedge'].includes(pairSelectMode.value) && strategyType.value === 'grid'
 
   // ★ DCA 多因子模式：把选币模式写进策略配置，并强制止盈全平（保证换币时仓位清零）
   if (strategyType.value === 'dca') {
@@ -1806,6 +1884,15 @@ const buildPayload = () => {
     }
   }
 
+  // ★ 非对冲模式清除对冲标记（含从对冲切走/复制对冲机器人），避免后端误判
+  if (strategyConfig.grid && pairSelectMode.value !== 'hedge') {
+    strategyConfig.grid.hedge_mode = false
+    delete strategyConfig.grid.hedge_side
+    delete strategyConfig.grid.hedge_group
+    delete strategyConfig.grid.hedge_peer_id
+    delete strategyConfig.grid.hedge_joint_switch
+  }
+
   // ★ 计算 stakeAmount（带兜底）
   let stakeAmount = Number(botBaseInfo.value.stakeAmount) || 0
   if (strategyType.value === 'grid') {
@@ -1828,7 +1915,7 @@ const buildPayload = () => {
   // ★ maxOpenTrades 兜底
   const pairLen = Array.isArray(botBaseInfo.value.pair) ? botBaseInfo.value.pair.length : 0
   let maxOpenTrades = Math.max(1, Number(botBaseInfo.value.maxOpenTrades) || 1)
-  if (isScannerMode && pairLen > 0 && maxOpenTrades > pairLen) {
+  if (isScannerLikeMode.value && pairLen > 0 && maxOpenTrades > pairLen) {
     maxOpenTrades = pairLen  // 并发数不能超过币种数
   }
 
@@ -1857,8 +1944,10 @@ const buildPayload = () => {
     tradingMode: botBaseInfo.value.tradingMode,
     marginMode: botBaseInfo.value.marginMode,
     strategyType: strategyType.value,
-    // ★ 关键：多因子模式必须传 scanner
-    pairSelectionMode: isScannerMode ? 'scanner' : 'manual',
+    // ★ 关键：多因子/对冲模式必须传对应标识
+    pairSelectionMode: pairSelectMode.value === 'hedge'
+      ? 'hedge'
+      : (isScannerMode.value ? 'scanner' : 'manual'),
   }
 
   return {
@@ -1868,11 +1957,82 @@ const buildPayload = () => {
   }
 }
 
+/**
+ * 对冲模式：由一份主配置构造「名称-多」「名称-空」两个独立机器人 payload。
+ * - 资金对半分，maxOpenTrades=1，pairSelectionMode='hedge'
+ * - grid.hedge_mode/hedge_side/hedge_group/hedge_peer_id 标记对冲组
+ * - 破位止损开关按多头语义配置，映射到各自方向的止损位
+ */
+const buildHedgePayloads = () => {
+  if (!isHedgeMode.value) return null
+  const tpl = JSON.parse(JSON.stringify(buildPayload()))
+  const grid = tpl?.gridConfig?.grid
+  if (!grid) return null
+
+  const group = String(botBaseInfo.value.name || '').trim() || 'hedge'
+  const pairName = botBaseInfo.value.pair?.[0]?.name || botBaseInfo.value.pair?.[0] || ''
+  const halfCapital = (Number(botBaseInfo.value.capital) || 0) / 2
+  const gridCount = Math.max(1, Number(grid.grid_count) || 20)
+  // UI 上破位止损开关随面板方向变化：编辑空头机器人时操作的是 stop_above_upper
+  const ownSide = grid.hedge_side === 'short' ? 'short' : 'long'
+  const stopVal = ownSide === 'short' ? !!grid.stop_above_upper : !!grid.stop_below_lower
+  const peerId = grid.hedge_peer_id ?? null
+
+  const mk = (side) => {
+    const p = JSON.parse(JSON.stringify(tpl))
+    const g = p.gridConfig.grid
+    p.base.name = `${group}-${side === 'long' ? '多' : '空'}`
+    p.base.pair = pairName ? [pairName] : []
+    p.base.capital = halfCapital
+    p.base.stakeAmount = halfCapital / gridCount
+    p.base.maxOpenTrades = 1
+    p.base.enableLong = side === 'long'
+    p.base.enableShort = side === 'short'
+    p.base.pairSelectionMode = 'hedge'
+    g.hedge_mode = true
+    g.hedge_side = side
+    g.hedge_group = group
+    g.hedge_peer_id = peerId
+    g.hedge_joint_switch = grid.hedge_joint_switch ?? true
+    g.smart_range_mode = g.smart_range_mode || 'moderate'
+    g.lower_price = 0
+    g.upper_price = 0
+    if (side === 'long') {
+      g.stop_below_lower = stopVal
+      g.stop_above_upper = false
+    } else {
+      g.stop_above_upper = stopVal
+      g.stop_below_lower = false
+    }
+    return { side, data: p }
+  }
+  return [mk('long'), mk('short')]
+}
+
+// 统一快照：对冲模式快照的是「多/空两个 payload」
+const currentPayloadSnapshot = () => {
+  if (isHedgeMode.value) {
+    const items = buildHedgePayloads()
+    return items ? { hedge: true, items } : null
+  }
+  return buildPayload()
+}
+
 const savedPayload = ref(null)
 
 const updateSnapshot = () => {
   try {
-    savedPayload.value = JSON.parse(JSON.stringify(buildPayload()))
+    const snap = currentPayloadSnapshot()
+    // 对冲快照补充各侧对应的 botId（编辑场景下用于离开/回滚时分别回写）
+    if (snap?.hedge) {
+      const peerId = Number(strategyConfig.grid?.hedge_peer_id) || null
+      const ownSide = strategyConfig.grid?.hedge_side || 'long'
+      const ownId = Number(botId.value) || null
+      snap.items.forEach((it) => {
+        it.botId = it.side === ownSide ? ownId : peerId
+      })
+    }
+    savedPayload.value = JSON.parse(JSON.stringify(snap))
   } catch (e) {
     console.warn('[updateSnapshot] failed', e)
     savedPayload.value = null
@@ -1882,7 +2042,7 @@ const updateSnapshot = () => {
 const hasChanges = () => {
   if (!savedPayload.value) return true
   try {
-    return stableStringify(buildPayload()) !== stableStringify(savedPayload.value)
+    return stableStringify(currentPayloadSnapshot()) !== stableStringify(savedPayload.value)
   } catch (e) {
     console.warn('[hasChanges] failed', e)
     return true
@@ -1904,6 +2064,16 @@ const validate = () => {
   if (isSinglePair.value && botBaseInfo.value.pair.length !== 1) {
     ElMessage.warning(`${strategyDef.value.label} 只能选择 1 个交易对`)
     return false
+  }
+  if (isHedgeMode.value) {
+    if (botBaseInfo.value.pair.length !== 1) {
+      ElMessage.warning('对冲模式仅支持 1 个交易对，请从对冲扫描结果中选择')
+      return false
+    }
+    if (botBaseInfo.value.tradingMode !== 'futures') {
+      ElMessage.warning('对冲模式仅支持合约交易（含做空）')
+      return false
+    }
   }
   if (botBaseInfo.value.capital == null || botBaseInfo.value.capital <= 0) {
     ElMessage.warning('机器人可用资金必须大于 0')
@@ -1955,7 +2125,7 @@ const validate = () => {
     // 此时 minGridCapital 已经是【总需求】（单币 * 并发数）了
     if (botBaseInfo.value.capital < minGridCapital.value) {
       ElMessage.warning(
-        `资金过低！当前配置并发 ${pairSelectMode.value === 'scanner' ? botBaseInfo.value.maxOpenTrades : 1} 个网格，` +
+        `资金过低！当前配置${isHedgeMode.value ? '对冲双机器人' : `并发 ${pairSelectMode.value === 'scanner' ? botBaseInfo.value.maxOpenTrades : 1} 个网格`}，` +
         `最低需要 ${minGridCapital.value.toFixed(2)} USDT，否则极易产生无法平仓的尾仓。`
       )
       return false
@@ -2004,11 +2174,95 @@ const revertToSnapshot = async () => {
   if (!savedPayload.value) return
   if (!hasChanges()) return
   try {
-    await axios.put(`${API}/bots/${botId.value}`, savedPayload.value)
+    if (savedPayload.value?.hedge) {
+      // 对冲模式：分别回写多/空两个机器人
+      for (const it of savedPayload.value.items || []) {
+        if (it?.botId && it?.data) {
+          await axios.put(`${API}/bots/${it.botId}`, it.data)
+        }
+      }
+    } else {
+      await axios.put(`${API}/bots/${botId.value}`, savedPayload.value)
+    }
     console.log('[leave] 已恢复到上次保存状态')
   } catch (e) {
     console.warn('[leave] 恢复失败', e)
   }
+}
+
+// 对冲模式保存：新建时一次创建「名称-多」「名称-空」两个机器人并互写 peer_id；
+// 编辑时更新本侧 + 对侧（对侧缺失则补建）
+const saveHedgeBots = async () => {
+  const items = buildHedgePayloads()
+  if (!items) {
+    ElMessage.error('对冲配置构造失败')
+    return false
+  }
+  const [longItem, shortItem] = items
+
+  const startBot = (id) => {
+    if (!id) return
+    axios.post(`${API}/bots/${id}/start`).catch((e) => {
+      console.warn('[hedge] start 失败', e)
+      ElMessage.warning({
+        message: `机器人 ${id} 后台启动失败，请在列表页手动启动`,
+        duration: 5000,
+      })
+    })
+  }
+
+  if (isEdit.value) {
+    const ownSide = strategyConfig.grid?.hedge_side || 'long'
+    const ownItem = items.find(i => i.side === ownSide) || longItem
+    const peerItem = items.find(i => i.side !== ownItem.side)
+    const ownId = Number(botId.value)
+    let peerId = Number(strategyConfig.grid?.hedge_peer_id) || null
+
+    await updateBot(ownId, ownItem.data)
+
+    if (peerItem) {
+      if (peerId) {
+        await updateBot(peerId, peerItem.data)
+      } else {
+        // 对侧机器人缺失（被删除等）：自动补建
+        const created = await createBot(peerItem.data)
+        peerId = created.id
+      }
+      // 互写 peer_id 后再各更新一次，保证两侧关联关系落库
+      ownItem.data.gridConfig.grid.hedge_peer_id = peerId
+      peerItem.data.gridConfig.grid.hedge_peer_id = ownId
+      await updateBot(peerId, peerItem.data)
+      await updateBot(ownId, ownItem.data)
+    }
+
+    strategyConfig.grid.hedge_peer_id = peerId
+    startBot(ownId)
+    startBot(peerId)
+  } else {
+    // 新建：先创建两个机器人，再互写 peer_id 回写配置
+    const createdLong = await createBot(longItem.data)
+    let createdShort
+    try {
+      createdShort = await createBot(shortItem.data)
+    } catch (e) {
+      ElMessage.error(
+        `多头机器人已创建（ID ${createdLong.id}），空头机器人创建失败：` +
+        `${e?.response?.data?.detail || e?.message || '未知错误'}，请检查机器人列表`
+      )
+      throw e
+    }
+    longItem.data.gridConfig.grid.hedge_peer_id = createdShort.id
+    shortItem.data.gridConfig.grid.hedge_peer_id = createdLong.id
+    await updateBot(createdLong.id, longItem.data)
+    await updateBot(createdShort.id, shortItem.data)
+    startBot(createdLong.id)
+    startBot(createdShort.id)
+  }
+
+  isDraft.value = false
+  updateSnapshot()
+  saved.value = true
+  return true
 }
 
 const saveAndRestart = async () => {
@@ -2017,6 +2271,9 @@ const saveAndRestart = async () => {
 
   saving.value = true
   try {
+    if (isHedgeMode.value) {
+      return await saveHedgeBots()
+    }
     const payload = buildPayload()
     let id
     if (isEdit.value) {
@@ -2150,6 +2407,22 @@ const syncConfig = async ({ silent = true } = {}) => {
 
   try {
     syncing.value = true
+
+    // 对冲模式：分别回写本侧与对侧机器人
+    if (isHedgeMode.value) {
+      const items = buildHedgePayloads()
+      if (!items) return false
+      const ownSide = strategyConfig.grid?.hedge_side || 'long'
+      const own = items.find(i => i.side === ownSide) || items[0]
+      const peer = items.find(i => i.side !== own.side)
+      const peerId = Number(strategyConfig.grid?.hedge_peer_id) || null
+      await axios.put(`${API}/bots/${botId.value}`, own.data)
+      if (peer && peerId) {
+        await axios.put(`${API}/bots/${peerId}`, peer.data)
+      }
+      return true
+    }
+
     const payload = buildPayload()
 
     if (!Number.isFinite(Number(payload.base.stakeAmount)) || Number(payload.base.stakeAmount) <= 0) {
@@ -2299,16 +2572,53 @@ watch(
 )
 
 watch(pairSelectMode, (mode, oldMode) => {
-  if (mode === 'manual') {
-    if (Array.isArray(botBaseInfo.value.pair) && botBaseInfo.value.pair.length > 0 && typeof botBaseInfo.value.pair[0] === 'object') {
+  const toNames = (arr) => (Array.isArray(arr) ? arr : []).map(p => typeof p === 'string' ? p : p.name)
+  const isObjPairs = Array.isArray(botBaseInfo.value.pair)
+    && botBaseInfo.value.pair.length > 0
+    && typeof botBaseInfo.value.pair[0] === 'object'
+
+  // 离开对象型模式（scanner/hedge）前，把当前交易对缓存回各自的缓存位
+  const stashOutgoing = () => {
+    if (!isObjPairs) return
+    if (oldMode === 'hedge') {
+      cachedHedgePairs.value = JSON.parse(JSON.stringify(botBaseInfo.value.pair))
+    } else if (oldMode === 'scanner') {
       cachedScannerPairs.value = JSON.parse(JSON.stringify(botBaseInfo.value.pair))
+    }
+  }
+
+  if (mode === 'manual') {
+    stashOutgoing()
+    if (oldMode !== 'hedge' && oldMode !== 'scanner') {
+      manualPairs.value = toNames(botBaseInfo.value.pair)
     }
     botBaseInfo.value.pair = JSON.parse(JSON.stringify(manualPairs.value))
     botBaseInfo.value.maxOpenTrades = 1
-  } else if (mode === 'scanner' && oldMode === 'manual') {
-    if (Array.isArray(botBaseInfo.value.pair)) {
-      // 手动模式只保存交易对名称字符串，避免对象值导致 el-select 显示错乱
-      manualPairs.value = botBaseInfo.value.pair.map(p => typeof p === 'string' ? p : p.name)
+    if (botBaseInfo.value.direction === 'both') botBaseInfo.value.direction = 'long'
+  } else if (mode === 'hedge') {
+    stashOutgoing()
+    if (oldMode === 'manual' || oldMode === undefined) {
+      manualPairs.value = toNames(botBaseInfo.value.pair)
+    }
+    botBaseInfo.value.pair = cachedHedgePairs.value.length > 0
+      ? JSON.parse(JSON.stringify(cachedHedgePairs.value))
+      : []
+    botBaseInfo.value.maxOpenTrades = 1
+    botBaseInfo.value.direction = 'both'
+    if (botBaseInfo.value.tradingMode === 'spot') {
+      botBaseInfo.value.tradingMode = 'futures'
+      ElMessage.info('对冲模式需要合约交易（含做空），已切换为合约模式')
+    }
+    // 对冲模式默认开启联合止盈换币（与后端默认一致）
+    if (strategyConfig.grid && strategyConfig.grid.hedge_joint_switch == null) {
+      strategyConfig.grid.hedge_joint_switch = true
+    }
+  } else if (mode === 'scanner') {
+    stashOutgoing()
+    if (oldMode === 'manual' || oldMode === undefined || oldMode === 'hedge') {
+      if (oldMode !== 'hedge') {
+        manualPairs.value = toNames(botBaseInfo.value.pair)
+      }
     }
     if (cachedScannerPairs.value.length > 0) {
       botBaseInfo.value.pair = JSON.parse(JSON.stringify(cachedScannerPairs.value))
@@ -2371,8 +2681,38 @@ const handleScannerConfirm = (selected, targets = {}) => {
   scannerVisible.value = false
 }
 
+const handleHedgeConfirm = (rows) => {
+  const row = Array.isArray(rows) ? rows[0] : rows
+  if (!row) return
+  const symbol = row.symbol || row.name
+  if (!symbol) return
+
+  const newPairs = [{ name: symbol, direction: 'HEDGE' }]
+  cachedHedgePairs.value = JSON.parse(JSON.stringify(newPairs))
+
+  if (pairSelectMode.value !== 'hedge') {
+    if (Array.isArray(botBaseInfo.value.pair)) {
+      manualPairs.value = botBaseInfo.value.pair.map(p => typeof p === 'string' ? p : p.name)
+    }
+    pairSelectMode.value = 'hedge'
+  }
+  botBaseInfo.value.pair = newPairs
+  botBaseInfo.value.maxOpenTrades = 1
+  botBaseInfo.value.direction = 'both'
+  if (botBaseInfo.value.tradingMode === 'spot') {
+    botBaseInfo.value.tradingMode = 'futures'
+  }
+  hedgeScannerVisible.value = false
+}
+
 const removePair = (name) => {
   botBaseInfo.value.pair = botBaseInfo.value.pair.filter(p => p.name !== name)
+  const snapshot = JSON.parse(JSON.stringify(botBaseInfo.value.pair || []))
+  if (pairSelectMode.value === 'hedge') {
+    cachedHedgePairs.value = snapshot
+  } else if (pairSelectMode.value === 'scanner') {
+    cachedScannerPairs.value = snapshot
+  }
 }
 /* ══════════════════════════════════════════════════════════════════
  * 15. 回测

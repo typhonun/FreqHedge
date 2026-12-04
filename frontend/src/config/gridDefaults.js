@@ -29,6 +29,14 @@ export const GRID_DEFAULTS = Object.freeze({
   // ★ 多因子区间策略默认值兜底（手动模式下 BotConfig buildPayload 会移除该字段）
   smart_range_mode: 'moderate', // 'aggressive' | 'moderate' | 'conservative'
 
+  // ★ 对冲模式：创建「名称-多」「名称-空」两个独立机器人，
+  //   共用对冲评分榜做动态白名单，轮换时两侧同步切换到同一交易对
+  hedge_mode: false,
+  hedge_side: '',        // 'long' | 'short'（本机器人方向）
+  hedge_group: '',       // 对冲组名（主配置名称）
+  hedge_peer_id: null,   // 对侧机器人 bot_id
+  hedge_joint_switch: true,  // 联合止盈换币：两侧均空仓才刷新白名单；false=各自平仓即换（对侧随后同步）
+
   // ★ 保证金占用风控（可选启用；超限停止加仓/开新仓）
   pair_margin_limit_enable: false,  // 单交易对最大保证金占用率开关
   pair_margin_ratio: 10,            // 单交易对占用率上限（%），默认 10%

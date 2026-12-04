@@ -479,6 +479,25 @@ class GridScanner:
         if mcap_max_rank is None:
             mcap_max_rank = self.MARKET_CAP_TOP_N
 
+        symbols = self._candidate_symbols(top_n, mcap_max_rank)
+
+        # 资金费率全市场一次性拉取（做多防极正费率 / 做空防极负费率）
+        funding_map = self._fetch_funding_rates()
+
+        # 并发抓取 OHLCV 并做单币种分析（缩短白名单切换等待窗口）
+        valid_pool = []
+        with ThreadPoolExecutor(max_workers=self.SCAN_WORKERS) as ex:
+            for result in ex.map(lambda sym: self._analyze_symbol(sym, funding_map), symbols):
+                if result is not None:
+                    valid_pool.append(result)
+
+        final_longs = self._select_candidates(valid_pool, target_long, 'LONG')
+        final_shorts = self._select_candidates(valid_pool, target_short, 'SHORT')
+
+        return {"longs": final_longs, "shorts": final_shorts}
+
+    def _candidate_symbols(self, top_n, mcap_max_rank):
+        """公共候选池：USDT 永续 + 成交量 TopN + 市值 TopN 过滤，返回 symbol 列表"""
         markets = self.exchange.load_markets()
         tickers = self.exchange.fetch_tickers()
 
@@ -519,20 +538,116 @@ class GridScanner:
             else:
                 logger.warning("[GridScanner] 市值数据不可用，跳过市值过滤")
 
-        # 资金费率全市场一次性拉取（做多防极正费率 / 做空防极负费率）
+        return symbols
+
+    # ============================================================
+    # 对冲模式选币：高波动 + 低方向性（震荡市）评分
+    # ============================================================
+
+    # 对冲硬门槛：ADX 超过该值视为明显单边趋势，不适合对冲
+    _HEDGE_ADX_MAX = 40.0
+
+    def _hedge_score(self, c):
+        """
+        对冲适配评分（方向中性，多空共用同一榜单）：
+        - 高 ATR（高波动，网格有肉）：越高越好，封顶 40 分
+        - 低 ADX（趋势弱/震荡市）：越低越好；ADX<20 再加奖励
+        - EMA 均线纠缠：|EMA50 斜率| 越小越好
+        - 大趋势档位：震荡市加分，单边趋势扣分
+        - 低 Hurst（均值回归倾向）：越低越好
+        - 极端行情沿用 _extreme_score 否决/扣分
+        返回 None 表示不合格应剔除。
+        """
+        adx = float(c.get('adx', 50.0) or 50.0)
+        if adx >= self._HEDGE_ADX_MAX:
+            return None
+
+        atr = float(c.get('atr_pct', 0.0) or 0.0)
+        hurst = float(c.get('hurst', 0.5) or 0.5)
+        slope = abs(float(c.get('ema_slope_pct', 0.0) or 0.0))
+        regime = c.get('regime')
+
+        score = 0.0
+        # 高波动：ATR% 越高越好（4.0 -> 16 分，10%+ 封顶 40 分）
+        score += min(40.0, atr * 4.0)
+        # 低方向性：ADX 越低越好
+        score += max(0.0, (30.0 - adx)) * 1.5
+        if adx < 20.0:
+            score += 15.0
+        # EMA 纠缠：斜率越接近 0 越好（|slope|<1.5% 有分，超出归零）
+        score += max(0.0, (1.5 - slope)) * 15.0
+        # 大趋势档位：震荡市显著加分，单边趋势扣分
+        if regime == 'range':
+            score += 20.0
+        elif regime in ('up', 'down'):
+            score -= 15.0
+        # 低 Hurst（均值回归）：0.5 -> 6 分，0.4 -> 12 分，封顶 ~36 分
+        score += max(0.0, (0.60 - hurst)) * 60.0
+
+        # 极端行情否决/扣分（近 6 根 ≈ 1 天出现暴涨暴跌不适合对冲）
+        e_penalty = self._extreme_score(
+            float(c.get('bar_range_pct', 0.0) or 0.0),
+            float(c.get('bar_ret_pct', 0.0) or 0.0),
+            float(c.get('cum_ret_pct', 0.0) or 0.0),
+        )
+        if e_penalty is None:
+            return None
+        score -= e_penalty
+
+        return score
+
+    def scan_hedge(self, target_count=10, top_n=None, mcap_max_rank=None, exclude_pairs=None):
+        """
+        对冲模式扫描：返回按对冲适配度降序的候选列表。
+        方向中性（direction='HEDGE'），多空两侧共用同一榜单，
+        保证动态白名单轮换时多空始终切换到同一个交易对。
+        """
+        if top_n is None:
+            top_n = self.VOLUME_TOP_N
+        if mcap_max_rank is None:
+            mcap_max_rank = self.MARKET_CAP_TOP_N
+        target_count = max(0, int(target_count or 0))
+        if target_count <= 0:
+            return []
+
+        symbols = self._candidate_symbols(top_n, mcap_max_rank)
         funding_map = self._fetch_funding_rates()
 
-        # 并发抓取 OHLCV 并做单币种分析（缩短白名单切换等待窗口）
-        valid_pool = []
+        pool = []
         with ThreadPoolExecutor(max_workers=self.SCAN_WORKERS) as ex:
-            for result in ex.map(lambda sym: self._analyze_symbol(sym, funding_map), symbols):
-                if result is not None:
-                    valid_pool.append(result)
+            for c in ex.map(lambda sym: self._analyze_symbol(sym, funding_map), symbols):
+                if c is None:
+                    continue
+                score = self._hedge_score(c)
+                if score is None:
+                    continue
+                c['score'] = round(score, 2)
+                c['direction'] = 'HEDGE'
+                pool.append(c)
 
-        final_longs = self._select_candidates(valid_pool, target_long, 'LONG')
-        final_shorts = self._select_candidates(valid_pool, target_short, 'SHORT')
+        exclude = set(exclude_pairs or [])
+        pool = [c for c in pool if c.get('symbol') not in exclude]
+        pool.sort(key=lambda x: x['score'], reverse=True)
+        return pool[:target_count]
 
-        return {"longs": final_longs, "shorts": final_shorts}
+    def select_hedge_pairs(self, count=1, exclude_pairs=None, **kwargs):
+        """动态白名单用：按对冲评分取前 count 个交易对"""
+        count = max(0, int(count or 0))
+        if count <= 0:
+            return []
+        candidates = self.scan_hedge(
+            target_count=count,
+            exclude_pairs=exclude_pairs,
+            **kwargs,
+        )
+        picked = []
+        for c in candidates:
+            item = c.copy()
+            item.setdefault('name', item.get('symbol'))
+            picked.append(item)
+            if len(picked) >= count:
+                break
+        return picked
 
     def select_best_pair(self, direction='LONG', exclude_pairs=None):
         """

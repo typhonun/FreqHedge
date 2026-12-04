@@ -380,15 +380,27 @@
           <el-form-item v-if="isScanner" label="动态白名单" class="form-item-half" label-width="110px">
             <div class="input-with-icon">
               <el-switch v-model="config.grid.dynamic_whitelist" />
-              <el-tooltip placement="top" effect="dark" content="平仓后或按设定间隔自动重新扫描，选择最优交易对替换白名单">
+              <el-tooltip placement="top" effect="dark" :content="config.grid?.hedge_mode ? '对冲模式：多空两侧均止盈归零（联合止盈）后自动重新扫描最优对冲币并同步换币' : '平仓后或按设定间隔自动重新扫描，选择最优交易对替换白名单'">
                 <el-icon class="section-label__info"><InfoFilled /></el-icon>
               </el-tooltip>
             </div>
           </el-form-item>
         </div>
 
-        <!-- 动态白名单刷新间隔（仅多因子 + 开启动态白名单时显示） -->
-        <div v-if="isScanner && config.grid.dynamic_whitelist" class="form-row">
+        <!-- 对冲模式：联合止盈换币（两侧均空仓才刷新白名单；关闭则各自平仓即换，对侧随后同步） -->
+        <div v-if="isScanner && config.grid.hedge_mode" class="form-row">
+          <el-form-item label="联合止盈换币" class="form-item-half" label-width="110px">
+            <div class="input-with-icon">
+              <el-switch v-model="config.grid.hedge_joint_switch" />
+              <el-tooltip placement="top" effect="dark" content="开启：多空两侧均空仓（联合止盈）后才重新扫描并同步换币；关闭：任一侧平仓即换币，对侧随后同步到同一交易对">
+                <el-icon class="section-label__info"><InfoFilled /></el-icon>
+              </el-tooltip>
+            </div>
+          </el-form-item>
+        </div>
+
+        <!-- 动态白名单刷新间隔（仅多因子 + 开启动态白名单 + 非对冲模式时显示；对冲仅联合止盈触发，无定时刷新） -->
+        <div v-if="isScanner && config.grid.dynamic_whitelist && !config.grid.hedge_mode" class="form-row">
           <el-form-item label="刷新间隔(h)" class="form-item-half" label-width="110px">
             <div class="input-with-icon">
               <el-input-number
@@ -1071,6 +1083,18 @@ watch(
   { immediate: true }
 )
 
+// 对冲模式：联合止盈换币默认开启（老配置无此字段时补默认值，与后端默认一致）
+watch(
+  () => props.config?.grid?.hedge_mode,
+  (val) => {
+    const g = props.config?.grid
+    if (val && g && g.hedge_joint_switch == null) {
+      g.hedge_joint_switch = true
+    }
+  },
+  { immediate: true }
+)
+
 // 开启动态白名单时补默认刷新间隔（老配置无此字段）
 watch(
   () => props.config?.grid?.dynamic_whitelist,
@@ -1129,7 +1153,9 @@ const pairTpHintText = computed(() => {
   const g = props.config?.grid
   if (!g?.pair_tp_enabled) return ''
   const cap = Number(props.capital || 0)
-  const suffix = props.isScanner && g.dynamic_whitelist ? '，平仓或定时自动扫描换币' : ''
+  const suffix = props.isScanner && g.dynamic_whitelist
+    ? (g.hedge_mode ? '，联合止盈后自动扫描换币' : '，平仓或定时自动扫描换币')
+    : ''
   if (g.pair_tp_mode === 'ratio' && cap > 0) {
     const estUsdt = (cap * Number(g.pair_tp_ratio || 0)) / 100
     return `单币累计净利达 ≈ ${estUsdt.toFixed(2)} USDT 时全平${suffix}`

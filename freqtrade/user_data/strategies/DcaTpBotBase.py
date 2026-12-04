@@ -422,9 +422,35 @@ class DcaTpBotBase(IStrategy):
             pass
         return latest
 
+    def _hedge_group(self) -> str:
+        """对冲组名（仅网格对冲模式非空），用于联合止盈换币协调；DCA 恒为空"""
+        return ""
+
+    def _is_hedge_switch_pending(self) -> bool:
+        """
+        对冲联合止盈挂起：本侧已 flat 但对侧仍有持仓，后端写入
+        hedge_pending_switch_{group} KV。期间禁止在旧币上重新开仓，
+        等对侧 flat 触发联合扫描换币后由后端清除。
+        """
+        grp = self._hedge_group()
+        if not grp:
+            return False
+        try:
+            from core.config_manager import ConfigManager
+            p = ConfigManager.get_bot_kv(f"hedge_pending_switch_{grp}")
+            if not isinstance(p, dict) or not p.get("pending"):
+                return False
+            expire_at = float(p.get("expire_at") or 0.0)
+            return expire_at <= 0 or _time.time() < expire_at
+        except Exception:
+            return False
+
     def _maybe_periodic_whitelist_scan(self) -> None:
         try:
             if self._bot_id is None or not self._dynamic_whitelist_enabled():
+                return
+            # 对冲模式：只在联合止盈（两侧均 flat）时由平仓触发换币，不做定时刷新
+            if self._hedge_group():
                 return
             interval_h = self._dynamic_whitelist_interval_hours()
             if interval_h <= 0:
@@ -1328,9 +1354,11 @@ class DcaTpBotBase(IStrategy):
     def confirm_trade_entry(self, pair, order_type, amount, rate, time_in_force,
                             current_time, entry_tag, side, **kwargs):
 
-        # ★ 门禁 1：动态白名单扫描/生效期间，禁止新开仓
-        if self._dynamic_whitelist_enabled() and self._is_whitelist_scanning():
-            logger.info(f"[{pair}] 动态白名单扫描/生效中，暂缓新开仓")
+        # ★ 门禁 1：动态白名单扫描/生效期间，或对冲联合止盈挂起期间，禁止新开仓
+        if self._dynamic_whitelist_enabled() and (
+            self._is_whitelist_scanning() or self._is_hedge_switch_pending()
+        ):
+            logger.info(f"[{pair}] 动态白名单扫描/生效中或对冲换币挂起，暂缓新开仓")
             return False
 
         # ★ 门禁 2：开仓前校验交易对是否在最新有效白名单内

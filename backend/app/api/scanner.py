@@ -33,6 +33,22 @@ async def scan_grid_pairs(
     return result
 
 
+@router.get("/hedge")
+async def scan_hedge_pairs(
+    count: int = Query(10, ge=1, le=50),
+    volume_top_n: int = Query(200, ge=50, le=2000),
+    mcap_max_rank: int = Query(200, ge=50, le=2000),
+):
+    """对冲模式选币：高波动 + 低方向性（ADX 低 / EMA 纠缠 / 震荡市）评分榜"""
+    result = await asyncio.to_thread(
+        scanner.scan_hedge,
+        count,
+        top_n=volume_top_n,
+        mcap_max_rank=mcap_max_rank,
+    )
+    return {"candidates": result}
+
+
 @router.post("/range/bot")
 async def get_bot_range(req: BotBoundsRequest):
     if req.days not in (7, 30, 90):

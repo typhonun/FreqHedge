@@ -333,6 +333,13 @@ class GridBotBase(DcaTpBotBase):
             return True
         return bool(self._grid_cfg().get("dynamic_whitelist", False))
 
+    def _hedge_group(self) -> str:
+        """对冲组名：仅 hedge_mode 开启时返回 hedge_group，用于联合止盈换币协调"""
+        g = self._grid_cfg()
+        if not g.get("hedge_mode"):
+            return ""
+        return str(g.get("hedge_group") or "")
+
     def _dynamic_whitelist_interval_hours(self) -> float:
         """网格策略：定时间隔读 grid.dynamic_whitelist_interval_hours（DCA 走 pair_switch 配置）"""
         try:
@@ -945,9 +952,11 @@ class GridBotBase(DcaTpBotBase):
                             **kwargs):
         try:
             g = self._grid_cfg()
-            # ★ 门禁 1：动态白名单扫描/配置生效期间，禁止新开仓
-            if self._dynamic_whitelist_enabled() and self._is_whitelist_scanning():
-                logger.info(f"{GRID_TAG} [{pair}] 动态白名单扫描/生效中，暂缓新开仓")
+            # ★ 门禁 1：动态白名单扫描/配置生效期间，或对冲联合止盈挂起期间，禁止新开仓
+            if self._dynamic_whitelist_enabled() and (
+                self._is_whitelist_scanning() or self._is_hedge_switch_pending()
+            ):
+                logger.info(f"{GRID_TAG} [{pair}] 动态白名单扫描/生效中或对冲换币挂起，暂缓新开仓")
                 return False
 
             # ★ 门禁 2：开仓前校验交易对是否在最新白名单内
@@ -1192,9 +1201,11 @@ class GridBotBase(DcaTpBotBase):
                     # ★ 修复：动态白名单扫描/生效期间禁止同 pair 重启，
                     # 否则会绕过 _trigger_dynamic_whitelist_scan 的门禁锁，
                     # 导致"平了又开"永远不换币。
-                    if self._dynamic_whitelist_enabled() and self._is_whitelist_scanning():
+                    if self._dynamic_whitelist_enabled() and (
+                        self._is_whitelist_scanning() or self._is_hedge_switch_pending()
+                    ):
                         logger.info(
-                            f"{GRID_TAG} [{trade.pair}] 动态白名单扫描/生效中，暂缓网格重启"
+                            f"{GRID_TAG} [{trade.pair}] 动态白名单扫描/生效中或对冲换币挂起，暂缓网格重启"
                         )
                         return None
 
