@@ -131,9 +131,9 @@
               />
               <el-tooltip placement="top" effect="dark">
                 <template #content>
-                  倒金字塔资金递减：单次加仓保证金 = 基础金额 × 系数^持仓格数<br/>
+                  倒金字塔资金递减：单次加仓保证金 = 基础金额 × 系数^加仓计数<br/>
                   例如系数 0.9：第 1 次加仓 ×0.9，第 2 次 ×0.81，越深越小；<br/>
-                  减仓释放格子后自动回升。仅影响加仓，首仓/减仓不变
+                  每次减仓回退一阶计数后自动回升。仅影响加仓，首仓/减仓不变
                 </template>
                 <el-icon class="section-label__info"><InfoFilled /></el-icon>
               </el-tooltip>

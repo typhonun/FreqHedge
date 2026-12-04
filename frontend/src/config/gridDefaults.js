@@ -42,7 +42,7 @@ export const GRID_DEFAULTS = Object.freeze({
 
   // ★ 加仓金额衰减（倒金字塔 Anti-Martingale：越深仓位单次加仓越小）
   add_size_decay_enable: false,   // 加仓金额衰减开关
-  add_size_decay_factor: 0.9,     // 每格衰减比例：金额 = 基础金额 × factor^持仓格数
+  add_size_decay_factor: 0.9,     // 每格衰减比例：金额 = 基础金额 × factor^grid_add_streak
 
   // ★ 加仓冷却（击穿加仓线但距上次建仓/加仓不足该分钟数时忽略，冷却结束后补加）
   add_cooldown_minutes: 5,        // 加仓冷却时间（分钟），默认 5；0=关闭

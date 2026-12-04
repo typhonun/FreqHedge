@@ -594,16 +594,19 @@ class GridBotBase(DcaTpBotBase):
 
     def _grid_add_size_mult(self, trade) -> float:
         """加仓金额衰减系数（倒金字塔 Anti-Martingale）：
-        mult = factor ^ 当前持仓格数。仅作用于加仓保证金，首仓/减仓不受影响；
-        减仓释放格子后系数自动回升。"""
+        mult = factor ^ grid_add_streak。
+        统一以 streak 为唯一口径：positions 字典长度在手动残渣减仓、
+        碎片合并（_merge_smallest_reduce_slot）、部分成交回调等边界场景下
+        会与真实风险脱节；streak 与动态步长同源，保证"间距放大"和
+        "资金衰减"完全绑定。仅作用于加仓保证金，首仓/减仓不受影响。"""
         g = self._grid_cfg()
         if not bool(g.get("add_size_decay_enable", False)):
             return 1.0
         try:
-            n = len(self._get_grid_positions(trade))
+            streak = int(self._get_int(trade, "grid_add_streak", 0) or 0)
         except Exception:
-            n = 0
-        if n <= 0:
+            streak = 0
+        if streak <= 0:
             return 1.0
         try:
             factor = float(g.get("add_size_decay_factor", 0.9) or 0.0)
@@ -611,7 +614,7 @@ class GridBotBase(DcaTpBotBase):
             factor = 0.9
         if factor <= 0 or not np.isfinite(factor):
             return 1.0
-        mult = factor ** n
+        mult = factor ** streak
         return mult if np.isfinite(mult) and mult > 0 else 1.0
 
     def _calc_grid_add_amount(self, trade, price: float) -> float:
