@@ -305,7 +305,7 @@
                         <el-input-number
                             v-model="botBaseInfo.maxOpenTrades"
                             :min="1"
-                            :max="pairSelectMode === 'scanner' ? Math.max(1, botBaseInfo.pair.length) : 1"
+                            :max="pairSelectMode === 'scanner' ? undefined : 1"
                             :step="1"
                             :disabled="strategyType === 'grid' && pairSelectMode !== 'scanner'"
                             controls-position="right"
@@ -1935,12 +1935,8 @@ const buildPayload = () => {
     stakeAmount = 1
   }
 
-  // ★ maxOpenTrades 兜底
-  const pairLen = Array.isArray(botBaseInfo.value.pair) ? botBaseInfo.value.pair.length : 0
-  let maxOpenTrades = Math.max(1, Number(botBaseInfo.value.maxOpenTrades) || 1)
-  if (isScannerLikeMode.value && pairLen > 0 && maxOpenTrades > pairLen) {
-    maxOpenTrades = pairLen  // 并发数不能超过币种数
-  }
+  // 多因子最大持仓数独立于当前筛选出的交易对数量
+  const maxOpenTrades = Math.max(1, Number(botBaseInfo.value.maxOpenTrades) || 1)
 
   // ★ 资金兜底
   const capitalNum = Number(botBaseInfo.value.capital)
@@ -2647,10 +2643,10 @@ watch(pairSelectMode, (mode, oldMode) => {
     }
     if (cachedScannerPairs.value.length > 0) {
       botBaseInfo.value.pair = JSON.parse(JSON.stringify(cachedScannerPairs.value))
-      // ★ 不再强制 = pair.length，保留用户之前设的值；仅在非法时才设默认
+      // 保留独立设置的最大持仓数；非法时使用通用默认值
       const mot = Number(botBaseInfo.value.maxOpenTrades)
       if (!Number.isInteger(mot) || mot < 1) {
-        botBaseInfo.value.maxOpenTrades = botBaseInfo.value.pair.length
+        botBaseInfo.value.maxOpenTrades = Math.max(1, Number(BOT_DEFAULTS.maxOpenTrades) || 1)
       }
       const longs = botBaseInfo.value.pair.filter(p => p.direction === 'LONG').length
       const shorts = botBaseInfo.value.pair.filter(p => p.direction === 'SHORT').length
@@ -2691,10 +2687,10 @@ const handleScannerConfirm = (selected, targets = {}) => {
   botBaseInfo.value.pair = newPairs
   cachedScannerPairs.value = JSON.parse(JSON.stringify(newPairs))
 
-  // ★ 只有当前 maxOpenTrades 非法时才设为 pair.length；否则保留用户设置
+  // 最大持仓数与本次筛选出的交易对数量相互独立
   const mot = Number(botBaseInfo.value.maxOpenTrades)
-  if (!Number.isInteger(mot) || mot < 1 || mot > newPairs.length) {
-    botBaseInfo.value.maxOpenTrades = Math.max(1, newPairs.length)
+  if (!Number.isInteger(mot) || mot < 1) {
+    botBaseInfo.value.maxOpenTrades = Math.max(1, Number(BOT_DEFAULTS.maxOpenTrades) || 1)
   }
 
   const longs = newPairs.filter(s => s.direction === 'LONG').length
