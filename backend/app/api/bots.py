@@ -7,6 +7,9 @@ from pydantic import model_validator, Field
 
 from app.services.bot_manager import BotManager
 from app.services.position_service import PositionService
+from app.database import SessionLocal
+from app.models.archived_bot import ArchivedBot
+from app.models.archived_profit import ArchivedProfit
 from app.services.config_service import ConfigService
 from app.core.defaults import BOT_DEFAULTS, RISK_DEFAULTS
 from app.core.strategy_registry import get_strategy
@@ -234,6 +237,33 @@ async def list_bots(dry_run: bool | None = Query(None)):
     return _attach_profit_batch(bots)
 
 
+@router.get("/archived")
+async def list_archived_bots(dry_run: bool | None = Query(None)):
+    db = SessionLocal()
+    try:
+        query = db.query(ArchivedProfit)
+        if dry_run is not None:
+            query = query.filter(ArchivedProfit.dry_run == dry_run)
+        archived_profits = query.order_by(ArchivedProfit.bot_id.asc()).all()
+        names = {
+            bot.bot_id: bot.name
+            for bot in db.query(ArchivedBot).filter(
+                ArchivedBot.bot_id.in_([item.bot_id for item in archived_profits])
+            ).all()
+        } if archived_profits else {}
+        return [
+            {
+                "id": item.bot_id,
+                "name": names.get(item.bot_id, f"已删除机器人 #{item.bot_id}"),
+                "dryRun": item.dry_run,
+                "deleted": True,
+            }
+            for item in archived_profits
+        ]
+    finally:
+        db.close()
+
+
 @router.post("/draft")
 async def create_draft_bot(
     strategyType: str = "dca",
@@ -312,9 +342,10 @@ async def delete_bot(bot_id: int):
     try:
         from app.services.position_service import PositionService
         PositionService.archive_bot_trades(bot)
+        PositionService.archive_bot_profit(bot)
     except Exception as e:
-        print(f"[delete_bot] archive closed trades failed: {e}")
-        raise HTTPException(500, f"归档已平仓交易失败: {e}")
+        print(f"[delete_bot] archive trade history failed: {e}")
+        raise HTTPException(500, f"归档机器人交易历史失败: {e}")
 
     if bot.get("status") == "running":
         try:

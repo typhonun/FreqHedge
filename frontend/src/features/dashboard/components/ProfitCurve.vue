@@ -27,8 +27,9 @@
             <el-option
               v-for="bot in botList"
               :key="bot.id"
-              :label="bot.name"
+              :label="bot.deleted ? `${bot.name}（已删除）` : bot.name"
               :value="bot.id"
+              :class="{ 'archived-bot-option': bot.deleted }"
             />
           </el-select>
         </div>
@@ -90,6 +91,10 @@ const handlePeriodChange = (p) => {
 const processedData = computed(() => {
   const raw = [...(props.data || [])].sort((a, b) => a.time - b.time)
   if (raw.length === 0) return []
+  const archived = props.botList.some(
+    bot => bot.id === selected.value && bot.deleted
+  )
+  const endTime = archived ? raw[raw.length - 1].time : Date.now() / 1000
 
   // 通用：时间戳(秒) -> 显示串
   const fmtTime = (ts) => {
@@ -106,10 +111,9 @@ const processedData = computed(() => {
 
   // ---- 1D：只取最近 24h（无数据就返回空，不拿旧数据充数）----
   if (period.value === '1D') {
-    const now = Date.now() / 1000
-    const from = now - 24 * 3600
+    const from = endTime - 24 * 3600
     return raw
-      .filter(it => it.time >= from)
+      .filter(it => it.time >= from && it.time <= endTime)
       .map(it => ({
         time: it.time,
         displayTime: fmtTime(it.time),
@@ -138,11 +142,11 @@ const processedData = computed(() => {
   })
 
   const result = []
-  const now = new Date()
+  const now = new Date(endTime * 1000)
   let lastProfit = 0
   // 初始化 lastProfit 为窗口起点之前的最后一个点（如果有）
   for (let i = daysCount - 1; i >= 0; i--) {
-    const d = new Date()
+    const d = new Date(now)
     d.setDate(now.getDate() - i)
     const key = `${d.getFullYear()}-${d.getMonth() + 1}-${d.getDate()}`
     const tsSec = d.getTime() / 1000
@@ -282,5 +286,8 @@ onMounted(() => {
 .period-btn.active {
   color: #409EFF;
   font-weight: 600;
+}
+:deep(.el-select-dropdown__item.archived-bot-option) {
+  color: var(--el-text-color-placeholder);
 }
 </style>

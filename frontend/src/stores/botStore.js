@@ -7,6 +7,7 @@ const API = 'http://localhost:9000'
 
 const state = reactive({
   bots: [],
+  archivedBots: [],
   loading: false,
 })
 const cache = new Map()
@@ -21,23 +22,29 @@ export function useBotStore() {
     const cached = cache.get(modeKey)
 
     if (!force && cached) {
-      state.bots = cached
-      return cached
+      state.bots = cached.bots
+      state.archivedBots = cached.archivedBots
+      return cached.bots
     }
     if (requests.has(modeKey)) return requests.get(modeKey)
 
     state.loading = true
-    const request = axios.get(`${API}/bots`, {
+    const config = {
       params: { dry_run: dryRun },
       ...modeStore.getRequestConfig(),
-    }).then(({ data }) => {
+    }
+    const request = Promise.all([
+      axios.get(`${API}/bots`, config),
+      axios.get(`${API}/bots/archived`, config),
+    ]).then(([{ data: bots }, { data: archivedBots }]) => {
       if (modeStore.isCurrent(modeKey, version)) {
-        cache.set(modeKey, data)
-        state.bots = data
+        cache.set(modeKey, { bots, archivedBots })
+        state.bots = bots
+        state.archivedBots = archivedBots
       }
-      return data
+      return bots
     }).catch((error) => {
-      if (axios.isCancel(error)) return cache.get(modeKey) || []
+      if (axios.isCancel(error)) return cache.get(modeKey)?.bots || []
       throw error
     }).finally(() => {
       if (requests.get(modeKey) === request) requests.delete(modeKey)

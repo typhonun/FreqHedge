@@ -115,6 +115,7 @@ const EXIT_REASON_MAP = {
     grid_stop_lower: "跌破下沿止损",
     grid_stop_upper: "突破上沿止损",
     time_stop: "时间止损",
+    bot_deleted: "机器人删除结算",
 }
 
 const formatExitReason = (row, column, value) => {

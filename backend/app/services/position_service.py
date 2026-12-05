@@ -8,6 +8,7 @@ from app.database import SessionLocal
 from app.models.equity_history import EquityHistory
 from app.models.profit_history import ProfitHistory
 from app.models.archived_profit import ArchivedProfit
+from app.models.archived_bot import ArchivedBot
 from app.models.archived_trade import ArchivedTrade
 from app.core import runtime
 from concurrent.futures import ThreadPoolExecutor
@@ -67,9 +68,40 @@ class PositionService:
 
     @staticmethod
     def archive_bot_trades(bot: dict):
-        """Persist closed trades before the bot's trade database is removed."""
+        """Persist closed trades and settle open positions before bot data is removed."""
         bot_id = int(bot["id"])
         closed = PositionService.get_closed_positions(bot_id=bot_id)
+        open_positions = PositionService.get_open_positions(bot_id=bot_id)
+        now = datetime.now(timezone.utc)
+        now_ms = int(now.timestamp() * 1000)
+        close_date = now.strftime("%Y-%m-%d %H:%M:%S")
+        for side in ("long", "short"):
+            api_trades = {
+                int(trade["trade_id"]): trade
+                for trade in open_positions[side]
+                if trade.get("trade_id") is not None
+            }
+            database_trades = {
+                int(trade["trade_id"]): trade
+                for trade in PositionService._open_trades_from_db(bot_id, side)
+            }
+            database_trades.update(api_trades)
+            for trade in database_trades.values():
+                realized = float(trade.get("realized_profit") or 0)
+                floating = float(trade.get("profit_abs") or 0)
+                settled_profit = realized + floating
+                trade.update({
+                    "is_open": False,
+                    "close_date": close_date,
+                    "close_timestamp": now_ms,
+                    "close_rate": trade.get("current_rate") or trade.get("close_rate"),
+                    "close_profit_abs": settled_profit,
+                    "profit_abs": settled_profit,
+                    "realized_profit": settled_profit,
+                    "exit_reason": "bot_deleted",
+                })
+                closed[side].append(trade)
+
         db = SessionLocal()
         try:
             existing = {
@@ -124,11 +156,17 @@ class PositionService:
         bot_id = int(bot["id"])
         db = SessionLocal()
         try:
-            if db.query(ArchivedProfit).filter(ArchivedProfit.bot_id == bot_id).first():
-                return
-
+            archived = db.query(ArchivedProfit).filter(
+                ArchivedProfit.bot_id == bot_id
+            ).first()
             snapshot = PositionService.get_snapshot(bot_id=bot_id, cache_seconds=1)
-            if PositionService._has_balance_data(snapshot):
+            if archived:
+                values = {
+                    "total_profit": archived.total_profit,
+                    "long_profit": archived.long_profit,
+                    "short_profit": archived.short_profit,
+                }
+            elif PositionService._has_balance_data(snapshot):
                 summary = PositionService.get_total_profit_summary(
                     snapshot=snapshot, bot_id=bot_id, dry_run=bool(bot.get("dryRun"))
                 )
@@ -150,13 +188,111 @@ class PositionService:
                     "short_profit": float(latest.short_profit) if latest else 0.0,
                 }
 
-            db.add(ArchivedProfit(
-                bot_id=bot_id,
-                account_id=bot.get("exchangeAccountId"),
-                dry_run=bool(bot.get("dryRun")),
-                timestamp=int(time.time()),
-                **values,
-            ))
+            archive_time = archived.timestamp if archived else int(time.time())
+            if not archived:
+                archived = ArchivedProfit(
+                    bot_id=bot_id,
+                    account_id=bot.get("exchangeAccountId"),
+                    dry_run=bool(bot.get("dryRun")),
+                    timestamp=archive_time,
+                    **values,
+                )
+                db.add(archived)
+
+            archived_bot = db.get(ArchivedBot, bot_id)
+            if not archived_bot:
+                db.add(ArchivedBot(
+                    bot_id=bot_id,
+                    name=str(bot.get("name") or f"机器人 #{bot_id}"),
+                    dry_run=bool(bot.get("dryRun")),
+                ))
+
+            final_profit_point = db.query(ProfitHistory).filter(
+                ProfitHistory.bot_id == bot_id,
+                ProfitHistory.timestamp == archive_time,
+            ).order_by(ProfitHistory.id.desc()).first()
+            if final_profit_point:
+                final_profit_point.total_profit = values["total_profit"]
+                final_profit_point.long_profit = values["long_profit"]
+                final_profit_point.short_profit = values["short_profit"]
+            else:
+                db.add(ProfitHistory(
+                    bot_id=bot_id,
+                    timestamp=archive_time,
+                    total_profit=values["total_profit"],
+                    long_profit=values["long_profit"],
+                    short_profit=values["short_profit"],
+                ))
+
+            final_equity_point = db.query(EquityHistory).filter(
+                EquityHistory.bot_id == bot_id,
+                EquityHistory.timestamp == archive_time,
+            ).order_by(EquityHistory.id.desc()).first()
+            if PositionService._has_balance_data(snapshot):
+                summary = PositionService.get_account_summary(snapshot)
+                floating = PositionService.get_floating_profit(snapshot)
+                settled_wallet = summary["total_balance"] + floating["total_float"]
+            else:
+                latest_equity = (
+                    db.query(EquityHistory)
+                    .filter(EquityHistory.bot_id == bot_id)
+                    .order_by(EquityHistory.timestamp.desc(), EquityHistory.id.desc())
+                    .first()
+                )
+                settled_wallet = (
+                    latest_equity.wallet + latest_equity.profit
+                    if latest_equity else 0.0
+                )
+            if final_equity_point:
+                final_equity_point.equity = round(settled_wallet, 2)
+                final_equity_point.wallet = round(settled_wallet, 2)
+                final_equity_point.profit = 0
+            else:
+                db.add(EquityHistory(
+                    bot_id=bot_id,
+                    timestamp=archive_time,
+                    equity=round(settled_wallet, 2),
+                    wallet=round(settled_wallet, 2),
+                    profit=0,
+                ))
+
+            total_snapshot = PositionService.get_snapshot(cache_seconds=1)
+            if PositionService._has_balance_data(total_snapshot):
+                total_summary = PositionService.get_account_summary(total_snapshot)
+                total_floating = PositionService.get_floating_profit(total_snapshot)
+                total_values = {
+                    "equity": round(
+                        total_summary["total_balance"] + total_floating["total_float"], 2
+                    ),
+                    "wallet": total_summary["total_balance"],
+                    "profit": total_floating["total_float"],
+                }
+            else:
+                latest_total_equity = (
+                    db.query(EquityHistory)
+                    .filter(EquityHistory.bot_id.is_(None))
+                    .order_by(EquityHistory.timestamp.desc(), EquityHistory.id.desc())
+                    .first()
+                )
+                total_values = {
+                    "equity": latest_total_equity.equity if latest_total_equity else 0.0,
+                    "wallet": latest_total_equity.wallet if latest_total_equity else 0.0,
+                    "profit": latest_total_equity.profit if latest_total_equity else 0.0,
+                }
+            total_point = db.query(EquityHistory).filter(
+                EquityHistory.bot_id.is_(None),
+                EquityHistory.timestamp == archive_time,
+            ).order_by(EquityHistory.id.desc()).first()
+            if total_point:
+                total_point.equity = total_values["equity"]
+                total_point.wallet = total_values["wallet"]
+                total_point.profit = total_values["profit"]
+            else:
+                db.add(EquityHistory(
+                    bot_id=None,
+                    timestamp=archive_time,
+                    **total_values,
+                ))
             db.commit()
         except Exception:
             db.rollback()
@@ -186,10 +322,46 @@ class PositionService:
     def _account_bot_ids(account_id, dry_run=None):
         if not account_id:
             return None
-        return [
+        ids = [
             bot["id"] for bot in list_all_bots(dry_run=dry_run)
             if str(bot.get("exchangeAccountId") or "") == str(account_id)
         ]
+        db = SessionLocal()
+        try:
+            query = db.query(ArchivedProfit.bot_id).filter(
+                ArchivedProfit.account_id == str(account_id)
+            )
+            if dry_run is not None:
+                query = query.filter(ArchivedProfit.dry_run == dry_run)
+            ids.extend(row[0] for row in query.all())
+        finally:
+            db.close()
+        return list(dict.fromkeys(ids))
+
+    @staticmethod
+    def _archived_curve_points(db, bot_ids=None, dry_run=None):
+        query = db.query(ArchivedProfit)
+        if bot_ids is not None:
+            query = query.filter(ArchivedProfit.bot_id.in_(bot_ids)) if bot_ids else query.filter(False)
+        if dry_run is not None:
+            query = query.filter(ArchivedProfit.dry_run == dry_run)
+
+        points = []
+        for archived in query.all():
+            exists = db.query(ProfitHistory.id).filter(
+                ProfitHistory.bot_id == archived.bot_id,
+                ProfitHistory.timestamp == archived.timestamp,
+            ).first()
+            if not exists:
+                points.append(ProfitHistory(
+                    id=0,
+                    bot_id=archived.bot_id,
+                    timestamp=archived.timestamp,
+                    total_profit=archived.total_profit,
+                    long_profit=archived.long_profit,
+                    short_profit=archived.short_profit,
+                ))
+        return points
 
     # =========================================================
     # 底层：单 bot 拉数据（带缓存 + 兜底）
@@ -211,12 +383,7 @@ class PositionService:
         if not db_path.exists():
             return []
 
-        conn = sqlite3.connect(str(db_path))
-        try:
-            conn.row_factory = sqlite3.Row
-            rows = conn.execute("SELECT * FROM trades WHERE is_open = 0").fetchall()
-        finally:
-            conn.close()
+        rows = PositionService._read_trade_rows(db_path, is_open=False)
 
         result = []
         for row in rows:
@@ -247,6 +414,41 @@ class PositionService:
         if parsed.tzinfo is None:
             parsed = parsed.replace(tzinfo=timezone.utc)
         return int(parsed.timestamp() * 1000)
+
+    @staticmethod
+    def _open_trades_from_db(bot_id: int, side: str):
+        db_path = get_bot_db_path(bot_id, side)
+        if not db_path.exists():
+            return []
+
+        rows = PositionService._read_trade_rows(db_path, is_open=True)
+        return [
+            {
+                **dict(row),
+                "trade_id": row["id"],
+                "bot_id": bot_id,
+                "side": side.upper(),
+                "is_open": True,
+            }
+            for row in rows
+        ]
+
+    @staticmethod
+    def _read_trade_rows(db_path: Path, is_open: bool):
+        conn = sqlite3.connect(str(db_path))
+        try:
+            conn.row_factory = sqlite3.Row
+            exists = conn.execute(
+                "SELECT 1 FROM sqlite_master WHERE type='table' AND name='trades'"
+            ).fetchone()
+            if not exists:
+                return []
+            return conn.execute(
+                "SELECT * FROM trades WHERE is_open = ?",
+                (int(is_open),),
+            ).fetchall()
+        finally:
+            conn.close()
 
     @staticmethod
     def _fetch_one(bot_id: int, side: str, kind: str):
@@ -1668,22 +1870,59 @@ class PositionService:
         try:
             now = int(time.time())
             start_time = now - PositionService._period_seconds(period)
-            q = db.query(ProfitHistory).filter(ProfitHistory.timestamp >= start_time)
-
-            if bot_id is None and dry_run is None:
-                q = q.filter(ProfitHistory.bot_id.is_(None))
-            elif bot_id is None:
-                ids = [b["id"] for b in list_all_bots(dry_run=dry_run)]
-                q = q.filter(ProfitHistory.bot_id.in_(ids)) if ids else q.filter(False)
-            else:
-                q = q.filter(ProfitHistory.bot_id == bot_id)
-
-            records = q.order_by(
-                ProfitHistory.timestamp.asc(),
-                ProfitHistory.id.asc(),
-            ).all()
+            if bot_id is not None:
+                archived = db.query(ArchivedProfit).filter(
+                    ArchivedProfit.bot_id == bot_id
+                ).first()
+                if archived:
+                    start_time = archived.timestamp - PositionService._period_seconds(period)
             if bot_id is None and dry_run is not None:
+                ids = [b["id"] for b in list_all_bots(dry_run=dry_run)]
+                ids.extend(
+                    row[0] for row in db.query(ArchivedProfit.bot_id)
+                    .filter(ArchivedProfit.dry_run == dry_run).all()
+                )
+                ids = list(dict.fromkeys(ids))
+                q = db.query(ProfitHistory).filter(ProfitHistory.bot_id.in_(ids)) if ids else db.query(ProfitHistory).filter(False)
+                records = q.order_by(
+                    ProfitHistory.timestamp.asc(),
+                    ProfitHistory.id.asc(),
+                ).all()
+                records.extend(PositionService._archived_curve_points(
+                    db, bot_ids=ids, dry_run=dry_run
+                ))
+                records.sort(key=lambda item: (item.timestamp, item.id or 0))
                 records = PositionService._aggregate_profit_records(records)
+                previous = [record for record in records if record.timestamp < start_time]
+                current = [record for record in records if record.timestamp >= start_time]
+                if previous:
+                    prior = previous[-1]
+                    current.insert(0, ProfitHistory(
+                        id=0,
+                        timestamp=start_time,
+                        total_profit=prior.total_profit,
+                        long_profit=prior.long_profit,
+                        short_profit=prior.short_profit,
+                    ))
+                records = current
+            else:
+                q = db.query(ProfitHistory).filter(
+                    ProfitHistory.timestamp >= start_time
+                )
+                if bot_id is None:
+                    q = q.filter(ProfitHistory.bot_id.is_(None))
+                else:
+                    q = q.filter(ProfitHistory.bot_id == bot_id)
+                records = q.order_by(
+                    ProfitHistory.timestamp.asc(),
+                    ProfitHistory.id.asc(),
+                ).all()
+                if bot_id is not None:
+                    records.extend(PositionService._archived_curve_points(
+                        db, bot_ids=[bot_id], dry_run=dry_run
+                    ))
+                    records = [record for record in records if record.timestamp >= start_time]
+                    records.sort(key=lambda item: (item.timestamp, item.id or 0))
             records = PositionService._limit_curve_records(records)
             return [
                 {"time": r.timestamp, "total_profit": r.total_profit,

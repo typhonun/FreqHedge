@@ -82,7 +82,14 @@ const profitSelected = ref('__total__')
 const currentPeriod = ref('1D')
 const profitPeriod = ref('ALL')
 
-const botList = computed(() => botStore.state.bots.map(b => ({ id: b.id, name: b.name })))
+const botList = computed(() => [
+  ...botStore.state.bots.map(b => ({ id: b.id, name: b.name })),
+  ...botStore.state.archivedBots.map(b => ({
+    id: b.id,
+    name: b.name,
+    deleted: true,
+  })),
+])
 const exchangeLabels = {
   binance: 'Binance 币安', okx: 'OKX 欧易', bybit: 'Bybit',
   kucoin: 'KuCoin', gate: 'Gate.io 芝麻开门', huobi: 'HTX 火币',
