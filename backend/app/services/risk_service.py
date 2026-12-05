@@ -124,10 +124,18 @@ class RiskService:
     def force_exit_all(cls, bot_id: int, reason: str = None):
         positions = PositionService.get_all_positions(bot_id=bot_id)
         if reason:
+            if reason.startswith("combo_"):
+                from core.config_manager import ConfigManager
+
             for pos in positions:
                 tid = pos.get("trade_id")
                 if tid is not None:
                     runtime.set_exit_reason(bot_id, tid, reason)
+                    if reason.startswith("combo_"):
+                        ConfigManager.set_bot_kv(
+                            f"combo_exit_reason_{bot_id}_{tid}",
+                            {"reason": reason, "set_at": time.time()},
+                        )
 
         failed = []
         for pos in positions:

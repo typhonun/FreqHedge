@@ -60,6 +60,7 @@ class GridBotBase(DcaTpBotBase):
         self.position_adjustment_enable = True
 
         self._last_candle_str = {}
+        self._last_flat_trailing_candle = {}
         self._pending_reduce = {}  # {trade_id: set([idx1, idx2])}
         self._pending_add = {}  # {trade_id: {"idx": list, "timestamp": float}}
         self._full_reduce_retry_after = {}  # {trade_id: unix timestamp}
@@ -306,8 +307,11 @@ class GridBotBase(DcaTpBotBase):
             logger.warning(f"{GRID_TAG} 触发区间预取异常: {e}")
 
     def _runtime_grid_bounds(self, pair=None):
-        # 动态白名单新币优先使用后端预取的专属区间
         if pair:
+            runtime = self._get_bot_grid_runtime(pair)
+            if runtime:
+                return runtime
+            # 动态白名单新币优先使用后端预取的专属区间
             pre = self._prefetched_bounds_for_pair(pair)
             if pre:
                 return pre
@@ -326,6 +330,38 @@ class GridBotBase(DcaTpBotBase):
         """统一清理碎片平仓重试锁的内存与持久化字段，防止不一致。"""
         self._full_reduce_retry_after.pop(trade.id, None)
         self._set(trade, "grid_full_reduce_retry_until", None)
+
+    def _combo_exit_reason(self, trade_id):
+        bot_id = self._get_bot_id()
+        if bot_id is None or trade_id is None:
+            return None
+
+        key = f"combo_exit_reason_{bot_id}_{trade_id}"
+        try:
+            from core.config_manager import ConfigManager
+
+            marker = ConfigManager.get_bot_kv(key)
+            if not isinstance(marker, dict):
+                return None
+            reason = str(marker.get("reason") or "")
+            set_at = float(marker.get("set_at") or 0)
+            if not reason.startswith("combo_") or time.time() - set_at > 600:
+                return None
+            return reason
+        except Exception:
+            logger.exception(f"{GRID_TAG} 读取联合止盈平仓原因失败 | trade_id={trade_id}")
+            return None
+
+    def _clear_combo_exit_reason(self, trade_id):
+        bot_id = self._get_bot_id()
+        if bot_id is None or trade_id is None:
+            return
+        try:
+            from core.config_manager import ConfigManager
+
+            ConfigManager.set_bot_kv(f"combo_exit_reason_{bot_id}_{trade_id}", None)
+        except Exception:
+            logger.exception(f"{GRID_TAG} 清理联合止盈平仓原因失败 | trade_id={trade_id}")
 
     def _dynamic_whitelist_enabled(self) -> bool:
         """网格策略：多因子模式下读取 grid.dynamic_whitelist（DCA 走 pair_switch 配置）"""
@@ -403,14 +439,14 @@ class GridBotBase(DcaTpBotBase):
         upper += direction * step
         self._set(trade, "grid_dyn_lower", lower)
         self._set(trade, "grid_dyn_upper", upper)
-        self._set_bot_grid_runtime(lower, upper)
+        self._set_bot_grid_runtime(lower, upper, pair=trade.pair)
         logger.info(
             f"{GRID_TAG} 动态网格移动 | 方向={'上移' if direction > 0 else '下移'}"
             f" | 新区间=[{lower:.4f}, {upper:.4f}]"
         )
         return True
 
-    def _check_and_apply_trailing(self, trade, close_price: float) -> bool:
+    def _check_and_apply_trailing(self, trade, close_price: float, pair=None) -> bool:
         """
         检查收盘价是否越界，如果越界且开启了追踪，则主动平移网格。
         返回 True 表示发生了平移。
@@ -422,8 +458,17 @@ class GridBotBase(DcaTpBotBase):
         if not trailing_up and not trailing_down:
             return False
 
-        dyn_lower = self._get_float(trade, "grid_dyn_lower", self._cfg_float(g, "lower_price", 0.0))
-        dyn_upper = self._get_float(trade, "grid_dyn_upper", self._cfg_float(g, "upper_price", 0.0))
+        if trade is not None:
+            pair = trade.pair
+            dyn_lower = self._get_float(
+                trade, "grid_dyn_lower", self._cfg_float(g, "lower_price", 0.0)
+            )
+            dyn_upper = self._get_float(
+                trade, "grid_dyn_upper", self._cfg_float(g, "upper_price", 0.0)
+            )
+        else:
+            runtime = self._runtime_grid_bounds(pair)
+            dyn_lower, dyn_upper = runtime
         step = self._get_grid_step_for_bounds(dyn_lower, dyn_upper)
 
         if step <= 0:
@@ -460,25 +505,28 @@ class GridBotBase(DcaTpBotBase):
             )
 
         if shifted:
-            self._set(trade, "grid_dyn_lower", dyn_lower)
-            self._set(trade, "grid_dyn_upper", dyn_upper)
+            runtime_state = {
+                "pair": pair,
+                "fill_token": f"trail_{int(close_price * 10000)}",
+            }
+            if trade is not None:
+                self._set(trade, "grid_dyn_lower", dyn_lower)
+                self._set(trade, "grid_dyn_upper", dyn_upper)
 
-            # 锚定跟踪网格：平移后加/减仓价位统一由最近成交价 ± step 推导
-            anchor_levels = self._grid_anchor_levels(trade, dyn_lower, dyn_upper)
-            if anchor_levels:
-                _, _, next_add_p, next_reduce_p = anchor_levels
-                self._set(trade, "grid_next_add_price", next_add_p)
-                self._set(trade, "grid_next_reduce_price", next_reduce_p)
+                # 锚定跟踪网格：平移后加/减仓价位统一由最近成交价 ± step 推导
+                anchor_levels = self._grid_anchor_levels(trade, dyn_lower, dyn_upper)
+                if anchor_levels:
+                    _, _, next_add_p, next_reduce_p = anchor_levels
+                    self._set(trade, "grid_next_add_price", next_add_p)
+                    self._set(trade, "grid_next_reduce_price", next_reduce_p)
 
-            # ★ 修复：加入 fill_token 方便前端识别网格发生了平移
-            self._set_bot_grid_runtime(
-                dyn_lower,
-                dyn_upper,
-                last_fill_price=self._get_float(trade, "grid_last_fill_price", 0.0),
-                next_add_price=self._get_float(trade, "grid_next_add_price", 0.0),
-                fill_token=f"trail_{int(close_price * 10000)}",  # ★ 加入一个虚拟的 token
-                **self._runtime_action_levels(trade, dyn_lower, dyn_upper)
-            )
+                runtime_state.update({
+                    "last_fill_price": self._get_float(trade, "grid_last_fill_price", 0.0),
+                    "next_add_price": self._get_float(trade, "grid_next_add_price", 0.0),
+                    **self._runtime_action_levels(trade, dyn_lower, dyn_upper),
+                })
+
+            self._set_bot_grid_runtime(dyn_lower, dyn_upper, **runtime_state)
             return True
         return False
 
@@ -491,11 +539,30 @@ class GridBotBase(DcaTpBotBase):
             for key in ("grid_count", "spacing_algo")
         )
 
-    def _get_bot_grid_runtime(self):
+    def _grid_pair_runtime_key(self, pair, suffix: str) -> str:
+        return self._grid_kv_key(f"runtime_{suffix}_{pair}")
+
+    def _get_bot_grid_runtime(self, pair=None):
         try:
             from core.config_manager import ConfigManager
             if ConfigManager.get_bot_kv(self._grid_kv_key("runtime_signature")) != self._grid_runtime_signature():
                 return None
+            if pair:
+                state = ConfigManager.get_bot_kv(self._grid_pair_runtime_key(pair, "state"))
+                if isinstance(state, dict) and state.get("pair") == pair:
+                    lower = float(ConfigManager.get_bot_kv(
+                        self._grid_pair_runtime_key(pair, "lower")
+                    ) or 0)
+                    upper = float(ConfigManager.get_bot_kv(
+                        self._grid_pair_runtime_key(pair, "upper")
+                    ) or 0)
+                    if lower > 0 and upper > lower:
+                        return lower, upper
+
+                # Read pair-tagged runtime state written before per-pair storage was added.
+                state = ConfigManager.get_bot_kv(self._grid_kv_key("runtime_state"))
+                if not isinstance(state, dict) or state.get("pair") != pair:
+                    return None
             lower = float(ConfigManager.get_bot_kv(self._grid_kv_key("runtime_lower")) or 0)
             upper = float(ConfigManager.get_bot_kv(self._grid_kv_key("runtime_upper")) or 0)
             if lower > 0 and upper > lower:
@@ -520,6 +587,17 @@ class GridBotBase(DcaTpBotBase):
                 **state,
             }
             ConfigManager.set_bot_kv(self._grid_kv_key("runtime_state"), runtime)
+            pair = state.get("pair")
+            if pair:
+                ConfigManager.set_bot_kv(
+                    self._grid_pair_runtime_key(pair, "lower"), float(lower)
+                )
+                ConfigManager.set_bot_kv(
+                    self._grid_pair_runtime_key(pair, "upper"), float(upper)
+                )
+                ConfigManager.set_bot_kv(
+                    self._grid_pair_runtime_key(pair, "state"), runtime
+                )
         except Exception:
             logger.exception(f"{GRID_TAG} 保存动态网格状态失败")
 
@@ -900,8 +978,17 @@ class GridBotBase(DcaTpBotBase):
         dataframe[col_long] = 0
         dataframe[col_short] = 0
 
+        pair = metadata.get("pair")
+        runmode = (self.config or {}).get("runmode")
+        if (
+            getattr(runmode, "value", runmode) not in ("backtest", "hyperopt")
+            and pair
+            and len(dataframe) > 1
+        ):
+            self._update_flat_grid_trailing(dataframe, pair)
+
         g = self._grid_cfg()
-        lower, upper = self._runtime_grid_bounds(metadata.get('pair'))
+        lower, upper = self._runtime_grid_bounds(pair)
         start_mode = str(g.get("start_mode", "grid")).lower()
         trigger_price = self._cfg_float(g, "trigger_price", 0.0)
 
@@ -946,6 +1033,27 @@ class GridBotBase(DcaTpBotBase):
             dataframe.loc[trigger_mask, col_long] = 1
             dataframe.loc[trigger_mask, "enter_tag"] = "grid_line"
         return dataframe
+
+    def _update_flat_grid_trailing(self, dataframe: DataFrame, pair: str) -> None:
+        """Continue moving this pair's grid on completed candles while it is flat."""
+        completed_candle = dataframe.iloc[-2]
+        close_price = float(completed_candle["close"])
+        if close_price <= 0 or not np.isfinite(close_price):
+            return
+
+        candle_key = str(completed_candle.get("date", ""))
+        if not candle_key or self._last_flat_trailing_candle.get(pair) == candle_key:
+            return
+
+        try:
+            if list(Trade.get_trades_proxy(pair=pair, is_open=True)):
+                return
+        except Exception:
+            logger.exception(f"{GRID_TAG} [{pair}] 检查空仓状态失败，跳过空仓网格追踪")
+            return
+
+        self._last_flat_trailing_candle[pair] = candle_key
+        self._check_and_apply_trailing(None, close_price, pair=pair)
 
     def populate_exit_trend(self, dataframe: DataFrame, metadata: dict) -> DataFrame:
         if self._is_short:
@@ -1739,6 +1847,11 @@ class GridBotBase(DcaTpBotBase):
             candle_str = self._get_candle_str(current_time)
             is_manual_entry = reason.startswith("force_entry") or reason.startswith("forceenter")
             is_manual_exit = reason.startswith("force_exit") or reason.startswith("forceexit")
+            combo_exit_reason = (
+                self._combo_exit_reason(trade.id)
+                if is_manual_exit and order.ft_order_side == self._exit_order_side
+                else None
+            )
 
             # ---- A. 首仓成交 ----
             if not self._get_bool(trade, "grid_n_initialized", False) and order.ft_order_side == self._entry_order_side:
@@ -1819,6 +1932,7 @@ class GridBotBase(DcaTpBotBase):
                 self._set_bot_grid_runtime(
                     runtime_lower,
                     runtime_upper,
+                    pair=trade.pair,
                     last_fill_price=entry_price,
                     fill_token=f"{int(current_time.timestamp())}:{getattr(order, 'order_id', '')}",
                     next_add_price=next_add,
@@ -1895,6 +2009,7 @@ class GridBotBase(DcaTpBotBase):
                 self._set_bot_grid_runtime(
                     runtime_lower,
                     runtime_upper,
+                    pair=trade.pair,
                     last_fill_price=entry_price,
                     fill_token=f"{int(current_time.timestamp())}:{getattr(order, 'order_id', '')}",
                     next_add_price=next_add,
@@ -2130,6 +2245,7 @@ class GridBotBase(DcaTpBotBase):
                 self._set_bot_grid_runtime(
                     runtime_lower,
                     runtime_upper,
+                    pair=trade.pair,
                     last_fill_price=anchor_price,
                     fill_token=f"{int(current_time.timestamp())}:{getattr(order, 'order_id', '')}",
                     **self._runtime_action_levels(trade, runtime_lower, runtime_upper),
@@ -2266,7 +2382,7 @@ class GridBotBase(DcaTpBotBase):
                     current_time=current_time, message="手动加仓",
                     candle_time=current_time
                 )
-            elif is_manual_exit and order.ft_order_side == self._exit_order_side:
+            elif (is_manual_exit or combo_exit_reason) and order.ft_order_side == self._exit_order_side:
                 trade_amount = float(getattr(trade, "amount", 0) or 0)
                 positions_before = self._get_grid_positions(trade)
                 grid_qty_before = sum(
@@ -2296,8 +2412,14 @@ class GridBotBase(DcaTpBotBase):
                     candle_time=current_time,
                 )
 
-                if is_full_exit:
+                if is_full_exit and combo_exit_reason:
+                    logger.info(
+                        f"{GRID_TAG} 🏁 联合止盈全仓平仓完成 | reason={combo_exit_reason} | "
+                        "等待后端确认对冲两侧平仓并统一换币"
+                    )
+                elif is_full_exit:
                     logger.info(f"{GRID_TAG} 🏁 检测到手动全仓平仓完成，触发重启和动态白名单扫描")
+                if is_full_exit:
                     self._set(trade, "grid_allow_restart", True)
                     self._set(trade, "grid_cleanup_pending", False)
                     self._set_grid_positions(trade, {})
@@ -2308,12 +2430,14 @@ class GridBotBase(DcaTpBotBase):
                     self._pending_reduce.pop(trade.id, None)
                     self._pending_add.pop(trade.id, None)
                     self._clear_full_reduce_retry(trade)
+                    if combo_exit_reason:
+                        self._clear_combo_exit_reason(trade.id)
 
-                    g = self._grid_cfg()
-                    if self._dynamic_whitelist_enabled():
-                        self._trigger_dynamic_whitelist_scan(trade)
-                    else:
-                        logger.info(f"{GRID_TAG} 动态白名单未启用，手动平仓后等待下次信号")
+                    if not combo_exit_reason:
+                        if self._dynamic_whitelist_enabled():
+                            self._trigger_dynamic_whitelist_scan(trade)
+                        else:
+                            logger.info(f"{GRID_TAG} 动态白名单未启用，手动平仓后等待下次信号")
                 else:
                     # ★ 手动部分减仓：按 FIFO 扣减 grid_positions，保留剩余格位原 entry 以维持原网格止盈价
                     rem_to_deduct = max(0.0, float(qty))
@@ -2404,6 +2528,7 @@ class GridBotBase(DcaTpBotBase):
                         self._set_bot_grid_runtime(
                             runtime_lower,
                             runtime_upper,
+                            pair=trade.pair,
                             last_fill_price=entry_price,
                             fill_token=f"{int(current_time.timestamp())}:{getattr(order, 'order_id', '')}",
                             **self._runtime_action_levels(trade, runtime_lower, runtime_upper),
