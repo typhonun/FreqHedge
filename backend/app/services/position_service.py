@@ -8,6 +8,7 @@ from app.database import SessionLocal
 from app.models.equity_history import EquityHistory
 from app.models.profit_history import ProfitHistory
 from app.models.archived_profit import ArchivedProfit
+from app.models.archived_trade import ArchivedTrade
 from app.core import runtime
 from concurrent.futures import ThreadPoolExecutor
 from datetime import datetime, timezone
@@ -63,6 +64,59 @@ def _default_for(kind):
 
 
 class PositionService:
+
+    @staticmethod
+    def archive_bot_trades(bot: dict):
+        """Persist closed trades before the bot's trade database is removed."""
+        bot_id = int(bot["id"])
+        closed = PositionService.get_closed_positions(bot_id=bot_id)
+        db = SessionLocal()
+        try:
+            existing = {
+                (row.side, row.trade_id)
+                for row in db.query(ArchivedTrade)
+                .filter(ArchivedTrade.bot_id == bot_id)
+                .all()
+            }
+            for side in ("long", "short"):
+                for trade in closed[side]:
+                    trade_id = trade.get("trade_id")
+                    if trade_id is None or (side, int(trade_id)) in existing:
+                        continue
+                    db.add(ArchivedTrade(
+                        bot_id=bot_id,
+                        side=side,
+                        trade_id=int(trade_id),
+                        dry_run=bool(bot.get("dryRun")),
+                        trade_data=json.dumps(trade, ensure_ascii=False),
+                    ))
+                    existing.add((side, int(trade_id)))
+            db.commit()
+        except Exception:
+            db.rollback()
+            raise
+        finally:
+            db.close()
+
+    @staticmethod
+    def _archived_closed_positions(bot_id: int | None = None,
+                                   dry_run: bool | None = None):
+        db = SessionLocal()
+        try:
+            query = db.query(ArchivedTrade)
+            if bot_id is not None:
+                query = query.filter(ArchivedTrade.bot_id == bot_id)
+            if dry_run is not None:
+                query = query.filter(ArchivedTrade.dry_run == dry_run)
+            result = {"long": [], "short": []}
+            for row in query.all():
+                trade = json.loads(row.trade_data)
+                trade.setdefault("bot_id", row.bot_id)
+                trade.setdefault("side", row.side.upper())
+                result[row.side].append(trade)
+            return result
+        finally:
+            db.close()
 
     @staticmethod
     def archive_bot_profit(bot: dict):
@@ -150,6 +204,49 @@ class PositionService:
             if isinstance(trades, list):
                 return [dict(t) for t in trades]
         return []
+
+    @staticmethod
+    def _closed_trades_from_db(bot_id: int, bot: dict, side: str):
+        db_path = get_bot_db_path(bot_id, side)
+        if not db_path.exists():
+            return []
+
+        conn = sqlite3.connect(str(db_path))
+        try:
+            conn.row_factory = sqlite3.Row
+            rows = conn.execute("SELECT * FROM trades WHERE is_open = 0").fetchall()
+        finally:
+            conn.close()
+
+        result = []
+        for row in rows:
+            trade = dict(row)
+            open_date = trade.get("open_date")
+            close_date = trade.get("close_date")
+            close_profit = float(trade.get("close_profit") or 0)
+            result.append({
+                **trade,
+                "trade_id": trade["id"],
+                "bot_id": bot_id,
+                "side": "SHORT" if trade.get("is_short") else "LONG",
+                "open_timestamp": PositionService._date_timestamp(open_date),
+                "close_timestamp": PositionService._date_timestamp(close_date),
+                "profit_pct": round(close_profit * 100, 2),
+                "profit_abs": trade.get("close_profit_abs"),
+                "price_decimals": PositionService._price_decimals(
+                    bot, trade.get("pair"), side
+                ),
+            })
+        return result
+
+    @staticmethod
+    def _date_timestamp(value):
+        if not value:
+            return None
+        parsed = datetime.fromisoformat(str(value).replace("Z", "+00:00"))
+        if parsed.tzinfo is None:
+            parsed = parsed.replace(tzinfo=timezone.utc)
+        return int(parsed.timestamp() * 1000)
 
     @staticmethod
     def _fetch_one(bot_id: int, side: str, kind: str):
@@ -1162,7 +1259,9 @@ class PositionService:
     def get_closed_positions(bot_id: int | None = None, dry_run: bool | None = None):
         if bot_id is None:
             all_long, all_short = [], []
-            for bot in list_all_bots(dry_run=dry_run):
+            bots = list_all_bots(dry_run=dry_run)
+            active_bot_ids = {bot["id"] for bot in bots}
+            for bot in bots:
                 if bot.get("status") == "draft":
                     continue
                 pos = PositionService.get_closed_positions(bot_id=bot["id"], dry_run=dry_run)
@@ -1172,12 +1271,26 @@ class PositionService:
                     t.setdefault("bot_id", bot["id"])
                 all_long.extend(pos["long"])
                 all_short.extend(pos["short"])
+            archived = PositionService._archived_closed_positions(dry_run=dry_run)
+            all_long.extend(
+                trade for trade in archived["long"]
+                if trade.get("bot_id") not in active_bot_ids
+            )
+            all_short.extend(
+                trade for trade in archived["short"]
+                if trade.get("bot_id") not in active_bot_ids
+            )
             return {"long": all_long, "short": all_short}
+
+        bot = BotManager.get(bot_id)
+        if not bot:
+            return PositionService._archived_closed_positions(
+                bot_id=bot_id, dry_run=dry_run
+            )
 
         snapshot = PositionService.get_snapshot(bot_id=bot_id, dry_run=dry_run)
         long_trades = PositionService._extract_trades(snapshot["long_trades"])
         short_trades = PositionService._extract_trades(snapshot["short_trades"])
-        bot = BotManager.get(bot_id)
 
         def enrich(trade, side):
             trade = {
@@ -1195,10 +1308,23 @@ class PositionService:
                     trade["exit_reason"] = reason
             return trade
 
-        return {
+        closed = {
             "long": [enrich(t, "LONG") for t in long_trades if not t.get("is_open", True)],
             "short": [enrich(t, "SHORT") for t in short_trades if not t.get("is_open", True)],
         }
+        for side in ("long", "short"):
+            trades_by_id = {
+                trade["trade_id"]: trade
+                for trade in PositionService._closed_trades_from_db(bot_id, bot, side)
+            }
+            for trade in closed[side]:
+                trade_id = trade["trade_id"]
+                trades_by_id[trade_id] = {
+                    **trades_by_id.get(trade_id, {}),
+                    **trade,
+                }
+            closed[side] = list(trades_by_id.values())
+        return closed
 
     # =========================================================
     # 所有持仓

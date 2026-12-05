@@ -309,6 +309,13 @@ async def delete_bot(bot_id: int):
     if not bot:
         return {"ok": True, "deleted": False, "reason": "not found"}
 
+    try:
+        from app.services.position_service import PositionService
+        PositionService.archive_bot_trades(bot)
+    except Exception as e:
+        print(f"[delete_bot] archive closed trades failed: {e}")
+        raise HTTPException(500, f"归档已平仓交易失败: {e}")
+
     if bot.get("status") == "running":
         try:
             BotManager.stop(bot_id)

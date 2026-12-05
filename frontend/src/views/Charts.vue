@@ -380,7 +380,7 @@ const renderGridLines = (items) => {
                 lineWidth: 1,
                 lineStyle: LineStyle.Dashed,
                 axisLabelVisible: true,
-                title: "加仓"
+                title: "预期加仓"
             }))
         })
         // 减仓线分两档：离锚点最近的 actual_reduce_count 条为"实际减仓"
@@ -399,11 +399,11 @@ const renderGridLines = (items) => {
             const isActual = actualSet.has(p)
             gridPriceLines.push(candleSeries.createPriceLine({
                 price: p,
-                color: isActual ? "#00c853" : "#81c784",
+                color: isActual ? "#81c784" : "#00c853",
                 lineWidth: 1,
                 lineStyle: LineStyle.Dashed,
                 axisLabelVisible: true,
-                title: isActual ? "实际减仓" : "预期减仓"
+                title: isActual ? "目标减仓" : "预期减仓"
             }))
         })
     }
