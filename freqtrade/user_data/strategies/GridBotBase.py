@@ -2082,7 +2082,7 @@ class GridBotBase(DcaTpBotBase):
                     event_type="exit_fill", pair=pair, trade_id=trade.id,
                     side=self._side_str, price=entry_price, amount=margin,
                     current_time=current_time,
-                    message="网格尾仓清理" if is_tail_cleanup else "网格尾仓整笔平仓",
+                    message="网格尾仓清理" if is_tail_cleanup else "尾仓全平",
                     candle_time=current_time
                 )
                 cleanup_desc = "最后一格尾仓清理" if is_tail_cleanup else "碎片尾仓整笔平仓"

@@ -393,7 +393,9 @@ const goToChart = (row) => {
     const prefix = row.strategy_type === "grid" ? "GridBot" : "DcaTp"
     const strategy = `${prefix}${row.side === "SHORT" ? "Short" : "Long"}`
     emit("selectPair", { pair: row.pair, strategy })
-    router.push({ path: "/charts", query: { pair: row.pair, strategy } })
+    const query = { pair: row.pair, strategy }
+    if (row.bot_id != null) query.botId = row.bot_id
+    router.push({ path: "/charts", query })
 }
 
 const formatDuration = minutes => {

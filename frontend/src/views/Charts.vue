@@ -253,13 +253,17 @@ const loadPairs = async () => {
     })
     pairs.value = res.data || []
 
-    if (pairs.value.length) {
-        const queryPair = route.query.pair
-        if (queryPair && pairs.value.includes(queryPair)) {
-            pair.value = queryPair
-        } else {
-            pair.value = pairs.value[0]
+    const queryBotId = Number(route.query.botId)
+    const queryPair = typeof route.query.pair === "string" ? route.query.pair : ""
+    const hasRequestedPair = queryPair && queryBotId === Number(botId.value)
+    if (hasRequestedPair) {
+        if (!pairs.value.includes(queryPair)) {
+            pairs.value = [...pairs.value, queryPair]
         }
+    }
+
+    if (pairs.value.length) {
+        pair.value = hasRequestedPair ? queryPair : pairs.value[0]
         await loadChart()
     } else {
         pair.value = ""
