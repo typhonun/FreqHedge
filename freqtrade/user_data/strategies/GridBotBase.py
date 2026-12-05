@@ -762,8 +762,8 @@ class GridBotBase(DcaTpBotBase):
             sorted(round(v, 8) for v in reduce_levels),
         )
 
-    def _select_lifo_reduce_slots(self, positions, target_qty: float):
-        """只选择最近加仓格，并将减仓数量限制在该格及单格目标数量内。"""
+    def _select_lifo_reduce_slots(self, positions):
+        """只返回最近加仓格，并按该格的全部剩余数量减仓。"""
         items = []
         for k, v in (positions or {}).items():
             if not isinstance(v, dict):
@@ -782,12 +782,8 @@ class GridBotBase(DcaTpBotBase):
         items.sort(key=lambda x: x[0], reverse=True)
         if not items:
             return []
-        if target_qty <= 0 or not np.isfinite(target_qty):
-            return []
-        idx, entry, slot, qty = items[0]
-        selected_slot = dict(slot)
-        selected_slot["qty"] = min(qty, target_qty)
-        return [(idx, entry, selected_slot)]
+        idx, entry, slot, _ = items[0]
+        return [(idx, entry, slot)]
 
     def _runtime_action_levels(self, trade, lower: float, upper: float) -> dict:
         levels = self._grid_anchor_levels(trade, lower, upper)
@@ -1418,13 +1414,8 @@ class GridBotBase(DcaTpBotBase):
                     or (self._is_short and check_price <= next_reduce_p)
                 )
                 if reduce_hit:
-                    # 每次减仓一格量；账本按最近加仓优先（LIFO）扣减
-                    cell_margin = self._calc_grid_amount(trade, check_price)
-                    try:
-                        cell_qty = (cell_margin * lev) / check_price if check_price > 0 else 0.0
-                    except Exception:
-                        cell_qty = 0.0
-                    to_close = self._select_lifo_reduce_slots(positions, cell_qty)
+                    # 每次只减最近加仓格，并按该格实际剩余数量下单。
+                    to_close = self._select_lifo_reduce_slots(positions)
             else:
                 # 锚点数据缺失（如旧持仓未写 last_fill 且无有效边界），回退为不触发减仓
                 pass
@@ -1468,7 +1459,7 @@ class GridBotBase(DcaTpBotBase):
                     if scaled_positions:
                         positions = scaled_positions
                         self._set_grid_positions(trade, positions)
-                        to_close = self._select_lifo_reduce_slots(positions, cell_qty)
+                        to_close = self._select_lifo_reduce_slots(positions)
                         if not to_close:
                             return None
 
@@ -1492,10 +1483,24 @@ class GridBotBase(DcaTpBotBase):
                     return None
 
                 requested_qty = sum(item[2] for item in closed)
+                if (
+                        actual_amount > 0
+                        and requested_qty >= actual_amount - 1e-9
+                        and len(positions) > 1
+                ):
+                    logger.error(
+                        f"{GRID_TAG} 最近格账本数量覆盖了全部实际持仓，但仍有多个格位，"
+                        f"为防止误平整笔仓位而跳过 | Pair={trade.pair} | "
+                        f"最近格数量={requested_qty:.6f} | 实际持仓={actual_amount:.6f} | "
+                        f"格位数={len(positions)}"
+                    )
+                    return None
+
                 # Only a final grid whose quantity covers the whole position may close the trade.
                 if (
                         actual_amount > 0
                         and trade_stake > 0
+                        and len(positions) == 1
                         and requested_qty >= actual_amount - 1e-9
                 ):
                     self._pending_reduce.pop(trade.id, None)
@@ -1504,7 +1509,7 @@ class GridBotBase(DcaTpBotBase):
                     return -float(trade_stake), "grid_reduce_full"
 
                 # Freqtrade converts a negative adjustment stake back into quantity.
-                # Reverse that conversion to honor this grid's capped quantity.
+                # Reverse that conversion so the order matches the selected grid quantity.
                 if actual_amount > 0:
                     target_qty = min(requested_qty, actual_amount)
                 else:
