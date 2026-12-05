@@ -131,7 +131,7 @@ const saveFilters = () => {
 const emit = defineEmits(['confirm'])
 const visible = defineModel({ type: Boolean, default: false })
 
-const count = ref(10)
+const count = ref(5)
 const loading = ref(false)
 const results = ref([])
 const selectedRow = ref(null)

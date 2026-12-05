@@ -216,9 +216,16 @@ class ConfigService:
             item.get("name") if isinstance(item, dict) else item
             for item in (base.get("pair") or [])
         ]
-        cfg["exchange"]["pair_whitelist"] = [
+        pairs = [
             pair for pair in pairs if isinstance(pair, str) and pair
         ]
+        if not pairs and base.get("pairSelectionMode") == "scanner":
+            # Freqtrade's StaticPairList requires at least one configured symbol.
+            # The strategy-side empty whitelist state blocks this bootstrap pair
+            # until the dynamic scanner publishes real candidates.
+            trading_mode = str(base.get("tradingMode", "futures")).lower()
+            pairs = ["BTC/USDT" if trading_mode == "spot" else "BTC/USDT:USDT"]
+        cfg["exchange"]["pair_whitelist"] = pairs
 
         acct = base.get("exchangeAccount") or {}
         if acct.get("exchange"):

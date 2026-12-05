@@ -400,7 +400,7 @@
         </div>
 
         <!-- 动态白名单刷新间隔（仅多因子 + 开启动态白名单 + 非对冲模式时显示；对冲仅联合止盈触发，无定时刷新） -->
-        <div v-if="isScanner && config.grid.dynamic_whitelist && !config.grid.hedge_mode" class="form-row">
+        <div v-if="isScanner && config.grid.dynamic_whitelist && !isHedgeMode" class="form-row">
           <el-form-item label="刷新间隔(h)" class="form-item-half" label-width="110px">
             <div class="input-with-icon">
               <el-input-number
@@ -1106,7 +1106,7 @@ watch(
   () => props.config?.grid?.dynamic_whitelist,
   (val) => {
     const g = props.config?.grid
-    if (val && g && g.dynamic_whitelist_interval_hours == null) {
+    if (val && !props.hedgeMode && g && g.dynamic_whitelist_interval_hours == null) {
       g.dynamic_whitelist_interval_hours = 2
     }
   },

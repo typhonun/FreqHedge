@@ -1870,6 +1870,12 @@ const buildPayload = () => {
     }
     strategyConfig.pair_switch.mode = pairSelectMode.value
     if (pairSelectMode.value === 'scanner') {
+      if (botBaseInfo.value.pair.length === 0) {
+        strategyConfig.pair_switch.dynamic_whitelist = true
+        if (!(Number(strategyConfig.pair_switch.dynamic_whitelist_interval_hours) > 0)) {
+          strategyConfig.pair_switch.dynamic_whitelist_interval_hours = 2
+        }
+      }
       if (strategyConfig.loss_tp) strategyConfig.loss_tp.is_partial = false
       if (strategyConfig.tp) strategyConfig.tp.rebuy_enable = false
     }
@@ -1877,6 +1883,12 @@ const buildPayload = () => {
 
   if (isGridScanner) {
     if (strategyConfig.grid) {
+      if (botBaseInfo.value.pair.length === 0) {
+        strategyConfig.grid.dynamic_whitelist = true
+        if (!(Number(strategyConfig.grid.dynamic_whitelist_interval_hours) > 0)) {
+          strategyConfig.grid.dynamic_whitelist_interval_hours = 2
+        }
+      }
       // 多因子模式下清空绝对上下限（后端会动态计算）
       strategyConfig.grid.lower_price = 0
       strategyConfig.grid.upper_price = 0
@@ -2079,9 +2091,19 @@ const validate = () => {
     ElMessage.warning('请输入机器人名称')
     return false
   }
-  if (!botBaseInfo.value.pair?.length) {
+  if (!botBaseInfo.value.pair?.length && pairSelectMode.value !== 'scanner') {
     ElMessage.warning('请至少选择一个交易对')
     return false
+  }
+  if (pairSelectMode.value === 'scanner') {
+    const longTarget = Number(scannerTargets.value.long)
+    const shortTarget = Number(scannerTargets.value.short)
+    if ((!Number.isInteger(longTarget) || longTarget < 0)
+        || (!Number.isInteger(shortTarget) || shortTarget < 0)
+        || longTarget + shortTarget < 1) {
+      ElMessage.warning('多因子模式请至少设置一个做多或做空目标数量')
+      return false
+    }
   }
   if (isSinglePair.value && botBaseInfo.value.pair.length !== 1) {
     ElMessage.warning(`${strategyDef.value.label} 只能选择 1 个交易对`)
@@ -2693,10 +2715,8 @@ const handleScannerConfirm = (selected, targets = {}) => {
     botBaseInfo.value.maxOpenTrades = Math.max(1, Number(BOT_DEFAULTS.maxOpenTrades) || 1)
   }
 
-  const longs = newPairs.filter(s => s.direction === 'LONG').length
-  const shorts = newPairs.filter(s => s.direction === 'SHORT').length
-  if (longs > 0 && shorts > 0) botBaseInfo.value.direction = 'both'
-  else if (shorts > 0) botBaseInfo.value.direction = 'short'
+  if (tLong > 0 && tShort > 0) botBaseInfo.value.direction = 'both'
+  else if (tShort > 0) botBaseInfo.value.direction = 'short'
   else botBaseInfo.value.direction = 'long'
 
   scannerVisible.value = false

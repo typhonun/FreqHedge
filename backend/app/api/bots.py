@@ -62,7 +62,11 @@ class BotBaseInfo(BaseModel):
             return self
 
         print(f"❌ [API DEBUG] 走到单币校验了，single_pair={meta.get('single_pair')}", flush=True)
-        if meta.get("single_pair") and len(self.pair) != 1:
+        if (
+            meta.get("single_pair")
+            and len(self.pair) != 1
+            and not (self.pairSelectionMode == "scanner" and not self.pair)
+        ):
             raise ValueError(f"{meta['label']} 只支持单个交易对")
         return self
 
@@ -111,16 +115,64 @@ class BotPayload(BaseModel):
         if not is_scanner and len(self.base.pair) != 1:
             raise ValueError("手动网格模式只支持单个交易对")
 
-        # ★ 多因子模式下：maxOpenTrades 必须 >= 1 且 <= pair 数量
+        # 多因子模式允许空白名单启动，后续由动态扫描填充。
         if is_scanner:
-            if len(self.base.pair) < 1:
-                raise ValueError("多因子网格至少需要 1 个交易对")
             if self.base.maxOpenTrades < 1:
                 raise ValueError("多因子网格 maxOpenTrades 必须 >= 1")
-            if self.base.maxOpenTrades > len(self.base.pair):
-                # 自动修正而不是报错，避免前端改值麻烦
-                self.base.maxOpenTrades = len(self.base.pair)
 
+        return self
+
+    @model_validator(mode="after")
+    def _check_scanner_targets(self):
+        base = self.base
+        grid = (self.gridConfig or {}).get("grid") or {}
+        if base.pairSelectionMode == "hedge" or bool(grid.get("hedge_mode")):
+            return self
+
+        is_scanner = (
+            base.pairSelectionMode == "scanner"
+            or (base.strategyType == "grid" and bool(grid.get("smart_range_mode")))
+        )
+        if not is_scanner:
+            return self
+
+        if base.strategyType == "grid":
+            configs = [grid]
+        else:
+            configs = [
+                (cfg or {}).get("pair_switch") or {}
+                for cfg in (self.longConfig, self.shortConfig)
+            ]
+
+        def target_count(direction):
+            key = f"scanner_target_{direction}"
+            for cfg in configs:
+                try:
+                    value = int(cfg.get(key) or 0)
+                except (TypeError, ValueError):
+                    continue
+                if value > 0:
+                    return value
+            return 0
+
+        if base.enableLong and target_count("long") < 1:
+            raise ValueError("多因子做多方向需要设置目标做多数量")
+        if base.enableShort and target_count("short") < 1:
+            raise ValueError("多因子做空方向需要设置目标做空数量")
+        if not base.pair:
+            if base.pairSelectionMode != "scanner":
+                raise ValueError("空白名单只能在多因子模式下启动")
+            if not any(bool(cfg.get("dynamic_whitelist")) for cfg in configs):
+                raise ValueError("空白名单启动必须启用动态白名单")
+            try:
+                interval = max(
+                    float(cfg.get("dynamic_whitelist_interval_hours") or 0)
+                    for cfg in configs
+                )
+            except (TypeError, ValueError):
+                interval = 0
+            if interval <= 0:
+                raise ValueError("空白名单启动需要设置大于 0 的动态刷新间隔")
         return self
 
 
@@ -167,6 +219,27 @@ def _scanner_target_count(bot: dict, direction: str) -> int:
         except (TypeError, ValueError):
             continue
     return 0
+
+
+def _initialize_empty_scanner_whitelist(bot_id: int, data: dict):
+    """Keep the runtime whitelist aligned with an empty/non-empty scanner configuration."""
+    base = data.get("base") or {}
+    if base.get("pairSelectionMode") != "scanner":
+        return
+
+    is_empty = not base.get("pair")
+    for side, enabled in (
+        ("long", base.get("enableLong")),
+        ("short", base.get("enableShort")),
+    ):
+        if enabled:
+            key = f"grid_whitelist_state_{bot_id}_{side}"
+            if is_empty:
+                ConfigManager.set_bot_kv(key, {"whitelist": []})
+            else:
+                state = ConfigManager.get_bot_kv(key)
+                if isinstance(state, dict) and state.get("whitelist") == []:
+                    ConfigManager.set_bot_kv(key, None)
 
 
 # =========================================================
@@ -314,6 +387,7 @@ async def create_bot(payload: BotPayload):
 
     bot = BotManager.create(data)
     ConfigService.generate_configs(bot["id"], data)
+    _initialize_empty_scanner_whitelist(bot["id"], data)
     return _attach_profit(bot)
 
 
@@ -328,6 +402,7 @@ async def update_bot(bot_id: int, payload: BotPayload):
     if not bot:
         raise HTTPException(404, "bot not found")
     ConfigService.generate_configs(bot_id, data)
+    _initialize_empty_scanner_whitelist(bot_id, data)
     return _attach_profit(bot)
 
 

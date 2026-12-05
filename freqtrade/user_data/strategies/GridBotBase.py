@@ -65,6 +65,7 @@ class GridBotBase(DcaTpBotBase):
         self._pending_add = {}  # {trade_id: {"idx": list, "timestamp": float}}
         self._full_reduce_retry_after = {}  # {trade_id: unix timestamp}
         self._margin_limit_active = {}  # {pair: set(['pair','total'])} 保证金占用限制命中状态（用于限频日志）
+        self._whitelist_entry_block_logged = set()
 
     def bot_start(self, **kwargs) -> None:
         ft_cfg = self.config or {}
@@ -977,6 +978,17 @@ class GridBotBase(DcaTpBotBase):
         ):
             self._update_flat_grid_trailing(dataframe, pair)
 
+        if pair and self._dynamic_whitelist_enabled():
+            if not self._is_pair_in_whitelist(pair):
+                if pair not in self._whitelist_entry_block_logged:
+                    logger.info(
+                        f"{GRID_TAG} [{pair}] 不在当前有效白名单 "
+                        f"{self._get_effective_whitelist()} 中，暂停生成入场信号"
+                    )
+                    self._whitelist_entry_block_logged.add(pair)
+                return dataframe
+            self._whitelist_entry_block_logged.discard(pair)
+
         g = self._grid_cfg()
         lower, upper = self._runtime_grid_bounds(pair)
         start_mode = str(g.get("start_mode", "grid")).lower()
@@ -1065,8 +1077,14 @@ class GridBotBase(DcaTpBotBase):
 
             # ★ 门禁 2：开仓前校验交易对是否在最新白名单内
             if not self._is_pair_in_whitelist(pair):
-                logger.info(f"{GRID_TAG} [{pair}] 不在当前有效白名单 {self._get_effective_whitelist()} 中，拒绝开仓")
+                if pair not in self._whitelist_entry_block_logged:
+                    logger.info(
+                        f"{GRID_TAG} [{pair}] 不在当前有效白名单 "
+                        f"{self._get_effective_whitelist()} 中，拒绝开仓"
+                    )
+                    self._whitelist_entry_block_logged.add(pair)
                 return False
+            self._whitelist_entry_block_logged.discard(pair)
 
             # 杠杆设置：dry_run 尝试设置，实盘以交易所真实限制为准
             try:

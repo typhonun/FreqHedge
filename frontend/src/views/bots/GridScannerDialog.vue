@@ -103,11 +103,20 @@
         </template>
       </el-table-column>
     </el-table>
+    <el-empty
+      v-else
+      description="可先扫描；若暂无候选，仍可保存目标数量启动，动态白名单会按设定周期继续扫描。"
+      :image-size="80"
+    />
 
     <template #footer>
       <el-button @click="onClose">取消</el-button>
-      <el-button type="primary" :disabled="selectedRows.length === 0" @click="confirm">
-        确认选择 (已选 {{ selectedRows.length }} 个)
+      <el-button
+        type="primary"
+        :disabled="longCount + shortCount === 0"
+        @click="confirm"
+      >
+        {{ selectedRows.length ? `确认选择 (已选 ${selectedRows.length} 个)` : '保存目标并启动动态筛选' }}
       </el-button>
     </template>
   </el-dialog>
@@ -169,7 +178,13 @@ const selectedRows = ref([])
 const filters = ref(loadFilters())
 
 const startScan = async () => {
+  if (longCount.value + shortCount.value === 0) {
+    ElMessage.warning('请至少设置一个做多或做空目标数量')
+    return
+  }
+
   loading.value = true
+  selectedRows.value = []
   saveFilters()
   try {
     const f = filters.value
@@ -189,7 +204,7 @@ const startScan = async () => {
 
     results.value = merged
     if (merged.length === 0) {
-      ElMessage.warning('当前市场没有符合标准的币种，请尝试增加目标数量或稍后重试')
+      ElMessage.info('当前没有符合条件的币种，可保存目标数量启动，动态白名单会继续扫描')
     }
   } catch (e) {
     ElMessage.error('扫描失败，请检查后端服务')

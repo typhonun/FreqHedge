@@ -459,8 +459,10 @@ class DcaTpBotBase(IStrategy):
             now = _time.time()
             last = getattr(self, "_last_whitelist_scan_ts", 0.0)
             if not last:
-                # 重启后以上次扫描/生效时间为基准，避免刚重启就立刻重扫
-                last = self._whitelist_last_scan_ts() or now
+                # 空白名单启动时立即尝试补位；已有白名单则避免重启后立刻重扫。
+                last = self._whitelist_last_scan_ts()
+                if not last:
+                    last = 0.0 if not self._get_effective_whitelist() else now
                 self._last_whitelist_scan_ts = last
             if now - last < interval_h * 3600.0:
                 return
@@ -673,9 +675,7 @@ class DcaTpBotBase(IStrategy):
             from core.config_manager import ConfigManager
             state = ConfigManager.get_bot_kv(self._whitelist_state_key())
             if isinstance(state, dict) and isinstance(state.get("whitelist"), list):
-                wl = [str(p) for p in state["whitelist"] if p]
-                if wl:
-                    return wl
+                return [str(p) for p in state["whitelist"] if p]
         except Exception:
             pass
         cfg_wl = ((self.config or {}).get("exchange") or {}).get("pair_whitelist") or []
@@ -697,7 +697,7 @@ class DcaTpBotBase(IStrategy):
         # 扫描锁期间由门禁 1 统一拦截；扫描结束后完全以最新有效白名单为准（允许重新选中刚平仓的币）
         wl = self._get_effective_whitelist()
         if not wl:
-            return True
+            return not self._dynamic_whitelist_enabled()
         return pair in wl
 
     # 待扫描队列：扫描进行中又发生平仓时，把平仓对挂起，
