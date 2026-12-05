@@ -192,6 +192,7 @@
                             做空
                           </el-radio-button>
                           <el-radio-button
+                            v-if="strategyType !== 'grid' || isHedgeMode"
                             value="both"
                             :disabled="botBaseInfo.tradingMode === 'spot' || isLocked || isHedgeMode"
                           >
@@ -1203,14 +1204,6 @@ const loadBotDetail = async () => {
       }
     }
 
-    const dir = (() => {
-      const l = !!data.enableLong
-      const s = !!data.enableShort
-      if (l && s) return 'both'
-      if (s) return 'short'
-      return 'long'
-    })()
-
     const modeAccounts = exchangeAccounts.value
     const accountId = isDryRunFromData
       ? (
@@ -1231,6 +1224,14 @@ const loadBotDetail = async () => {
     // 对冲模式：gridConfig.grid.hedge_mode 标记（复制时剥离，按普通多因子处理）
     const persistedGridHedge =
       strategyType.value === 'grid' && !isCopy.value && !!persistedGridConfig?.grid?.hedge_mode
+
+    const dir = (() => {
+      const l = !!data.enableLong
+      const s = !!data.enableShort
+      if (l && s) return strategyType.value === 'grid' && !persistedGridHedge ? 'long' : 'both'
+      if (s) return 'short'
+      return 'long'
+    })()
 
     botBaseInfo.value = {
       name: isCopy.value ? '' : data.name,
@@ -2156,6 +2157,10 @@ const validate = () => {
     ElMessage.warning('请选择方向')
     return false
   }
+  if (strategyType.value === 'grid' && !isHedgeMode.value && botBaseInfo.value.direction === 'both') {
+    ElMessage.warning('普通网格模式只能选择做多或做空')
+    return false
+  }
 
   // ★ 新增：网格资金兜底校验（防止绕过 syncConfig）
   if (strategyType.value === 'grid') {
@@ -2669,11 +2674,15 @@ watch(pairSelectMode, (mode, oldMode) => {
       if (!Number.isInteger(mot) || mot < 1) {
         botBaseInfo.value.maxOpenTrades = Math.max(1, Number(BOT_DEFAULTS.maxOpenTrades) || 1)
       }
-      const longs = botBaseInfo.value.pair.filter(p => p.direction === 'LONG').length
-      const shorts = botBaseInfo.value.pair.filter(p => p.direction === 'SHORT').length
-      if (longs > 0 && shorts > 0) botBaseInfo.value.direction = 'both'
-      else if (shorts > 0) botBaseInfo.value.direction = 'short'
-      else botBaseInfo.value.direction = 'long'
+      if (strategyType.value === 'grid') {
+        if (botBaseInfo.value.direction === 'both') botBaseInfo.value.direction = 'long'
+      } else {
+        const longs = botBaseInfo.value.pair.filter(p => p.direction === 'LONG').length
+        const shorts = botBaseInfo.value.pair.filter(p => p.direction === 'SHORT').length
+        if (longs > 0 && shorts > 0) botBaseInfo.value.direction = 'both'
+        else if (shorts > 0) botBaseInfo.value.direction = 'short'
+        else botBaseInfo.value.direction = 'long'
+      }
     } else {
       botBaseInfo.value.pair = []
     }
@@ -2714,9 +2723,13 @@ const handleScannerConfirm = (selected, targets = {}) => {
     botBaseInfo.value.maxOpenTrades = Math.max(1, Number(BOT_DEFAULTS.maxOpenTrades) || 1)
   }
 
-  if (tLong > 0 && tShort > 0) botBaseInfo.value.direction = 'both'
-  else if (tShort > 0) botBaseInfo.value.direction = 'short'
-  else botBaseInfo.value.direction = 'long'
+  if (strategyType.value !== 'grid') {
+    if (tLong > 0 && tShort > 0) botBaseInfo.value.direction = 'both'
+    else if (tShort > 0) botBaseInfo.value.direction = 'short'
+    else botBaseInfo.value.direction = 'long'
+  } else if (botBaseInfo.value.direction === 'both') {
+    botBaseInfo.value.direction = 'long'
+  }
 
   scannerVisible.value = false
 }
