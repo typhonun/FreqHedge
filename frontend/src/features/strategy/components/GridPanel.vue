@@ -521,11 +521,12 @@ const props = defineProps({
   direction: { type: String, default: 'long' },
   leverage:  { type: Number, default: 1 },
   isScanner: { type: Boolean, default: false },
+  hedgeMode: { type: Boolean, default: false },
   botId: { type: [Number, String], default: null },
   maxOpenTrades: { type: Number, default: 1 },
 })
 
-const isHedgeMode = computed(() => !!props.config?.grid?.hedge_mode)
+const isHedgeMode = computed(() => props.hedgeMode)
 
 const emit = defineEmits(['timeframe-change', 'min-capital-change'])
 const minNotionalFromApi = ref(10)
@@ -1085,16 +1086,16 @@ watch(
   { immediate: true }
 )
 
-// 对冲模式：联合止盈换币默认开启（老配置无此字段时补默认值，与后端默认一致）
+// 对冲模式隐藏普通多因子风控项，并为旧配置补齐换币默认值。
 watch(
-  () => props.config?.grid?.hedge_mode,
-  (val) => {
+  () => props.hedgeMode,
+  (hedgeMode) => {
     const g = props.config?.grid
-    if (val && g) {
+    if (hedgeMode && g) {
       g.dynamic_whitelist = true
       g.pair_tp_enabled = false
       g.total_margin_limit_enable = false
-      if (g.hedge_joint_switch == null) g.hedge_joint_switch = true
+      if (g.hedge_joint_switch == null) g.hedge_joint_switch = false
     }
   },
   { immediate: true }

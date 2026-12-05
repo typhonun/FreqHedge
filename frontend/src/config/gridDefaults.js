@@ -35,7 +35,7 @@ export const GRID_DEFAULTS = Object.freeze({
   hedge_side: '',        // 'long' | 'short'（本机器人方向）
   hedge_group: '',       // 对冲组名（主配置名称）
   hedge_peer_id: null,   // 对侧机器人 bot_id
-  hedge_joint_switch: true,  // 联合止盈换币：两侧均空仓才刷新白名单；false=各自平仓即换（对侧随后同步）
+  hedge_joint_switch: false, // 联合止盈后默认不自动换币
 
   // ★ 保证金占用风控（可选启用；超限停止加仓/开新仓）
   pair_margin_limit_enable: false,  // 单交易对最大保证金占用率开关

@@ -585,6 +585,7 @@
             :bot-id="botId"
             :leverage="botBaseInfo.leverage"
             :is-scanner="isScannerLikeMode"
+            :hedge-mode="isHedgeMode"
             :max-open-trades="isHedgeMode ? 1 : (botBaseInfo.maxOpenTrades || 1)"
             @save="handleSaveStrategy"
             @timeframe-change="onTimeframeChange"
@@ -1902,7 +1903,7 @@ const buildPayload = () => {
     strategyConfig.grid.pair_tp_enabled = false
     strategyConfig.grid.total_margin_limit_enable = false
     if (strategyConfig.grid.hedge_joint_switch == null) {
-      strategyConfig.grid.hedge_joint_switch = true
+      strategyConfig.grid.hedge_joint_switch = false
     }
   }
 
@@ -2018,7 +2019,7 @@ const buildHedgePayloads = () => {
     g.dynamic_whitelist = true
     g.pair_tp_enabled = false
     g.total_margin_limit_enable = false
-    if (g.hedge_joint_switch == null) g.hedge_joint_switch = true
+    if (g.hedge_joint_switch == null) g.hedge_joint_switch = false
     g.smart_range_mode = g.smart_range_mode || 'moderate'
     g.lower_price = 0
     g.upper_price = 0
