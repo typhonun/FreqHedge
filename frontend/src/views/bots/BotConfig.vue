@@ -78,11 +78,18 @@
                   <div class="field-value">
                     <!-- 模式切换 -->
                     <div style="margin-bottom: 8px;">
-                      <el-radio-group v-model="pairSelectMode" size="small">
+                      <el-radio-group
+                        v-model="pairSelectMode"
+                        size="small"
+                        :disabled="isPairSelectionModeLocked"
+                      >
                         <el-radio-button value="manual">手动选择</el-radio-button>
                         <el-radio-button value="scanner">多因子筛选</el-radio-button>
                         <el-radio-button v-if="strategyType === 'grid' && !isCopy" value="hedge">对冲模式</el-radio-button>
                       </el-radio-group>
+                      <div v-if="isPairSelectionModeLocked" class="inline-field__hint text-warning" style="margin-top: 4px;">
+                        机器人启动后不可更改选币模式，如需更换请新建机器人
+                      </div>
                     </div>
 
                     <!-- 手动模式 -->
@@ -1105,6 +1112,9 @@ const isLocked = computed(() => {
   // 如果是编辑模式，且机器人运行中，且有持仓，则锁定
   return isEdit.value && botStatus.value === 'running' && hasOpenPositions.value
 })
+const isPairSelectionModeLocked = computed(() =>
+  strategyType.value === 'grid' && isEdit.value && !isDraft.value
+)
 
 const dynamicMinGridCapital = ref(0)
 const onMinCapitalChange = (val) => {
