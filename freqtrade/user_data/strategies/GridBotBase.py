@@ -763,8 +763,7 @@ class GridBotBase(DcaTpBotBase):
         )
 
     def _select_lifo_reduce_slots(self, positions, target_qty: float):
-        """最近加仓优先（idx 为时间戳，越大越新）凑满 target_qty 的减仓格位列表。
-        整格选择不截断：保证成交回调按整格移除时账本扣减严格 LIFO。"""
+        """只选择最近加仓格，并将减仓数量限制在该格及单格目标数量内。"""
         items = []
         for k, v in (positions or {}).items():
             if not isinstance(v, dict):
@@ -784,16 +783,11 @@ class GridBotBase(DcaTpBotBase):
         if not items:
             return []
         if target_qty <= 0 or not np.isfinite(target_qty):
-            idx, entry, v, _ = items[0]
-            return [(idx, entry, v)]
-        selected = []
-        acc = 0.0
-        for idx, entry, v, qty in items:
-            if acc >= target_qty:
-                break
-            selected.append((idx, entry, v))
-            acc += qty
-        return selected
+            return []
+        idx, entry, slot, qty = items[0]
+        selected_slot = dict(slot)
+        selected_slot["qty"] = min(qty, target_qty)
+        return [(idx, entry, selected_slot)]
 
     def _runtime_action_levels(self, trade, lower: float, upper: float) -> dict:
         levels = self._grid_anchor_levels(trade, lower, upper)
@@ -1474,12 +1468,7 @@ class GridBotBase(DcaTpBotBase):
                     if scaled_positions:
                         positions = scaled_positions
                         self._set_grid_positions(trade, positions)
-                        refreshed_to_close = []
-                        for idx_c, entry_c, _ in to_close:
-                            slot = positions.get(str(int(idx_c)))
-                            if slot:
-                                refreshed_to_close.append((idx_c, entry_c, slot))
-                        to_close = refreshed_to_close
+                        to_close = self._select_lifo_reduce_slots(positions, cell_qty)
                         if not to_close:
                             return None
 
@@ -1490,66 +1479,69 @@ class GridBotBase(DcaTpBotBase):
                     actual_amount = 0.0
                     trade_stake = 0.0
 
-                # 减仓批次先做可成交性校验；无法形成有效订单时，优先把保证金
-                # 最小的碎片格并入相邻格（只动账本，不提前卖出邻格仓位），
-                # 全部并入后仍不可成交才回退到整仓平掉的兜底逻辑。
+                # 减仓批次仅包含最近一格；不可成交时保留持仓，避免兜底整仓平仓。
                 total_margin = 0.0
                 total_pnl = 0.0
                 closed = []
                 exec_info = None
                 return_stake = 0.0
-                merge_attempts = 0
-                while True:
-                    total_margin, total_pnl, closed = self._build_grid_reduce_closed(
-                        to_close, lev, close_price
-                    )
-                    if total_margin <= 0 or not np.isfinite(total_margin):
-                        return None
+                total_margin, total_pnl, closed = self._build_grid_reduce_closed(
+                    to_close, lev, close_price
+                )
+                if total_margin <= 0 or not np.isfinite(total_margin):
+                    return None
 
-                    requested_qty = sum(item[2] for item in closed)
-                    # 待减格覆盖全部实际持仓时直接整仓平仓，走统一的 flat 清理与扫描
-                    if (
-                            actual_amount > 0
-                            and trade_stake > 0
-                            and requested_qty >= actual_amount - 1e-9
-                    ):
+                requested_qty = sum(item[2] for item in closed)
+                # Only a final grid whose quantity covers the whole position may close the trade.
+                if (
+                        actual_amount > 0
+                        and trade_stake > 0
+                        and requested_qty >= actual_amount - 1e-9
+                ):
+                    self._pending_reduce.pop(trade.id, None)
+                    self._set(trade, "grid_pending_reduce", [])
+                    self._set(trade, "grid_cleanup_pending", True)
+                    return -float(trade_stake), "grid_reduce_full"
+
+                # Freqtrade converts a negative adjustment stake back into quantity.
+                # Reverse that conversion to honor this grid's capped quantity.
+                if actual_amount > 0:
+                    target_qty = min(requested_qty, actual_amount)
+                else:
+                    target_qty = requested_qty
+                if trade_stake > 0 and actual_amount > 0:
+                    return_stake = target_qty * trade_stake / actual_amount
+                else:
+                    return_stake = total_margin
+                exec_info = self._eval_grid_reduce_executability(
+                    trade,
+                    return_stake,
+                    closed,
+                    lev,
+                    close_price,
+                    kwargs.get("min_exit_stake", 0.0),
+                )
+
+                if not exec_info["ok"]:
+                    leaves_untradeable_tail = (
+                        exec_info["remaining_qty"] > 0
+                        and (
+                            exec_info["would_leave_unexitable_remainder"]
+                            or exec_info["would_leave_precision_remainder"]
+                        )
+                    )
+                    if len(positions) == 1 and leaves_untradeable_tail and trade_stake > 0:
                         self._pending_reduce.pop(trade.id, None)
                         self._set(trade, "grid_pending_reduce", [])
                         self._set(trade, "grid_cleanup_pending", True)
-                        return -float(trade_stake), "grid_reduce_full"
+                        logger.warning(
+                            f"{GRID_TAG} 仅剩最后一格，单格减仓会留下低于交易所下限的尾仓，"
+                            f"改为整笔尾仓清理 | Pair={trade.pair} | "
+                            f"剩余数量={exec_info['remaining_qty']:.6f} | "
+                            f"剩余保证金={exec_info['remaining_stake_after_precision']:.6f}"
+                        )
+                        return -float(trade_stake), "grid_reduce_tail_cleanup"
 
-                    # Freqtrade 按 stake*amount/stake_amount 折算卖出数量。
-                    # 按目标数量反推 stake，避免格子 entry 偏离混合成本时超卖/少卖。
-                    if actual_amount > 0:
-                        target_qty = min(requested_qty, actual_amount)
-                    else:
-                        target_qty = requested_qty
-                    if trade_stake > 0 and actual_amount > 0:
-                        return_stake = target_qty * trade_stake / actual_amount
-                    else:
-                        return_stake = total_margin
-                    exec_info = self._eval_grid_reduce_executability(
-                        trade,
-                        return_stake,
-                        closed,
-                        lev,
-                        close_price,
-                        kwargs.get("min_exit_stake", 0.0),
-                    )
-                    if exec_info["ok"]:
-                        break
-                    merged_idx = self._merge_smallest_reduce_slot(trade, positions, to_close)
-                    if merged_idx is None:
-                        break
-                    to_close = [item for item in to_close if int(item[0]) != merged_idx]
-                    if not to_close:
-                        # 可减格全部并入相邻格，本轮没有可成交的减仓单
-                        return None
-                    merge_attempts += 1
-                    if merge_attempts > len(positions) + 1:
-                        break
-
-                if not exec_info["ok"]:
                     logger.warning(
                         f"{GRID_TAG} 减仓无法形成可成交数量 | "
                         f"网格数量={exec_info['requested_qty']:.6f} | 换算数量={exec_info['converted_qty']:.6f} | "
@@ -1557,28 +1549,9 @@ class GridBotBase(DcaTpBotBase):
                         f"精度后剩余数量={exec_info['remaining_qty']:.6f} | "
                         f"精度后剩余保证金={exec_info['remaining_stake_after_precision']:.6f} | "
                         f"剩余保证金={exec_info['remaining_stake']:.6f}，"
-                        f"将整笔平掉剩余仓位，防止碎片订单锁死！"
+                        f"本轮跳过，不扩大到其他格或整笔平仓。"
                     )
-                    # Do not clear local positions before the exchange confirms
-                    # the close. order_filled() is the source of truth.
-                    full_close_stake = exec_info["trade_stake"]
-                    if full_close_stake <= 0 or not np.isfinite(full_close_stake):
-                        return None
-
-                    retry_seconds = min(
-                        60,
-                        max(
-                            30,
-                            self._cfg_int(self._grid_cfg(), "full_reduce_retry_seconds", 45),
-                        ),
-                    )
-                    retry_until = current_time.timestamp() + retry_seconds
-                    self._full_reduce_retry_after[trade.id] = retry_until
-                    self._set(trade, "grid_full_reduce_retry_until", retry_until)
-                    self._set(trade, "grid_cleanup_pending", True)
-                    self._pending_reduce.pop(trade.id, None)
-                    self._set(trade, "grid_pending_reduce", [])
-                    return -full_close_stake, "grid_reduce_full"
+                    return None
 
                 # 正常流程
                 pending_reduce_set.update([idx for idx, _, _, _, _ in closed])
@@ -2037,8 +2010,9 @@ class GridBotBase(DcaTpBotBase):
                 )
 
             # ---- C. 减仓成交 ----
-            elif reason.startswith("grid_reduce_full"):
+            elif reason.startswith("grid_reduce_full") or reason.startswith("grid_reduce_tail_cleanup"):
                 filled_price = entry_price
+                is_tail_cleanup = reason.startswith("grid_reduce_tail_cleanup")
                 self._clear_full_reduce_retry(trade)
                 self._set(trade, "grid_pending_reduce", [])
                 # ★ 尾仓整笔平仓前先按分格口径累加已实现盈亏，避免单币止盈少算
@@ -2086,7 +2060,8 @@ class GridBotBase(DcaTpBotBase):
                     _g = self._grid_cfg()
                     if self._dynamic_whitelist_enabled():
                         logger.info(
-                            f"{GRID_TAG} 🏁 碎片尾仓整笔平仓后已 flat，触发动态白名单扫描 | "
+                            f"{GRID_TAG} 🏁 {'尾仓清理' if is_tail_cleanup else '碎片尾仓整笔平仓'}后已 flat，"
+                            f"触发动态白名单扫描 | "
                             f"closed_pair={trade.pair}"
                         )
                         self._trigger_dynamic_whitelist_scan(trade)
@@ -2101,10 +2076,12 @@ class GridBotBase(DcaTpBotBase):
                 self._record_chart_marker(
                     event_type="exit_fill", pair=pair, trade_id=trade.id,
                     side=self._side_str, price=entry_price, amount=margin,
-                    current_time=current_time, message="网格尾仓整笔平仓",
+                    current_time=current_time,
+                    message="网格尾仓清理" if is_tail_cleanup else "网格尾仓整笔平仓",
                     candle_time=current_time
                 )
-                logger.info(f"{GRID_TAG} ✖ 碎片尾仓整笔平仓成交 | 价格={entry_price:.4f}")
+                cleanup_desc = "最后一格尾仓清理" if is_tail_cleanup else "碎片尾仓整笔平仓"
+                logger.info(f"{GRID_TAG} ✖ {cleanup_desc}成交 | 价格={entry_price:.4f}")
 
             elif reason.startswith("grid_reduce_multi"):
                 self._clear_full_reduce_retry(trade)
@@ -2167,10 +2144,15 @@ class GridBotBase(DcaTpBotBase):
                 self._set(trade, "grid_pending_reduce", [])
                 self._pending_reduce.pop(trade.id, None)
 
-                # ★ 动态加仓步长：正常减仓每释放一格风险回退一次加仓计数；
-                #   仓位清空（空仓/全平）则完全复位
+                removed_grid_count = sum(
+                    1 for idx in pending_slots if str(idx) not in positions
+                )
+                # Only decrement the add streak when a grid slot was fully closed.
                 if positions:
-                    streak = max(0, self._get_int(trade, "grid_add_streak", 0) - 1)
+                    streak = max(
+                        0,
+                        self._get_int(trade, "grid_add_streak", 0) - removed_grid_count,
+                    )
                     self._set(trade, "grid_add_streak", streak)
                 else:
                     self._set(trade, "grid_add_streak", 0)
@@ -2879,6 +2861,8 @@ class GridBotBase(DcaTpBotBase):
             "remaining_stake": remaining_stake,
             "remaining_qty": remaining_qty,
             "remaining_stake_after_precision": remaining_stake_after_precision,
+            "would_leave_unexitable_remainder": would_leave_unexitable_remainder,
+            "would_leave_precision_remainder": would_leave_precision_remainder,
         }
 
     def _merge_smallest_reduce_slot(self, trade, positions, to_close):
