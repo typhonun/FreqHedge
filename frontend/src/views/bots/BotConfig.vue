@@ -2047,7 +2047,15 @@ const buildHedgePayloads = () => {
 const currentPayloadSnapshot = () => {
   if (isHedgeMode.value) {
     const items = buildHedgePayloads()
-    return items ? { hedge: true, items } : null
+    if (!items) return null
+
+    const peerId = Number(strategyConfig.grid?.hedge_peer_id) || null
+    const ownSide = strategyConfig.grid?.hedge_side || 'long'
+    const ownId = Number(botId.value) || null
+    items.forEach((item) => {
+      item.botId = item.side === ownSide ? ownId : peerId
+    })
+    return { hedge: true, items }
   }
   return buildPayload()
 }
@@ -2057,15 +2065,6 @@ const savedPayload = ref(null)
 const updateSnapshot = () => {
   try {
     const snap = currentPayloadSnapshot()
-    // 对冲快照补充各侧对应的 botId（编辑场景下用于离开/回滚时分别回写）
-    if (snap?.hedge) {
-      const peerId = Number(strategyConfig.grid?.hedge_peer_id) || null
-      const ownSide = strategyConfig.grid?.hedge_side || 'long'
-      const ownId = Number(botId.value) || null
-      snap.items.forEach((it) => {
-        it.botId = it.side === ownSide ? ownId : peerId
-      })
-    }
     savedPayload.value = JSON.parse(JSON.stringify(snap))
   } catch (e) {
     console.warn('[updateSnapshot] failed', e)
