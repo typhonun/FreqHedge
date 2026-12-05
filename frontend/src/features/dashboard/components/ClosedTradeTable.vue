@@ -9,7 +9,19 @@
     <el-table-column
         prop="pair"
         label="交易对"
-    />
+    >
+        <template #default="{ row }">
+            <el-link
+                v-if="canOpenChart(row)"
+                type="primary"
+                :underline="false"
+                @click="goToChart(row)"
+            >
+                {{ row.pair }}
+            </el-link>
+            <span v-else>{{ row.pair }}</span>
+        </template>
+    </el-table-column>
 
     <el-table-column
         prop="side"
@@ -67,10 +79,27 @@
 <script setup>
 
 import { computed } from "vue"
+import { useRouter } from "vue-router"
+
+const router = useRouter()
 
 const props = defineProps({
-    positions: Object
+    positions: Object,
+    bots: {
+        type: Array,
+        default: () => []
+    }
 })
+
+const canOpenChart = row => props.bots.some(bot => bot.id === row.bot_id)
+
+const goToChart = row => {
+    if (!canOpenChart(row)) return
+    router.push({
+        path: "/charts",
+        query: { botId: row.bot_id, pair: row.pair }
+    })
+}
 
 const tableData = computed(() => {
 

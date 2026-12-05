@@ -1,6 +1,6 @@
 <template>
   <div class="grouped-closed-trade">
-    <ClosedTradeTable v-if="!grouped" :positions="positions" />
+    <ClosedTradeTable v-if="!grouped" :positions="positions" :bots="bots" />
 
     <div v-else class="group-list">
       <div
@@ -33,7 +33,7 @@
 
         <transition name="expand">
           <div v-show="isExpanded(group.botId)" class="group-body">
-            <ClosedTradeTable :positions="group.wrapped" />
+            <ClosedTradeTable :positions="group.wrapped" :bots="bots" />
           </div>
         </transition>
       </div>
