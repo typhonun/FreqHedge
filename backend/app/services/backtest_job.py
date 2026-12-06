@@ -7,8 +7,7 @@ import time
 import uuid
 from dataclasses import dataclass, field
 from pathlib import Path
-from typing import Optional, Dict
-from pathlib import Path
+from typing import Callable, Dict, Optional
 
 BASE_DIR = Path(__file__).resolve().parents[2]
 
@@ -29,10 +28,62 @@ class BacktestJob:
     result: Optional[dict] = None
     error: Optional[str] = None
     log_tail: str = ""
+    log_lines: list[str] = field(default_factory=list)
+    progress_current: int = 0
+    progress_total: int = 0
+    progress_range: tuple[float, float] = (0.0, 100.0)
+    _progress_probe: Optional[Callable[[], tuple[int, int, str]]] = None
+    cleanup_paths: list[Path] = field(default_factory=list)
     _proc: Optional[subprocess.Popen] = None
     _lock: threading.Lock = field(default_factory=threading.Lock)
 
+    def append_log(self, line: str) -> None:
+        with self._lock:
+            self.log_lines.append(line)
+            self.log_tail = "".join(self.log_lines[-30:])
+
+    def set_progress(
+        self,
+        stage: str,
+        current: int = 0,
+        total: int = 0,
+        progress_range: tuple[float, float] = (0.0, 100.0),
+        probe=None,
+    ) -> None:
+        with self._lock:
+            self.stage = stage
+            self.progress_current = current
+            self.progress_total = total
+            self.progress_range = progress_range
+            self._progress_probe = probe
+            if total > 0:
+                ratio = min(1.0, max(0.0, current / total))
+                self.percent = progress_range[0] + (
+                    progress_range[1] - progress_range[0]
+                ) * ratio
+
+    def refresh_progress(self) -> None:
+        with self._lock:
+            if self.status != "running":
+                return
+            probe = self._progress_probe
+        if probe is None:
+            return
+        current, total, stage = probe()
+        with self._lock:
+            self.progress_current = current
+            self.progress_total = total
+            self.stage = stage
+            if total > 0:
+                ratio = min(1.0, max(0.0, current / total))
+                self.percent = self.progress_range[0] + (
+                    self.progress_range[1] - self.progress_range[0]
+                ) * ratio
+
     def to_public(self, include_result: bool = False) -> dict:
+        self.refresh_progress()
+        if self.status == "running":
+            self.elapsed = time.time() - self.started_at
         data = {
             "job_id": self.job_id,
             "bot_id": self.bot_id,
@@ -45,6 +96,9 @@ class BacktestJob:
             "finished_at": self.finished_at,
             "error": self.error,
             "log_tail": self.log_tail[-2000:] if self.log_tail else "",
+            "progress_current": self.progress_current,
+            "progress_total": self.progress_total,
+            "log_cursor": len(self.log_lines),
         }
         if include_result:
             data["result"] = self.result
@@ -141,7 +195,6 @@ def run_job_async(job: BacktestJob, cmd: list, cwd: str, parse_result_fn):
         env["PYTHONUNBUFFERED"] = "1"
 
         stdout_buf = []
-        stop_estimate = threading.Event()
         try:
             # ★ 这里必须写完整参数，不能是 ...
             proc = subprocess.Popen(
@@ -158,20 +211,9 @@ def run_job_async(job: BacktestJob, cmd: list, cwd: str, parse_result_fn):
             with job._lock:
                 job._proc = proc
 
-            if job.kind == "download":
-                def _estimate():
-                    elapsed = 0
-                    while not stop_estimate.is_set():
-                        time.sleep(1)
-                        elapsed += 1
-                        job.percent = min(95.0, 5.0 + elapsed * 1.5)
-                        job.stage = f"下载 K 线数据（已耗时 {elapsed}s）"
-                        job.elapsed = time.time() - job.started_at
-
-                threading.Thread(target=_estimate, daemon=True).start()
-
             for line in iter(proc.stdout.readline, ""):
                 stdout_buf.append(line)
+                job.append_log(line)
                 if len(stdout_buf) > 3000:
                     stdout_buf = stdout_buf[-2000:]
 
@@ -183,7 +225,6 @@ def run_job_async(job: BacktestJob, cmd: list, cwd: str, parse_result_fn):
                 job.elapsed = time.time() - job.started_at
                 job.log_tail = "".join(stdout_buf[-30:])
 
-            stop_estimate.set()
             proc.wait()
             rc = proc.returncode
             job.elapsed = time.time() - job.started_at
@@ -193,7 +234,7 @@ def run_job_async(job: BacktestJob, cmd: list, cwd: str, parse_result_fn):
 
             if rc != 0:
                 job.status = "failed"
-                job.stage = "回测失败"
+                job.stage = "下载失败" if job.kind == "download" else "回测失败"
                 job.percent = 100
                 job.error = "freqtrade 返回非零退出码：\n" + "".join(stdout_buf[-40:])
                 job.finished_at = time.time()
@@ -249,8 +290,106 @@ def run_job_async(job: BacktestJob, cmd: list, cwd: str, parse_result_fn):
             job.finished_at = time.time()
             job.elapsed = job.finished_at - job.started_at
         finally:
-            stop_estimate.set()
+            job.elapsed = time.time() - job.started_at
 
     t = threading.Thread(target=_worker, daemon=True)
     t.start()
     return t
+
+
+def run_pipeline_async(job: BacktestJob, pipeline_fn):
+    """Run a sequence of dynamically prepared subprocesses as one visible job."""
+
+    def _worker():
+        job.status = "running"
+        job.stage = "准备下载任务"
+        job.percent = 0
+        env = os.environ.copy()
+        env["PYTHONUNBUFFERED"] = "1"
+
+        def run_command(cmd: list, cwd: str, stage: str) -> dict:
+            if job.status == "cancelled":
+                return {"success": False, "cancelled": True, "stdout": ""}
+            job.stage = stage
+            job.append_log(f"\n$ {' '.join(str(part) for part in cmd)}\n")
+            try:
+                proc = subprocess.Popen(
+                    cmd,
+                    cwd=cwd,
+                    stdout=subprocess.PIPE,
+                    stderr=subprocess.STDOUT,
+                    text=True,
+                    encoding="utf-8",
+                    errors="ignore",
+                    bufsize=1,
+                    env=env,
+                )
+            except OSError as exc:
+                return {"success": False, "stdout": "", "error": str(exc)}
+            with job._lock:
+                job._proc = proc
+            output = []
+            for line in iter(proc.stdout.readline, ""):
+                output.append(line)
+                if len(output) > 1000:
+                    output = output[-500:]
+                job.append_log(line)
+                job.elapsed = time.time() - job.started_at
+                if job.status == "cancelled":
+                    proc.terminate()
+                    break
+            proc.wait()
+            with job._lock:
+                job._proc = None
+            return {
+                "success": proc.returncode == 0 and job.status != "cancelled",
+                "returncode": proc.returncode,
+                "stdout": "".join(output),
+            }
+
+        try:
+            result = pipeline_fn(run_command)
+            if job.status == "cancelled":
+                return
+            if not isinstance(result, dict) or not result.get("success", True):
+                job.status = "failed"
+                job.stage = "下载失败"
+                job.error = (
+                    result.get("error", "下载阶段未成功")
+                    if isinstance(result, dict)
+                    else "下载阶段未返回有效结果"
+                )
+                job.finished_at = time.time()
+                return
+            job.result = result
+            job.status = "success"
+            job.stage = "完成"
+            job.percent = 100
+        except Exception as exc:
+            job.status = "failed"
+            job.stage = "下载异常"
+            job.error = str(exc)
+            job.append_log(f"\n[error] {exc}\n")
+        finally:
+            for path in job.cleanup_paths:
+                try:
+                    path.unlink(missing_ok=True)
+                except OSError as exc:
+                    job.append_log(f"\n[cleanup] {path}: {exc}\n")
+            job.finished_at = time.time()
+            job.elapsed = job.finished_at - job.started_at
+
+    thread = threading.Thread(target=_worker, daemon=True)
+    thread.start()
+    return thread
+
+
+def get_job_logs(job: BacktestJob, cursor: int = 0) -> dict:
+    job.refresh_progress()
+    start = max(0, min(cursor, len(job.log_lines)))
+    lines = job.log_lines[start:]
+    return {
+        "cursor": start + len(lines),
+        "lines": "".join(lines),
+        "done": job.status in ("success", "failed", "cancelled"),
+    }

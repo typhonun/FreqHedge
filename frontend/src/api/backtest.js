@@ -64,6 +64,15 @@ export async function getDownloadProgress(botId, jobId) {
   return data
 }
 
+/** Fetch new task log lines from the current cursor. */
+export async function getJobLogs(botId, jobId, cursor = 0) {
+  const { data } = await axios.get(
+    `${API}/bots/${botId}/jobs/${jobId}/logs`,
+    { params: { cursor } }
+  )
+  return data
+}
+
 /** ★ 取消下载 */
 export async function cancelDownload(botId, jobId) {
   const { data } = await axios.post(

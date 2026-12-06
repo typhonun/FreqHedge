@@ -675,17 +675,33 @@
               <span class="bt-progress__elapsed">
                 ⏱ {{ formatElapsed(downloadElapsed) }}
               </span>
+              <span v-if="downloadProgressTotal" class="bt-progress__count">
+                {{ downloadProgressCurrent }}/{{ downloadProgressTotal }} 文件
+              </span>
             </div>
 
             <div class="bt-progress__tip">
-              正在下载 K 线数据，耗时可能几分钟；下载期间可继续调整左侧参数
+              多因子模式先准备全市场筛选数据，再下载历史入选交易对的回测周期；进度按数据文件统计
             </div>
 
             <div class="bt-progress__actions">
+              <el-button
+                size="small"
+                text
+                :icon="View"
+                @click="toggleDownloadLogs"
+              >
+                {{ downloadLogsVisible ? '隐藏日志' : '查看实时日志' }}
+              </el-button>
               <el-button size="small" @click="handleCancelDownload">
                 取消下载
               </el-button>
             </div>
+            <pre
+              v-if="downloadLogsVisible"
+              ref="downloadLogPanel"
+              class="bt-log-view"
+            >{{ downloadLogText }}</pre>
           </div>
 
           <div v-else-if="backtesting" class="bt-progress">
@@ -716,10 +732,23 @@
             </div>
 
             <div class="bt-progress__actions">
+              <el-button
+                size="small"
+                text
+                :icon="View"
+                @click="toggleBacktestLogs"
+              >
+                {{ backtestLogsVisible ? '隐藏日志' : '查看实时日志' }}
+              </el-button>
               <el-button size="small" @click="handleCancelBacktest">
                 取消回测
               </el-button>
             </div>
+            <pre
+              v-if="backtestLogsVisible"
+              ref="backtestLogPanel"
+              class="bt-log-view"
+            >{{ backtestLogText }}</pre>
           </div>
 
           <el-empty
@@ -913,6 +942,36 @@
               </svg>
             </div>
           </div>
+          <div v-if="!downloading && downloadJobId" class="bt-log-archive">
+            <el-button
+              size="small"
+              text
+              :icon="View"
+              @click="toggleDownloadLogs"
+            >
+              {{ downloadLogsVisible ? '隐藏最近下载日志' : '查看最近下载日志' }}
+            </el-button>
+            <pre
+              v-if="downloadLogsVisible"
+              ref="downloadLogPanel"
+              class="bt-log-view"
+            >{{ downloadLogText }}</pre>
+          </div>
+          <div v-if="!backtesting && backtestJobId" class="bt-log-archive">
+            <el-button
+              size="small"
+              text
+              :icon="View"
+              @click="toggleBacktestLogs"
+            >
+              {{ backtestLogsVisible ? '隐藏最近回测日志' : '查看最近回测日志' }}
+            </el-button>
+            <pre
+              v-if="backtestLogsVisible"
+              ref="backtestLogPanel"
+              class="bt-log-view"
+            >{{ backtestLogText }}</pre>
+          </div>
         </el-card>
       </div>
     </div>
@@ -970,9 +1029,9 @@
 /* ══════════════════════════════════════════════════════════════════
  * 1. Imports
  * ══════════════════════════════════════════════════════════════════ */
-import { ref, reactive, computed, onMounted, onUnmounted, watch } from 'vue'
+import { ref, reactive, computed, onMounted, onUnmounted, watch, nextTick } from 'vue'
 import { useRoute, useRouter, onBeforeRouteLeave } from 'vue-router'
-import { ArrowLeft, DataAnalysis, Download, Loading, InfoFilled, Calendar } from '@element-plus/icons-vue'
+import { ArrowLeft, DataAnalysis, Download, Loading, InfoFilled, Calendar, View } from '@element-plus/icons-vue'
 import { ElMessage, ElMessageBox } from 'element-plus'
 import { useExchangeAccounts } from '@/composables/useExchangeAccounts'
 import { BOT_DEFAULTS, RISK_DEFAULTS, getDirectionalDefaults } from '@/config/botDefaults.js'
@@ -983,6 +1042,7 @@ import {
   cancelBacktest,
   startDownload,
   getDownloadProgress,
+  getJobLogs,
   cancelDownload,
   downloadData
 } from '@/api/backtest.js'
@@ -1696,8 +1756,80 @@ const downloadJobId = ref(null)
 const downloadStage = ref('')
 const downloadPercent = ref(0)
 const downloadElapsed = ref(0)
+const downloadProgressCurrent = ref(0)
+const downloadProgressTotal = ref(0)
+const downloadLogsVisible = ref(false)
+const downloadLogText = ref('')
+const downloadLogCursor = ref(0)
+const downloadLogPanel = ref(null)
+let downloadLogFetchInFlight = false
 let downloadPollTimer = null
 let downloadElapsedTimer = null
+
+const backtestLogsVisible = ref(false)
+const backtestLogText = ref('')
+const backtestLogCursor = ref(0)
+const backtestLogPanel = ref(null)
+let backtestLogFetchInFlight = false
+
+const fetchJobLogs = async (id, jobId, kind) => {
+  const isDownload = kind === 'download'
+  if (isDownload ? downloadLogFetchInFlight : backtestLogFetchInFlight) return
+  if (isDownload) downloadLogFetchInFlight = true
+  else backtestLogFetchInFlight = true
+  try {
+    const cursor = isDownload
+      ? downloadLogCursor.value
+      : backtestLogCursor.value
+    const data = await getJobLogs(id, jobId, cursor)
+    if (isDownload) {
+      downloadLogCursor.value = data.cursor
+      downloadLogText.value += data.lines || ''
+      await nextTick()
+      if (downloadLogPanel.value) {
+        downloadLogPanel.value.scrollTop = downloadLogPanel.value.scrollHeight
+      }
+    } else {
+      backtestLogCursor.value = data.cursor
+      backtestLogText.value += data.lines || ''
+      await nextTick()
+      if (backtestLogPanel.value) {
+        backtestLogPanel.value.scrollTop = backtestLogPanel.value.scrollHeight
+      }
+    }
+  } finally {
+    if (isDownload) downloadLogFetchInFlight = false
+    else backtestLogFetchInFlight = false
+  }
+}
+
+const toggleDownloadLogs = async () => {
+  downloadLogsVisible.value = !downloadLogsVisible.value
+  if (downloadLogsVisible.value && botId.value && downloadJobId.value) {
+    downloadLogCursor.value = 0
+    downloadLogText.value = ''
+    try {
+      await fetchJobLogs(botId.value, downloadJobId.value, 'download')
+    } catch (e) {
+      console.error('[download log fetch] failed', e)
+      ElMessage.warning('日志加载失败，请稍后重试')
+    }
+  }
+}
+
+const toggleBacktestLogs = async () => {
+  backtestLogsVisible.value = !backtestLogsVisible.value
+  if (backtestLogsVisible.value && botId.value && backtestJobId.value) {
+    backtestLogCursor.value = 0
+    backtestLogText.value = ''
+    try {
+      await fetchJobLogs(botId.value, backtestJobId.value, 'backtest')
+    } catch (e) {
+      console.error('[backtest log fetch] failed', e)
+      ElMessage.warning('日志加载失败，请稍后重试')
+    }
+  }
+}
 
 const clearDownloadTimers = () => {
   if (downloadPollTimer) {
@@ -1725,8 +1857,21 @@ const startDownloadPolling = (id, jobId) => {
       if (typeof data.elapsed === 'number') {
         downloadElapsed.value = data.elapsed
       }
+      downloadProgressCurrent.value = data.progress_current || 0
+      downloadProgressTotal.value = data.progress_total || 0
+      const downloadFinished = ['success', 'failed', 'cancelled'].includes(data.status)
+      if (downloadLogsVisible.value || downloadFinished) {
+        if (downloadFinished && !downloadLogText.value) {
+          downloadLogCursor.value = 0
+        }
+        try {
+          await fetchJobLogs(id, jobId, 'download')
+        } catch (e) {
+          console.error('[download log polling] failed', e)
+        }
+      }
 
-      if (['success', 'failed', 'cancelled'].includes(data.status)) {
+      if (downloadFinished) {
         clearDownloadTimers()
         downloading.value = false
 
@@ -1735,6 +1880,20 @@ const startDownloadPolling = (id, jobId) => {
           const r = data.result || {}
           if (r.skipped) {
             ElMessage.success(r.message || '数据已下载')
+          } else if (typeof r.candidate_count === 'number') {
+            const coverageMessage =
+              `候选市场 ${r.candidate_count} 个，4h 数据可用 ${r.available_4h_count || 0} 个；` +
+              `历史入选并集 ${r.selected_union_count || 0} 个，资金费率缺失 ${r.missing_funding_count || 0} 个；交易周期文件 ` +
+              `${r.trading_files_completed || 0}/${r.trading_files || 0}`
+            const incomplete =
+              (r.missing_4h_count || 0) > 0 ||
+              (r.missing_funding_count || 0) > 0 ||
+              (r.trading_files_completed || 0) < (r.trading_files || 0)
+            ElMessage[incomplete ? 'warning' : 'success']({
+              message: coverageMessage,
+              duration: 8000,
+              showClose: true,
+            })
           } else {
             // ★ 修改点：展示后端返回的具体时间范围
             if (r.message && r.message.includes('实际可用数据区间')) {
@@ -1747,6 +1906,10 @@ const startDownloadPolling = (id, jobId) => {
                 ElMessage.success(`数据下载完成，耗时 ${formatElapsed(downloadElapsed.value)}`)
             }
           }
+        } else if (data.status === 'failed') {
+          ElMessage.error(data.error || '下载失败，请展开日志查看详细原因')
+        } else if (data.status === 'cancelled') {
+          ElMessage.info('下载已取消')
         }
       }
     } catch (e) {
@@ -2872,8 +3035,19 @@ const startPolling = (id, jobId) => {
       if (typeof data.elapsed === 'number') {
         backtestElapsed.value = data.elapsed
       }
+      const backtestFinished = ['success', 'failed', 'cancelled'].includes(data.status)
+      if (backtestLogsVisible.value || backtestFinished) {
+        if (backtestFinished && !backtestLogText.value) {
+          backtestLogCursor.value = 0
+        }
+        try {
+          await fetchJobLogs(id, jobId, 'backtest')
+        } catch (e) {
+          console.error('[backtest log polling] failed', e)
+        }
+      }
 
-      if (['success', 'failed', 'cancelled'].includes(data.status)) {
+      if (backtestFinished) {
         clearBacktestTimers()
         backtesting.value = false
 
@@ -2954,6 +3128,9 @@ const handleBacktest = async () => {
   backtestStage.value = '提交任务'
   backtestPercent.value = 0
   backtestElapsed.value = 0
+  backtestLogsVisible.value = false
+  backtestLogText.value = ''
+  backtestLogCursor.value = 0
 
   try {
     const res = await startBacktest(botId.value, {
@@ -3023,6 +3200,11 @@ const handleDownloadData = async () => {
   downloadPercent.value = 0
   downloadElapsed.value = 0
   downloadStage.value = '提交任务'
+  downloadProgressCurrent.value = 0
+  downloadProgressTotal.value = 0
+  downloadLogsVisible.value = false
+  downloadLogText.value = ''
+  downloadLogCursor.value = 0
 
   try {
     const res = await startDownload(botId.value, {
@@ -3743,8 +3925,10 @@ onUnmounted(() => {
 }
 .bt-progress__row {
   display: flex;
+  flex-wrap: wrap;
   align-items: center;
   justify-content: space-between;
+  gap: 8px;
   font-size: 14px;
   color: var(--el-text-color-regular);
 }
@@ -3757,6 +3941,10 @@ onUnmounted(() => {
   font-variant-numeric: tabular-nums;
   color: var(--el-text-color-secondary);
 }
+.bt-progress__count {
+  color: var(--el-text-color-secondary);
+  font-variant-numeric: tabular-nums;
+}
 .bt-progress__tip {
   font-size: 14px;
   color: var(--el-text-color-secondary);
@@ -3768,6 +3956,30 @@ onUnmounted(() => {
 .bt-progress__actions {
   display: flex;
   justify-content: flex-end;
+  gap: 8px;
+}
+.bt-log-archive {
+  width: 100%;
+  display: flex;
+  flex-direction: column;
+  align-items: flex-end;
+  gap: 8px;
+}
+.bt-log-archive .bt-log-view {
+  width: 100%;
+}
+.bt-log-view {
+  max-height: 260px;
+  margin: 0;
+  overflow: auto;
+  padding: 10px 12px;
+  border: 1px solid var(--el-border-color);
+  border-radius: 6px;
+  background: var(--el-fill-color-lighter);
+  color: var(--el-text-color-primary);
+  font: 12px/1.5 Consolas, Monaco, monospace;
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
 }
 
 /* ══════════════════════════════════════════════════════════════════

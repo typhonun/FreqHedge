@@ -506,7 +506,16 @@ class DcaTpBotBase(IStrategy):
         if self._historical_universe_frames is None:
             frames = {}
             unavailable = []
-            for pair in self.dp.current_whitelist():
+            custom = (self.config or {}).get("custom_params", {}) or {}
+            configured_universe = custom.get("historical_scanner_universe")
+            universe = (
+                configured_universe
+                if isinstance(configured_universe, list)
+                else self.dp.current_whitelist()
+            )
+            for pair in dict.fromkeys(
+                item for item in universe if isinstance(item, str) and item
+            ):
                 try:
                     frame = self.dp.historic_ohlcv(pair=pair, timeframe="4h")
                     if frame is not None and not frame.empty:
@@ -531,7 +540,21 @@ class DcaTpBotBase(IStrategy):
         return self._historical_universe_frames
 
     def _initialize_historical_snapshot_cache(self, frames: dict) -> None:
+        if self._historical_snapshot_cache:
+            return
         config = self.config or {}
+        custom = config.get("custom_params") or {}
+        precomputed_path = custom.get("historical_scanner_snapshots")
+        if isinstance(precomputed_path, str) and Path(precomputed_path).is_file():
+            self._historical_snapshot_cache = load_snapshot_cache(
+                Path(precomputed_path)
+            )
+            self._historical_snapshot_cache_path = None
+            logger.info(
+                "[HistoricalScanner] loaded %s precomputed whitelist snapshots",
+                len(self._historical_snapshot_cache),
+            )
+            return
         user_data_dir = Path(config.get("user_data_dir") or USER_DATA_DIR)
         exchange_name = str((config.get("exchange") or {}).get("name", "binance"))
         trading_mode = str(config.get("trading_mode", "futures"))
@@ -595,7 +618,16 @@ class DcaTpBotBase(IStrategy):
                 timeframe, seconds = "8h", 8 * 60 * 60
             frames = {}
             if str((self.config or {}).get("trading_mode", "futures")).lower() == "futures":
-                for pair in self.dp.current_whitelist():
+                custom = (self.config or {}).get("custom_params", {}) or {}
+                configured_universe = custom.get("historical_scanner_universe")
+                universe = (
+                    configured_universe
+                    if isinstance(configured_universe, list)
+                    else self.dp.current_whitelist()
+                )
+                for pair in dict.fromkeys(
+                    item for item in universe if isinstance(item, str) and item
+                ):
                     try:
                         frame = self.dp.historic_ohlcv(
                             pair=pair,
@@ -631,8 +663,17 @@ class DcaTpBotBase(IStrategy):
         if not close_refresh_due and not periodic_due:
             return
 
-        frames = self._historical_frames()
-        snapshot_timestamp = now.isoformat()
+        custom = (self.config or {}).get("custom_params", {}) or {}
+        precomputed_path = custom.get("historical_scanner_snapshots")
+        has_precomputed = (
+            isinstance(precomputed_path, str) and Path(precomputed_path).is_file()
+        )
+        if has_precomputed and not self._historical_snapshot_cache:
+            self._historical_snapshot_cache = load_snapshot_cache(
+                Path(precomputed_path)
+            )
+        snapshot_time = now.floor("4h") if has_precomputed else now
+        snapshot_timestamp = snapshot_time.isoformat()
         if snapshot_timestamp in self._historical_snapshot_cache:
             self._historical_universe_whitelist = set(
                 self._historical_snapshot_cache[snapshot_timestamp]
@@ -641,6 +682,7 @@ class DcaTpBotBase(IStrategy):
             self._historical_universe_pending_at = None
             return
 
+        frames = self._historical_frames()
         target = self._historical_target_count()
         direction = "SHORT" if self._is_short else "LONG"
         funding_frames, funding_seconds = self._historical_funding()
