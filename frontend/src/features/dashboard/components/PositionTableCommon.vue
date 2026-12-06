@@ -54,8 +54,13 @@
     <el-table-column
         prop="profit_pct"
         label="收益%"
-        :formatter="formatPercent"
-    />
+    >
+        <template #default="scope">
+            <span :class="profitClass(scope.row.profit_pct)">
+                {{ formatPercent(scope.row, null, scope.row.profit_pct) }}
+            </span>
+        </template>
+    </el-table-column>
 
     <el-table-column
         prop="tp_roi"
@@ -66,14 +71,24 @@
     <el-table-column
         prop="total_profit_abs"
         label="收益USDT"
-        :formatter="formatNumber"
-    />
+    >
+        <template #default="scope">
+            <span :class="profitClass(scope.row.total_profit_abs)">
+                {{ formatNumber(scope.row, null, scope.row.total_profit_abs) }}
+            </span>
+        </template>
+    </el-table-column>
 
     <el-table-column
         prop="profit_abs"
         label="浮盈USDT"
-        :formatter="formatNumber"
-    />
+    >
+        <template #default="scope">
+            <span :class="profitClass(scope.row.profit_abs)">
+                {{ formatNumber(scope.row, null, scope.row.profit_abs) }}
+            </span>
+        </template>
+    </el-table-column>
 
     <el-table-column
         prop="open_date"
@@ -242,6 +257,13 @@ const normalizedPositions = computed(() => {
 const formatNumber = (row, column, value) => {
     if (value === null || value === undefined) return "-"
     return Number(value).toFixed(2)
+}
+
+const profitClass = (value) => {
+    if (value === null || value === undefined || value === "") return ""
+    const num = Number(value)
+    if (!Number.isFinite(num) || num === 0) return ""
+    return num > 0 ? "is-profit" : "is-loss"
 }
 
 const formatPrice = (row, column, value) => {
@@ -451,6 +473,18 @@ watch(
 </script>
 
 <style scoped>
+.is-profit {
+    color: var(--el-color-success);
+    font-weight: 500;
+    font-size: 14px;
+}
+
+.is-loss {
+    color: var(--el-color-danger);
+    font-weight: 500;
+    font-size: 14px;
+}
+
 /* 核心：让表单项作为一个整体水平居中 */
 .action-form :deep(.el-form-item) {
     display: flex;

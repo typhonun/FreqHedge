@@ -48,23 +48,19 @@
 
     <el-table-column label="收益%">
         <template #default="{ row }">
-            <span
-                :style="{
-                    color: row.profit_pct >= 0
-                        ? '#67C23A'
-                        : '#F56C6C'
-                }"
-            >
+            <span :class="profitClass(row.profit_pct)">
                 {{ Number(row.profit_pct || 0).toFixed(2) }}%
             </span>
         </template>
     </el-table-column>
 
-    <el-table-column
-        prop="profit_abs"
-        label="收益 (USDT)"
-        :formatter="formatNumber"
-    />
+    <el-table-column prop="profit_abs" label="收益 (USDT)">
+        <template #default="{ row }">
+            <span :class="profitClass(row.profit_abs)">
+                {{ formatNumber(row, null, row.profit_abs) }}
+            </span>
+        </template>
+    </el-table-column>
 
     <el-table-column
         prop="exit_reason"
@@ -99,6 +95,13 @@ const goToChart = row => {
         path: "/charts",
         query: { botId: row.bot_id, pair: row.pair }
     })
+}
+
+const profitClass = value => {
+    if (value === null || value === undefined || value === "") return ""
+    const number = Number(value)
+    if (!Number.isFinite(number) || number === 0) return ""
+    return number > 0 ? "is-profit" : "is-loss"
 }
 
 const tableData = computed(() => {
@@ -251,3 +254,19 @@ const formatCloseDate = (row, column, value) => {
 }
 
 </script>
+
+<style scoped>
+.is-profit,
+.is-loss {
+    font-size: 14px;
+    font-weight: 500;
+}
+
+.is-profit {
+    color: var(--el-color-success);
+}
+
+.is-loss {
+    color: var(--el-color-danger);
+}
+</style>

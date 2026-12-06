@@ -67,6 +67,7 @@ import { ref, computed, watch, onMounted } from 'vue'           // ★ 加 onMou
 import { ArrowRight, ArrowDown } from '@element-plus/icons-vue'
 import axios from 'axios'                                        // ★ 加 axios
 import PositionTableCommon from './PositionTableCommon.vue'
+import { useGroupExpansion } from '@/composables/useGroupExpansion'
 
 const API = 'http://localhost:9000'
 
@@ -75,9 +76,6 @@ const props = defineProps({
   bots:      { type: Array, default: () => [] },
   grouped:   { type: Boolean, default: true },
 })
-
-const expandedIds = ref([])
-const knownGroupIds = new Set()
 
 const flat = computed(() => {
   let result = []
@@ -129,35 +127,11 @@ const groups = computed(() => {
   return [...map.values()].sort((a, b) => a.botId - b.botId)
 })
 
-watch(
-  groups,
-  (arr) => {
-    if (arr.length === 0) return
-    const existing = new Set(expandedIds.value)
-    const next = [...expandedIds.value]
-    let changed = false
-    for (const g of arr) {
-      // Only expand newly appeared groups. A refresh must not reopen groups
-      // that the user has explicitly collapsed.
-      if (!knownGroupIds.has(g.botId) && !existing.has(g.botId)) {
-        next.push(g.botId)
-        changed = true
-      }
-      knownGroupIds.add(g.botId)
-    }
-    if (changed) expandedIds.value = next
-  },
-  { immediate: true }
+const groupIds = computed(() => groups.value.map(group => group.botId))
+const { isExpanded, toggleGroup } = useGroupExpansion(
+  groupIds,
+  'dcatp-position-group-expansion-v1'
 )
-
-const isExpanded = (bid) => expandedIds.value.includes(bid)
-const toggleGroup = (bid) => {
-  const arr = [...expandedIds.value]
-  const idx = arr.indexOf(bid)
-  if (idx >= 0) arr.splice(idx, 1)
-  else arr.push(bid)
-  expandedIds.value = arr
-}
 
 onMounted(async () => {
   if (props.bots && props.bots.length) return

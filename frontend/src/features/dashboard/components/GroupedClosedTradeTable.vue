@@ -42,18 +42,16 @@
 </template>
 
 <script setup>
-import { ref, computed, watch } from 'vue'
+import { computed } from 'vue'
 import { ArrowRight, ArrowDown } from '@element-plus/icons-vue'
 import ClosedTradeTable from './ClosedTradeTable.vue'   // ★ 是 ClosedTradeTable
+import { useGroupExpansion } from '@/composables/useGroupExpansion'
 
 const props = defineProps({
   positions: { type: [Array, Object], default: () => [] },
   bots:      { type: Array, default: () => [] },
   grouped:   { type: Boolean, default: true },
 })
-
-const expandedIds = ref([])
-const knownGroupIds = new Set()
 
 const flat = computed(() => {
   const longs  = props.positions?.long  || []
@@ -91,40 +89,16 @@ const groups = computed(() => {
     g.items.push(t)
     g.totalProfit += Number(t.profit_abs || 0)
   }
-  const arr = [...map.values()].sort((a, b) => a.botId - b.botId)
+  const arr = [...map.values()].sort((a, b) => b.botId - a.botId)
   for (const grp of arr) grp.wrapped = { long: grp.long, short: grp.short }
   return arr
 })
 
-watch(
-  groups,
-  (arr) => {
-    if (arr.length === 0) return
-    const existing = new Set(expandedIds.value)
-    const next = [...expandedIds.value]
-    let changed = false
-    for (const g of arr) {
-      // Only expand newly appeared groups. A refresh must not reopen groups
-      // that the user has explicitly collapsed.
-      if (!knownGroupIds.has(g.botId) && !existing.has(g.botId)) {
-        next.push(g.botId)
-        changed = true
-      }
-      knownGroupIds.add(g.botId)
-    }
-    if (changed) expandedIds.value = next
-  },
-  { immediate: true }
+const groupIds = computed(() => groups.value.map(group => group.botId))
+const { isExpanded, toggleGroup } = useGroupExpansion(
+  groupIds,
+  'dcatp-closed-trade-group-expansion-v1'
 )
-
-const isExpanded = (bid) => expandedIds.value.includes(bid)
-const toggleGroup = (bid) => {
-  const arr = [...expandedIds.value]
-  const idx = arr.indexOf(bid)
-  if (idx >= 0) arr.splice(idx, 1)
-  else arr.push(bid)
-  expandedIds.value = arr
-}
 </script>
 
 <style scoped>
