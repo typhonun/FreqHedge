@@ -59,6 +59,9 @@ GRID_DEFAULTS = {
     "min_notional_value": 10,
     "dynamic_whitelist": False,    # ★ 动态白名单开关
     "dynamic_whitelist_interval_hours": 2,  # ★ 定时刷新间隔（小时），0=仅平仓触发
+    "scanner_enabled": False,
+    "scanner_volume_top_n": 200,
+    "scanner_mcap_top_n": 200,
 
     # ★ 单币止盈默认值兜底
     "pair_tp_enabled": False,

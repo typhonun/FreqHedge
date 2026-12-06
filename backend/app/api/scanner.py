@@ -20,8 +20,8 @@ class BotBoundsRequest(BaseModel):
 async def scan_grid_pairs(
     long_count: int = Query(3, ge=0, le=10),
     short_count: int = Query(0, ge=0, le=10),
-    volume_top_n: int = Query(200, ge=50, le=2000),
-    mcap_max_rank: int = Query(200, ge=50, le=2000),
+    volume_top_n: int = Query(200, ge=0, le=2000),
+    mcap_max_rank: int = Query(200, ge=0, le=2000),
 ):
     # 放到线程池执行，防止阻塞 FastAPI 主事件循环
     result = await asyncio.to_thread(
@@ -36,8 +36,8 @@ async def scan_grid_pairs(
 @router.get("/hedge")
 async def scan_hedge_pairs(
     count: int = Query(10, ge=1, le=50),
-    volume_top_n: int = Query(200, ge=50, le=2000),
-    mcap_max_rank: int = Query(200, ge=50, le=2000),
+    volume_top_n: int = Query(200, ge=0, le=2000),
+    mcap_max_rank: int = Query(200, ge=0, le=2000),
 ):
     """对冲模式选币：高波动 + 低方向性（ADX 低 / EMA 纠缠 / 震荡市）评分榜"""
     result = await asyncio.to_thread(

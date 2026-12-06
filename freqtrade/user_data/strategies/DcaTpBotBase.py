@@ -1,6 +1,8 @@
 # freqtrade/user_data/strategies/DcaTpBotBase.py
 import sys
 import traceback
+import hashlib
+import json
 from pathlib import Path
 import requests
 import time as _time
@@ -14,12 +16,20 @@ from freqtrade.strategy.interface import IStrategy
 from freqtrade.strategy import merge_informative_pair
 from freqtrade.strategy import informative
 from freqtrade.persistence import Trade, Order
+from freqtrade.exceptions import OperationalException
+from freqtrade.misc import pair_to_filename
 from pandas import DataFrame, Timestamp
 import pandas as pd
 from typing import Any, Optional
 import talib.abstract as ta
 from datetime import datetime
 from event_logger import record_event
+from HistoricalScanner import (
+    append_snapshot,
+    historical_funding_rates,
+    load_snapshot_cache,
+    select_historical_candidates,
+)
 import logging
 
 RED = "\033[31m"
@@ -131,8 +141,10 @@ class DcaTpBotBase(IStrategy):
         """
         pairs = self.dp.current_whitelist()
         htf_tf = self._get_htf_timeframe()
-        # logger.info(f"[HTF] informative_pairs → {len(pairs)} pairs × {htf_tf}")
-        return [(pair, htf_tf) for pair in pairs]
+        timeframes = [htf_tf]
+        if self._historical_scanner_enabled():
+            timeframes.append("4h")
+        return list(dict.fromkeys((pair, tf) for pair in pairs for tf in timeframes))
 
     def _calc_htf_ema(self, dataframe: DataFrame) -> DataFrame:
         """
@@ -159,12 +171,27 @@ class DcaTpBotBase(IStrategy):
         self._pair_limit_logged = set()
         self._htf_block_logged = set()
         self._pump_block_logged = set()
+        self._historical_universe_frames = None
+        self._historical_funding_frames = None
+        self._historical_universe_whitelist = None
+        self._historical_universe_last_scan = None
+        self._historical_universe_pending_at = None
+        self._historical_snapshot_cache = {}
+        self._historical_snapshot_cache_path = None
 
     # ============================================================
     # bot_start：日志统一，方向标签用 self._side_str
     # ============================================================
     def bot_start(self, **kwargs) -> None:
         ft_cfg = self.config or {}
+        if self._is_backtesting() and self._historical_scanner_enabled():
+            _, mcap_top_n, _ = self._historical_universe_settings()
+            if mcap_top_n > 0:
+                raise OperationalException(
+                    "Strict scanner backtests require historical market-cap data. "
+                    "No historical market-cap source is configured; set scanner_mcap_top_n=0 "
+                    "to use causal volume-only filtering."
+                )
 
         dry_run_wallet       = ft_cfg.get("dry_run_wallet", 0)
         stake_amount         = ft_cfg.get("stake_amount", 0)
@@ -403,7 +430,273 @@ class DcaTpBotBase(IStrategy):
     # 定时刷新动态白名单（bot_loop_start 每轮循环检查一次）
     # ============================================================
     def bot_loop_start(self, current_time: datetime, **kwargs) -> None:
+        if self._is_backtesting() and self._historical_scanner_enabled():
+            self._update_historical_universe(current_time)
+            return
         self._maybe_periodic_whitelist_scan()
+
+    def _is_backtesting(self) -> bool:
+        runmode = (self.config or {}).get("runmode")
+        return getattr(runmode, "value", runmode) in ("backtest", "hyperopt")
+
+    def _historical_scanner_config(self) -> dict:
+        config = self.get_runtime_config() or {}
+        strategy_type = str(
+            (self.config or {}).get("custom_params", {}).get("strategyType", "")
+        ).lower()
+        if strategy_type == "grid" or isinstance(config.get("grid"), dict):
+            grid = config.get("grid") if isinstance(config.get("grid"), dict) else config
+            return grid if isinstance(grid, dict) else {}
+        pair_switch = config.get("pair_switch", {})
+        return pair_switch if isinstance(pair_switch, dict) else {}
+
+    def _historical_scanner_enabled(self) -> bool:
+        if not self._is_backtesting():
+            return False
+        config = self.get_runtime_config() or {}
+        custom = (self.config or {}).get("custom_params", {}) or {}
+        strategy_type = str(custom.get("strategyType") or "").lower()
+        if strategy_type == "grid" or isinstance(config.get("grid"), dict):
+            grid = config.get("grid") if isinstance(config.get("grid"), dict) else config
+            try:
+                lower = float(grid.get("lower_price", 0) or 0)
+                upper = float(grid.get("upper_price", 0) or 0)
+            except (TypeError, ValueError):
+                lower = upper = 0
+            scanner_enabled = (
+                bool(grid.get("scanner_enabled"))
+                if "scanner_enabled" in grid
+                else bool(grid.get("smart_range_mode") and (lower <= 0 or upper <= 0))
+            )
+            return bool(
+                isinstance(grid, dict)
+                and (
+                    scanner_enabled
+                    or grid.get("dynamic_whitelist")
+                    or grid.get("hedge_mode")
+                )
+            )
+        pair_switch = config.get("pair_switch", {})
+        return (
+            isinstance(pair_switch, dict)
+            and str(pair_switch.get("mode", "")).lower() == "scanner"
+        )
+
+    def _historical_universe_settings(self) -> tuple[int, int, bool]:
+        config = self._historical_scanner_config()
+        try:
+            volume_top_n = int(config.get("scanner_volume_top_n", 200))
+            mcap_top_n = int(config.get("scanner_mcap_top_n", 200))
+        except (TypeError, ValueError) as exc:
+            raise OperationalException("Scanner TopN settings must be integers.") from exc
+        if volume_top_n < 0 or volume_top_n > 2000 or mcap_top_n < 0 or mcap_top_n > 2000:
+            raise OperationalException("Scanner TopN settings must be between 0 and 2000.")
+        return volume_top_n, mcap_top_n, bool(config.get("hedge_mode"))
+
+    def _historical_target_count(self) -> int:
+        config = self._historical_scanner_config()
+        key = "scanner_target_short" if self._is_short else "scanner_target_long"
+        try:
+            target = int(config.get(key, 0) or 0)
+        except (TypeError, ValueError):
+            target = 0
+        return max(1, target or int((self.config or {}).get("max_open_trades", 1) or 1))
+
+    def _historical_frames(self) -> dict:
+        if self._historical_universe_frames is None:
+            frames = {}
+            unavailable = []
+            for pair in self.dp.current_whitelist():
+                try:
+                    frame = self.dp.historic_ohlcv(pair=pair, timeframe="4h")
+                    if frame is not None and not frame.empty:
+                        frames[pair] = frame
+                    else:
+                        unavailable.append(pair)
+                except Exception as exc:
+                    unavailable.append(pair)
+                    logger.debug(f"[HistoricalScanner] 4h history unavailable for {pair}: {exc}")
+            if not frames:
+                raise OperationalException(
+                    "Historical scanner has no local 4h OHLCV data. "
+                    "Download the scanner candidate-universe data before backtesting."
+                )
+            if unavailable:
+                logger.warning(
+                    f"[HistoricalScanner] {len(unavailable)} candidate pairs lack 4h data "
+                    "and will be excluded from historical selection."
+                )
+            self._historical_universe_frames = frames
+            self._initialize_historical_snapshot_cache(frames)
+        return self._historical_universe_frames
+
+    def _initialize_historical_snapshot_cache(self, frames: dict) -> None:
+        config = self.config or {}
+        user_data_dir = Path(config.get("user_data_dir") or USER_DATA_DIR)
+        exchange_name = str((config.get("exchange") or {}).get("name", "binance"))
+        trading_mode = str(config.get("trading_mode", "futures"))
+        data_dir = Path(
+            config.get("datadir")
+            or user_data_dir / "data" / exchange_name / trading_mode
+        )
+
+        data_signature = []
+        for pair in sorted(frames):
+            stem = pair_to_filename(pair)
+            for timeframe, candle_type in (("4h", trading_mode), ("1h", "funding_rate")):
+                pattern = f"{stem}-{timeframe}-{candle_type}.*"
+                files = sorted(data_dir.glob(pattern))
+                if not files:
+                    data_signature.append((pattern, None))
+                    continue
+                for data_file in files:
+                    stat = data_file.stat()
+                    data_signature.append(
+                        (data_file.name, stat.st_mtime_ns, stat.st_size)
+                    )
+
+        custom = (config.get("custom_params") or {})
+        bot_id = custom.get("bot_id", config.get("bot_id", "unknown"))
+        hedge = bool(self._historical_scanner_config().get("hedge_mode"))
+        side_key = "hedge" if hedge else self._side_str
+        scanner_settings = dict(self._historical_scanner_config())
+        if hedge:
+            scanner_settings.pop("hedge_side", None)
+            scanner_settings.pop("hedge_peer_id", None)
+        cache_settings = {
+            "version": 1,
+            "bot_id": None if hedge else bot_id,
+            "hedge_group": scanner_settings.get("hedge_group") if hedge else None,
+            "side": side_key,
+            "settings": scanner_settings,
+            "timeframe": self.timeframe,
+            "timerange": str(config.get("timerange") or ""),
+            "pairs": sorted(frames),
+            "data": data_signature,
+        }
+        cache_key = hashlib.sha256(
+            json.dumps(cache_settings, sort_keys=True, default=str).encode("utf-8")
+        ).hexdigest()[:24]
+        cache_path = user_data_dir / "backtest_results" / "historical_scanner" / f"{cache_key}.jsonl"
+        self._historical_snapshot_cache_path = cache_path
+        try:
+            self._historical_snapshot_cache = load_snapshot_cache(cache_path)
+        except OSError as exc:
+            logger.warning(f"[HistoricalScanner] 快照缓存读取失败，将重新计算: {exc}")
+            self._historical_snapshot_cache_path = None
+
+    def _historical_funding(self) -> tuple[dict, int]:
+        if self._historical_funding_frames is None:
+            exchange = getattr(self.dp, "exchange", None)
+            try:
+                timeframe = exchange.get_option("funding_fee_timeframe") if exchange else "8h"
+                seconds = int(pd.Timedelta(timeframe).total_seconds())
+            except (TypeError, ValueError):
+                timeframe, seconds = "8h", 8 * 60 * 60
+            frames = {}
+            if str((self.config or {}).get("trading_mode", "futures")).lower() == "futures":
+                for pair in self.dp.current_whitelist():
+                    try:
+                        frame = self.dp.historic_ohlcv(
+                            pair=pair,
+                            timeframe=timeframe,
+                            candle_type="funding_rate",
+                        )
+                        if frame is not None and not frame.empty:
+                            frames[pair] = frame
+                    except Exception as exc:
+                        logger.debug(f"[HistoricalScanner] funding history unavailable for {pair}: {exc}")
+            self._historical_funding_frames = (frames, seconds)
+        return self._historical_funding_frames
+
+    def _update_historical_universe(self, current_time: datetime) -> None:
+        volume_top_n, mcap_top_n, hedge = self._historical_universe_settings()
+        if mcap_top_n > 0:
+            raise OperationalException(
+                "Strict scanner backtests require historical market-cap data; "
+                "set scanner_mcap_top_n=0. Current market-cap ranks are never substituted."
+            )
+        now = pd.Timestamp(current_time)
+        now = now.tz_localize("UTC") if now.tzinfo is None else now.tz_convert("UTC")
+        interval = max(0.0, float(self._dynamic_whitelist_interval_hours()))
+        last = self._historical_universe_last_scan
+        close_refresh_due = (
+            self._historical_universe_pending_at is not None
+            and now >= self._historical_universe_pending_at
+        )
+        periodic_due = (
+            last is None
+            or (interval > 0 and (now - last).total_seconds() >= interval * 3600)
+        )
+        if not close_refresh_due and not periodic_due:
+            return
+
+        frames = self._historical_frames()
+        snapshot_timestamp = now.isoformat()
+        if snapshot_timestamp in self._historical_snapshot_cache:
+            self._historical_universe_whitelist = set(
+                self._historical_snapshot_cache[snapshot_timestamp]
+            )
+            self._historical_universe_last_scan = now
+            self._historical_universe_pending_at = None
+            return
+
+        target = self._historical_target_count()
+        direction = "SHORT" if self._is_short else "LONG"
+        funding_frames, funding_seconds = self._historical_funding()
+        selected = select_historical_candidates(
+            frames,
+            now,
+            volume_top_n=volume_top_n,
+            target_count=target,
+            direction=direction,
+            hedge=hedge,
+            funding_rates=historical_funding_rates(
+                funding_frames, now, funding_seconds
+            ),
+        )
+        self._historical_universe_whitelist = set(selected)
+        self._historical_snapshot_cache[snapshot_timestamp] = selected
+        if self._historical_snapshot_cache_path is not None:
+            try:
+                append_snapshot(
+                    self._historical_snapshot_cache_path,
+                    snapshot_timestamp,
+                    selected,
+                )
+            except OSError as exc:
+                logger.warning(f"[HistoricalScanner] 快照缓存写入失败: {exc}")
+        self._historical_universe_last_scan = now
+        self._historical_universe_pending_at = None
+        logger.info(
+            f"[HistoricalScanner] snapshot={now.isoformat()} "
+            f"selected={len(self._historical_universe_whitelist)}"
+        )
+
+    def _schedule_historical_whitelist_refresh(self, current_time) -> None:
+        if not self._historical_scanner_enabled() or current_time is None:
+            return
+        timestamp = pd.Timestamp(current_time)
+        timestamp = timestamp.tz_localize("UTC") if timestamp.tzinfo is None else timestamp.tz_convert("UTC")
+        self._historical_universe_pending_at = timestamp + pd.Timedelta(
+            seconds=self._timeframe_seconds()
+        )
+
+    def _timeframe_seconds(self) -> int:
+        try:
+            return int(pd.Timedelta(self.timeframe).total_seconds())
+        except (TypeError, ValueError):
+            return 60
+
+    def _historical_pair_allowed(self, pair: str, current_time) -> bool:
+        try:
+            if list(Trade.get_trades_proxy(pair=pair, is_open=True)):
+                return True
+        except Exception:
+            pass
+        if self._historical_universe_whitelist is None:
+            self._update_historical_universe(current_time)
+        return pair in (self._historical_universe_whitelist or set())
 
     def _whitelist_last_scan_ts(self) -> float:
         """最近一次白名单扫描/生效的时间戳（KV 持久化，进程重启后仍可用作计时基准）"""
@@ -616,11 +909,18 @@ class DcaTpBotBase(IStrategy):
     def _dynamic_whitelist_enabled(self) -> bool:
         """是否启用「平仓后多因子扫描换币」。
         GridBotBase 会覆盖并额外检查 grid.dynamic_whitelist。"""
+        if self._is_backtesting():
+            return False
         ps = self._pair_switch_cfg()
         return (
             self._pair_switch_mode() == "scanner"
             and bool(ps.get("dynamic_whitelist", False))
         )
+
+    def _whitelist_refresh_on_close_enabled(self) -> bool:
+        if self._is_backtesting():
+            return self._historical_scanner_enabled()
+        return self._dynamic_whitelist_enabled()
 
     def _dynamic_whitelist_interval_hours(self) -> float:
         """定时刷新白名单间隔（小时）。<=0 表示关闭定时刷新（仅平仓触发），缺省 4h。
@@ -761,11 +1061,14 @@ class DcaTpBotBase(IStrategy):
         except Exception as e:
             logger.warning(f"{PAIR_SWITCH_TAG} 处理待扫描队列异常: {e}")
 
-    def _trigger_dynamic_whitelist_scan(self, trade):
+    def _trigger_dynamic_whitelist_scan(self, trade, current_time=None):
         """
         动态白名单模式：平仓后先上锁阻止开仓，再触发扫描 -> 写配置 -> 生效 -> 解锁
         """
         try:
+            if self._is_backtesting():
+                self._schedule_historical_whitelist_refresh(current_time)
+                return
             if self._hedge_group():
                 logger.info(
                     f"{PAIR_SWITCH_TAG} 对冲模式仅由 combo_tp 事件触发换币扫描，忽略普通平仓"
@@ -1102,13 +1405,13 @@ class DcaTpBotBase(IStrategy):
         if (
             record_base_marker
             and order.ft_order_side == self._exit_order_side
-            and self._dynamic_whitelist_enabled()
+            and self._whitelist_refresh_on_close_enabled()
         ):
             try:
                 remaining_qty = abs(float(getattr(trade, "amount", 0) or 0))
                 trade_open = bool(getattr(trade, "is_open", True))
                 if (not trade_open) or remaining_qty <= 1e-8:
-                    self._trigger_dynamic_whitelist_scan(trade)
+                    self._trigger_dynamic_whitelist_scan(trade, current_time=current_time)
             except Exception as e:
                 logger.warning(f"[{pair}] 动态白名单 flat 检测失败: {e}")
 
@@ -1358,16 +1661,19 @@ class DcaTpBotBase(IStrategy):
 
     def confirm_trade_entry(self, pair, order_type, amount, rate, time_in_force,
                             current_time, entry_tag, side, **kwargs):
+        if self._is_backtesting() and self._historical_scanner_enabled():
+            if not self._historical_pair_allowed(pair, current_time):
+                return False
 
         # ★ 门禁 1：动态白名单扫描/生效期间，或对冲联合止盈挂起期间，禁止新开仓
-        if self._dynamic_whitelist_enabled() and (
+        if not self._is_backtesting() and self._dynamic_whitelist_enabled() and (
             self._is_whitelist_scanning() or self._is_hedge_switch_pending()
         ):
             logger.info(f"[{pair}] 动态白名单扫描/生效中或对冲换币挂起，暂缓新开仓")
             return False
 
         # ★ 门禁 2：开仓前校验交易对是否在最新有效白名单内
-        if self._dynamic_whitelist_enabled() and not self._is_pair_in_whitelist(pair):
+        if not self._is_backtesting() and self._dynamic_whitelist_enabled() and not self._is_pair_in_whitelist(pair):
             logger.info(
                 f"[{pair}] 不在当前有效白名单 {self._get_effective_whitelist()} 中，拒绝开仓"
             )

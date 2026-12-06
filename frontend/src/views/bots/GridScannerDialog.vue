@@ -7,18 +7,19 @@
           <div class="field">
             <span class="field-label">24h成交量 TopN</span>
             <el-input-number
-              v-model="filters.volumeTopN" :min="50" :max="2000"
+              v-model="filters.volumeTopN" :min="0" :max="2000"
               size="small" controls-position="right" class="num-input"
             />
           </div>
           <div class="field">
             <span class="field-label">市值 TopN</span>
             <el-input-number
-              v-model="filters.mcapTopN" :min="50" :max="2000"
+              v-model="filters.mcapTopN" :min="0" :max="2000"
               size="small" controls-position="right" class="num-input"
             />
           </div>
         </div>
+        <div class="filter-hint">市值 TopN 设为 0 可关闭市值过滤；严格历史回测仅支持该模式。</div>
       </div>
 
       <div class="control-block">
@@ -141,14 +142,16 @@ const loadFilters = () => {
     const raw = localStorage.getItem(FILTER_STORAGE_KEY)
     if (raw) Object.assign(f, JSON.parse(raw))
   } catch (e) { /* ignore */ }
-  f.volumeTopN = Math.min(2000, Math.max(50, Number(f.volumeTopN) || 200))
-  f.mcapTopN = Math.min(2000, Math.max(50, Number(f.mcapTopN) || 200))
+  f.volumeTopN = Math.min(2000, Math.max(0, Number(f.volumeTopN) || 0))
+  f.mcapTopN = Math.min(2000, Math.max(0, Number(f.mcapTopN) || 0))
   return f
 }
 
+const filters = ref(loadFilters())
+
 const saveFilters = () => {
   try {
-    localStorage.setItem(FILTER_STORAGE_KEY, JSON.stringify(filters))
+    localStorage.setItem(FILTER_STORAGE_KEY, JSON.stringify(filters.value))
   } catch (e) { /* ignore */ }
 }
 const emit = defineEmits(['confirm'])
@@ -159,6 +162,8 @@ const visible = defineModel({ type: Boolean, default: false })
 const props = defineProps({
   initialLong: { type: Number, default: 0 },
   initialShort: { type: Number, default: 0 },
+  initialVolumeTopN: { type: Number, default: 200 },
+  initialMcapTopN: { type: Number, default: 200 },
 })
 
 const longCount = ref(props.initialLong || 0)
@@ -172,10 +177,17 @@ watch(
     shortCount.value = s || 0
   }
 )
+watch(
+  () => [props.initialVolumeTopN, props.initialMcapTopN],
+  ([volumeTopN, mcapTopN]) => {
+    filters.value.volumeTopN = Math.min(2000, Math.max(0, Number(volumeTopN) || 0))
+    filters.value.mcapTopN = Math.min(2000, Math.max(0, Number(mcapTopN) || 0))
+  },
+  { immediate: true }
+)
 const loading = ref(false)
 const results = ref([])
 const selectedRows = ref([])
-const filters = ref(loadFilters())
 
 const startScan = async () => {
   if (longCount.value + shortCount.value === 0) {
@@ -218,10 +230,12 @@ const handleSelectionChange = (val) => {
 }
 
 const confirm = () => {
-  emit('confirm', selectedRows.value, {
-    long: longCount.value,
-    short: shortCount.value,
-  })
+  emit(
+    'confirm',
+    selectedRows.value,
+    { long: longCount.value, short: shortCount.value },
+    { ...filters.value }
+  )
   onClose()
 }
 
@@ -248,6 +262,11 @@ const onClose = () => {
   color: var(--el-text-color-secondary);
   margin-bottom: 8px;
   letter-spacing: 0.5px;
+}
+.filter-hint {
+  margin-top: 6px;
+  color: var(--el-text-color-secondary);
+  font-size: 12px;
 }
 .fields {
   display: flex;

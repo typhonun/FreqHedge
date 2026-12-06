@@ -952,11 +952,15 @@
       v-model="scannerVisible"
       :initial-long="scannerTargets.long"
       :initial-short="scannerTargets.short"
+      :initial-volume-top-n="scannerFilters.volumeTopN"
+      :initial-mcap-top-n="scannerFilters.mcapTopN"
       @confirm="handleScannerConfirm"
     />
 
     <HedgeScannerDialog
       v-model="hedgeScannerVisible"
+      :initial-volume-top-n="scannerFilters.volumeTopN"
+      :initial-mcap-top-n="scannerFilters.mcapTopN"
       @confirm="handleHedgeConfirm"
     />
   </div>
@@ -1026,6 +1030,16 @@ const scannerTargets = ref({ long: 0, short: 0 })
 const cachedScannerPairs = ref([])
 const cachedHedgePairs = ref([])
 const manualPairs = ref([])
+
+const scannerFilters = computed(() => {
+  const config = strategyType.value === 'grid'
+    ? (strategyConfig.grid || {})
+    : (strategyConfig.pair_switch || {})
+  return {
+    volumeTopN: Math.min(2000, Math.max(0, Number(config.scanner_volume_top_n ?? 200))),
+    mcapTopN: Math.min(2000, Math.max(0, Number(config.scanner_mcap_top_n ?? 200))),
+  }
+})
 
 const DRY_RUN_VALUE = '__dry_run__'
 
@@ -1884,6 +1898,7 @@ const buildPayload = () => {
 
   if (isGridScanner) {
     if (strategyConfig.grid) {
+      strategyConfig.grid.scanner_enabled = true
       if (botBaseInfo.value.pair.length === 0) {
         strategyConfig.grid.dynamic_whitelist = true
         if (!(Number(strategyConfig.grid.dynamic_whitelist_interval_hours) > 0)) {
@@ -1900,6 +1915,7 @@ const buildPayload = () => {
     }
   } else if (strategyConfig.grid) {
     // ★ 手动网格模式下，清掉 smart_range_mode，避免误判
+    strategyConfig.grid.scanner_enabled = false
     delete strategyConfig.grid.smart_range_mode
     // ★ 手动模式不支持单币止盈（与机器人风控止盈重复），强制关闭；
     //   手动模式单币运行，也不需要全部持仓占用率限制
@@ -2689,17 +2705,21 @@ watch(pairSelectMode, (mode, oldMode) => {
   }
 })
 
-const handleScannerConfirm = (selected, targets = {}) => {
+const handleScannerConfirm = (selected, targets = {}, filters = {}) => {
   const newPairs = selected.map(s => ({ name: s.symbol, direction: s.direction }))
 
   // ★ 持久化多因子目标数量：grid 存 grid.*，DCA 存 pair_switch.*，随策略配置落库
   const tLong = Number(targets.long) || 0
   const tShort = Number(targets.short) || 0
   scannerTargets.value = { long: tLong, short: tShort }
+  const volumeTopN = Math.min(2000, Math.max(0, Number(filters.volumeTopN ?? scannerFilters.value.volumeTopN)))
+  const mcapTopN = Math.min(2000, Math.max(0, Number(filters.mcapTopN ?? scannerFilters.value.mcapTopN)))
   if (strategyType.value === 'grid') {
     if (strategyConfig.grid) {
       strategyConfig.grid.scanner_target_long = tLong
       strategyConfig.grid.scanner_target_short = tShort
+      strategyConfig.grid.scanner_volume_top_n = volumeTopN
+      strategyConfig.grid.scanner_mcap_top_n = mcapTopN
     }
   } else {
     if (!strategyConfig.pair_switch || typeof strategyConfig.pair_switch !== 'object') {
@@ -2707,6 +2727,8 @@ const handleScannerConfirm = (selected, targets = {}) => {
     }
     strategyConfig.pair_switch.scanner_target_long = tLong
     strategyConfig.pair_switch.scanner_target_short = tShort
+    strategyConfig.pair_switch.scanner_volume_top_n = volumeTopN
+    strategyConfig.pair_switch.scanner_mcap_top_n = mcapTopN
   }
   if (pairSelectMode.value !== 'scanner') {
     if (Array.isArray(botBaseInfo.value.pair)) {
@@ -2734,7 +2756,7 @@ const handleScannerConfirm = (selected, targets = {}) => {
   scannerVisible.value = false
 }
 
-const handleHedgeConfirm = (rows) => {
+const handleHedgeConfirm = (rows, filters = {}) => {
   const row = Array.isArray(rows) ? rows[0] : rows
   if (!row) return
   const symbol = row.symbol || row.name
@@ -2742,6 +2764,14 @@ const handleHedgeConfirm = (rows) => {
 
   const newPairs = [{ name: symbol, direction: 'HEDGE' }]
   cachedHedgePairs.value = JSON.parse(JSON.stringify(newPairs))
+  if (strategyConfig.grid) {
+    strategyConfig.grid.scanner_volume_top_n = Math.min(
+      2000, Math.max(0, Number(filters.volumeTopN ?? scannerFilters.value.volumeTopN))
+    )
+    strategyConfig.grid.scanner_mcap_top_n = Math.min(
+      2000, Math.max(0, Number(filters.mcapTopN ?? scannerFilters.value.mcapTopN))
+    )
+  }
 
   if (pairSelectMode.value !== 'hedge') {
     if (Array.isArray(botBaseInfo.value.pair)) {
@@ -2913,6 +2943,9 @@ const handleBacktest = async () => {
 
   const [startStr, endStr] = backtestRange.value
   const timerange = `${startStr}-${endStr}`
+  const side = strategyType.value === 'grid'
+    ? (currentStrategy.value.grid?.hedge_side || (botBaseInfo.value.direction === 'short' ? 'short' : 'long'))
+    : botBaseInfo.value.direction
 
   saveRange(botId.value, backtestRange.value)
 
@@ -2924,7 +2957,7 @@ const handleBacktest = async () => {
 
   try {
     const res = await startBacktest(botId.value, {
-      side: botBaseInfo.value.direction,
+      side,
       timeframe: currentStrategy.value.timeframe || '30m',
       timerange,
       auto_download: false,
@@ -2980,6 +3013,9 @@ const handleDownloadData = async () => {
 
   const [startStr, endStr] = backtestRange.value
   const timerange = `${startStr}-${endStr}`
+  const side = strategyType.value === 'grid'
+    ? (currentStrategy.value.grid?.hedge_side || (botBaseInfo.value.direction === 'short' ? 'short' : 'long'))
+    : botBaseInfo.value.direction
 
   saveRange(botId.value, backtestRange.value)
 
@@ -2990,7 +3026,7 @@ const handleDownloadData = async () => {
 
   try {
     const res = await startDownload(botId.value, {
-      side: botBaseInfo.value.direction,
+      side,
       timeframe: currentStrategy.value.timeframe || '30m',
       timerange,
     })

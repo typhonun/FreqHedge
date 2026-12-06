@@ -695,11 +695,27 @@ async def dynamic_whitelist_scan(bot_id: int, payload: DynamicWhitelistRequest):
 
         # 3) 扫描候选（目标模式取满 cap 个，否则只取最优 1 个；对冲走对冲评分榜）
         scanner = GridScanner()
+        filter_config = grid_config if is_hedge_grid else (
+            ((bot.get(f"{side}Config") or {}).get("pair_switch") or {})
+            if isinstance(bot.get(f"{side}Config"), dict)
+            else {}
+        )
+        try:
+            volume_top_n = int(filter_config.get("scanner_volume_top_n", 200))
+            mcap_max_rank = int(filter_config.get("scanner_mcap_top_n", 200))
+        except (TypeError, ValueError):
+            ConfigManager.set_bot_kv(lock_key, {"scanning": False, "updated_at": _time.time()})
+            raise HTTPException(400, "扫描器 TopN 配置必须是整数")
+        if not (0 <= volume_top_n <= 2000 and 0 <= mcap_max_rank <= 2000):
+            ConfigManager.set_bot_kv(lock_key, {"scanning": False, "updated_at": _time.time()})
+            raise HTTPException(400, "扫描器 TopN 配置范围为 0 至 2000")
         if is_hedge_grid:
             candidates = await asyncio.to_thread(
                 scanner.select_hedge_pairs,
                 whitelist_cap,
                 payload.exclude_pairs,
+                top_n=volume_top_n,
+                mcap_max_rank=mcap_max_rank,
             )
         else:
             candidates = await asyncio.to_thread(
@@ -707,6 +723,8 @@ async def dynamic_whitelist_scan(bot_id: int, payload: DynamicWhitelistRequest):
                 payload.direction.upper(),
                 whitelist_cap if target_count > 0 else 1,
                 payload.exclude_pairs,
+                top_n=volume_top_n,
+                mcap_max_rank=mcap_max_rank,
             )
         if not candidates:
             ConfigManager.set_bot_kv(lock_key, {"scanning": False, "updated_at": _time.time()})

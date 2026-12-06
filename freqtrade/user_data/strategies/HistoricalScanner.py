@@ -1,0 +1,317 @@
+"""Causal scanner selection helpers for backtests."""
+
+from __future__ import annotations
+
+import json
+from pathlib import Path
+
+import numpy as np
+import pandas as pd
+
+
+SCAN_TIMEFRAME_SECONDS = 4 * 60 * 60
+SCAN_CANDLES = 90
+VOLUME_CANDLES = 6
+
+
+def load_snapshot_cache(path: Path) -> dict[str, list[str]]:
+    snapshots = {}
+    if not path.exists():
+        return snapshots
+    with path.open("r", encoding="utf-8") as cache_file:
+        for line in cache_file:
+            try:
+                record = json.loads(line)
+            except json.JSONDecodeError:
+                continue
+            timestamp = record.get("timestamp") if isinstance(record, dict) else None
+            pairs = record.get("pairs") if isinstance(record, dict) else None
+            if isinstance(timestamp, str) and isinstance(pairs, list):
+                snapshots[timestamp] = [str(pair) for pair in pairs if isinstance(pair, str)]
+    return snapshots
+
+
+def append_snapshot(path: Path, timestamp: str, pairs: list[str]) -> None:
+    path.parent.mkdir(parents=True, exist_ok=True)
+    with path.open("a", encoding="utf-8") as cache_file:
+        cache_file.write(
+            json.dumps(
+                {"timestamp": timestamp, "pairs": pairs},
+                separators=(",", ":"),
+            ) + "\n"
+        )
+
+
+def _closed_history(frame: pd.DataFrame, as_of) -> pd.DataFrame:
+    if frame is None or frame.empty or "date" not in frame:
+        return pd.DataFrame()
+    dates = frame["date"]
+    if not isinstance(dates.dtype, pd.DatetimeTZDtype):
+        dates = pd.to_datetime(dates, utc=True, errors="coerce")
+    cutoff = pd.Timestamp(as_of)
+    cutoff = cutoff.tz_localize("UTC") if cutoff.tzinfo is None else cutoff.tz_convert("UTC")
+    closed_at = dates + pd.to_timedelta(SCAN_TIMEFRAME_SECONDS, unit="s")
+    completed = frame.loc[(closed_at <= cutoff) & dates.notna()]
+    if completed.empty or closed_at.loc[completed.index].iloc[-1] < cutoff - pd.Timedelta(
+        seconds=2 * SCAN_TIMEFRAME_SECONDS
+    ):
+        return pd.DataFrame()
+    return completed.tail(SCAN_CANDLES)
+
+
+def historical_volume_ranks(frames: dict[str, pd.DataFrame], as_of) -> list[str]:
+    """Rank symbols by trailing 24h candle quote-volume estimate, never by tickers."""
+    volumes = []
+    for symbol, frame in frames.items():
+        history = _closed_history(frame, as_of)
+        if len(history) < VOLUME_CANDLES:
+            continue
+        quote_volume = (
+            pd.to_numeric(history["close"], errors="coerce")
+            * pd.to_numeric(history["volume"], errors="coerce")
+        )
+        recent_volume = quote_volume.tail(VOLUME_CANDLES).sum(min_count=VOLUME_CANDLES)
+        if pd.notna(recent_volume) and np.isfinite(float(recent_volume)):
+            volumes.append((symbol, float(recent_volume)))
+    volumes.sort(key=lambda item: (-item[1], item[0]))
+    return [symbol for symbol, _ in volumes]
+
+
+def historical_funding_rates(
+    frames: dict[str, pd.DataFrame], as_of, timeframe_seconds: int = 8 * 60 * 60
+) -> dict[str, float]:
+    """Return only funding candles whose full interval ended by the snapshot."""
+    cutoff = pd.Timestamp(as_of)
+    cutoff = cutoff.tz_localize("UTC") if cutoff.tzinfo is None else cutoff.tz_convert("UTC")
+    rates = {}
+    for symbol, frame in frames.items():
+        if frame is None or frame.empty or "date" not in frame or "close" not in frame:
+            continue
+        dates = frame["date"]
+        if not isinstance(dates.dtype, pd.DatetimeTZDtype):
+            dates = pd.to_datetime(dates, utc=True, errors="coerce")
+        closed_at = dates + pd.to_timedelta(timeframe_seconds, unit="s")
+        eligible = frame.loc[(closed_at <= cutoff) & dates.notna()]
+        if (
+            eligible.empty
+            or closed_at.loc[eligible.index].iloc[-1]
+            < cutoff - pd.to_timedelta(2 * timeframe_seconds, unit="s")
+        ):
+            continue
+        try:
+            rate = float(eligible.iloc[-1]["close"])
+            if np.isfinite(rate):
+                rates[symbol] = rate
+        except (TypeError, ValueError):
+            continue
+    return rates
+
+
+def _hurst(values: np.ndarray) -> float:
+    try:
+        lags = np.arange(2, min(20, len(values) // 2))
+        tau = np.asarray([np.std(values[lag:] - values[:-lag]) for lag in lags])
+        valid = np.isfinite(tau) & (tau > 0)
+        if valid.sum() < 2:
+            return 0.5
+        return float(np.polyfit(np.log(lags[valid]), np.log(tau[valid]), 1)[0])
+    except (ValueError, FloatingPointError, TypeError):
+        return 0.5
+
+
+def _adx(frame: pd.DataFrame, period: int = 14) -> float:
+    high, low, close = (frame["high"], frame["low"], frame["close"])
+    plus_dm = high.diff().clip(lower=0)
+    minus_dm = -low.diff().clip(upper=0)
+    tr = pd.concat(
+        [high - low, (high - close.shift()).abs(), (low - close.shift()).abs()],
+        axis=1,
+    ).max(axis=1)
+    atr = tr.rolling(period).mean()
+    plus_di = 100 * plus_dm.ewm(alpha=1 / period).mean() / atr
+    minus_di = 100 * minus_dm.ewm(alpha=1 / period).mean() / atr
+    denominator = plus_di + minus_di
+    dx = (100 * (plus_di - minus_di).abs() / denominator.replace(0, np.nan)).fillna(0)
+    value = dx.rolling(period).mean().iloc[-1]
+    return float(value) if pd.notna(value) else 50.0
+
+
+def _regime(frame: pd.DataFrame, adx: float) -> tuple[str, float]:
+    close = frame["close"]
+    fast = close.ewm(span=20, adjust=False).mean()
+    slow = close.ewm(span=50, adjust=False).mean()
+    lookback = min(10, len(slow) - 1)
+    slope = (slow.iloc[-1] / slow.iloc[-1 - lookback] - 1) * 100
+    price_vs_slow = (close.iloc[-1] / slow.iloc[-1] - 1) * 100
+    price_vs_fast = (close.iloc[-1] / fast.iloc[-1] - 1) * 100
+
+    last_30 = frame.tail(30)
+    high_30 = float(last_30["high"].max())
+    low_30 = float(last_30["low"].min())
+    current = float(close.iloc[-1])
+    drawdown = (high_30 - current) / high_30 * 100 if high_30 > 0 else 100
+    rebound = (current - low_30) / low_30 * 100 if low_30 > 0 else 100
+    segment = close.tail(31)
+    path = float(segment.diff().abs().sum())
+    efficiency = abs(float(segment.iloc[-1]) - float(segment.iloc[0])) / path if path else 0
+
+    if efficiency < 0.25 or not ((adx >= 22) or (abs(slope) >= 0.8)):
+        return "range", float(slope)
+    if fast.iloc[-1] > slow.iloc[-1] and slope >= 0.6 and price_vs_slow > 0 and drawdown <= 6 and price_vs_fast > -2:
+        return "up", float(slope)
+    if fast.iloc[-1] < slow.iloc[-1] and slope <= -0.6 and price_vs_slow < 0 and rebound <= 6 and price_vs_fast < 2:
+        return "down", float(slope)
+    return "range", float(slope)
+
+
+def _analyze(frame: pd.DataFrame) -> dict | None:
+    if len(frame) < 50:
+        return None
+    data = frame.tail(SCAN_CANDLES)
+    close = data["close"].astype(float)
+    high = data["high"].astype(float)
+    low = data["low"].astype(float)
+    tr = pd.concat([high - low, (high - close.shift()).abs(), (low - close.shift()).abs()], axis=1).max(axis=1)
+    atr = tr.rolling(14).mean().iloc[-1]
+    price = float(close.iloc[-1])
+    if price <= 0 or pd.isna(atr):
+        return None
+    atr_pct = float(atr / price * 100)
+    hurst = _hurst(close.to_numpy())
+    adx = _adx(data)
+    if atr_pct < 3 or hurst > 0.65:
+        return None
+
+    std = float(close.std(ddof=0))
+    z_score = (price - float(close.mean())) / std if std else 0.0
+    rsi_delta = close.diff()
+    gain = rsi_delta.clip(lower=0).rolling(14).mean().iloc[-1]
+    loss = (-rsi_delta.clip(upper=0)).rolling(14).mean().iloc[-1]
+    rsi = 100 - 100 / (1 + gain / loss) if loss and pd.notna(loss) else 50.0
+    regime, slope = _regime(data, adx)
+
+    recent = data.tail(24)
+    high_range = float(recent["high"].max())
+    low_range = float(recent["low"].min())
+    range_pos = (price - low_range) / (high_range - low_range) if high_range > low_range else 0.5
+    extreme = data.tail(6)
+    bar_range = ((extreme["high"] - extreme["low"]) / extreme["close"] * 100).max()
+    bar_return = extreme["close"].pct_change().abs().max() * 100
+    cumulative = abs(float(extreme["close"].iloc[-1]) / float(extreme["close"].iloc[0]) - 1) * 100
+    base_score = min(30, atr_pct * 3) + max(0, 0.5 - hurst) * 80 + max(0, 25 - adx) * 1.5
+    return {
+        "atr_pct": atr_pct,
+        "hurst": hurst,
+        "adx": adx,
+        "z_score": z_score,
+        "rsi": float(rsi),
+        "regime": regime,
+        "ema_slope_pct": slope,
+        "range_pos": float(np.clip(range_pos, 0, 1)),
+        "bar_range_pct": float(bar_range or 0),
+        "bar_ret_pct": float(bar_return or 0),
+        "cum_ret_pct": float(cumulative or 0),
+        "base_score": float(base_score),
+    }
+
+
+def _extreme_penalty(candidate: dict) -> float | None:
+    bar_range = candidate["bar_range_pct"]
+    bar_return = candidate["bar_ret_pct"]
+    cumulative = candidate["cum_ret_pct"]
+    if bar_range >= 12 or bar_return >= 10 or cumulative >= 25:
+        return None
+    return (10 if bar_range >= 8 or bar_return >= 6 else 0) + (10 if cumulative >= 12 else 0)
+
+
+def _factor_score(candidate: dict, direction: str) -> float | None:
+    score = candidate["base_score"]
+    if (candidate["regime"] == "up" and direction == "LONG") or (
+        candidate["regime"] == "down" and direction == "SHORT"
+    ):
+        score += 20 + min(15, max(0, candidate["adx"] - 20) * 0.75)
+    position = candidate["range_pos"]
+    if direction == "LONG":
+        score += 15 if position <= 0.35 else 5 if position <= 0.55 else -15 if position > 0.70 else 0
+    else:
+        score += 15 if position >= 0.65 else 5 if position >= 0.45 else -15 if position < 0.30 else 0
+    funding = candidate.get("funding_rate")
+    if funding is not None:
+        adverse = funding if direction == "LONG" else -funding
+        if adverse >= 0.001:
+            return None
+        if adverse > 0.0002:
+            score -= min(30, (adverse - 0.0002) / 0.0008 * 30)
+    penalty = _extreme_penalty(candidate)
+    return None if penalty is None else score - penalty
+
+
+def _select_factor_candidates(pool: list[dict], count: int, direction: str) -> list[str]:
+    regimes = ("up", "range") if direction == "LONG" else ("down", "range")
+    ranked = []
+    for item in pool:
+        if item["regime"] not in regimes:
+            continue
+        if direction == "LONG" and item["z_score"] > 1.5:
+            continue
+        if direction == "SHORT" and item["z_score"] < -1.5:
+            continue
+        if direction == "LONG" and item["range_pos"] > 0.80:
+            continue
+        if direction == "SHORT" and item["range_pos"] < 0.20:
+            continue
+        score = _factor_score(item, direction)
+        if score is not None and score >= 35:
+            ranked.append((item["symbol"], score))
+    ranked.sort(key=lambda item: (-item[1], item[0]))
+    return [symbol for symbol, _ in ranked[:max(0, count)]]
+
+
+def _hedge_score(candidate: dict) -> float | None:
+    adx = candidate["adx"]
+    if adx >= 40:
+        return None
+    score = min(40, candidate["atr_pct"] * 4)
+    score += max(0, 30 - adx) * 1.5
+    if adx < 20:
+        score += 15
+    score += max(0, 1.5 - abs(candidate["ema_slope_pct"])) * 15
+    score += 20 if candidate["regime"] == "range" else -15
+    score += max(0, 0.60 - candidate["hurst"]) * 60
+    penalty = _extreme_penalty(candidate)
+    return None if penalty is None else score - penalty
+
+
+def select_historical_candidates(
+    frames: dict[str, pd.DataFrame],
+    as_of,
+    volume_top_n: int,
+    target_count: int,
+    direction: str,
+    hedge: bool = False,
+    funding_rates: dict[str, float] | None = None,
+) -> list[str]:
+    """Apply historical volume TopN then scanner factor scoring using closed 4h bars."""
+    ranked_symbols = historical_volume_ranks(frames, as_of)
+    if volume_top_n > 0:
+        ranked_symbols = ranked_symbols[:volume_top_n]
+
+    pool = []
+    for symbol in ranked_symbols:
+        history = _closed_history(frames[symbol], as_of)
+        candidate = _analyze(history)
+        if candidate is None:
+            continue
+        candidate["symbol"] = symbol
+        candidate["funding_rate"] = (funding_rates or {}).get(symbol)
+        pool.append(candidate)
+
+    if hedge:
+        ranked = []
+        for candidate in pool:
+            score = _hedge_score(candidate)
+            if score is not None:
+                ranked.append((candidate["symbol"], score))
+        ranked.sort(key=lambda item: (-item[1], item[0]))
+        return [symbol for symbol, _ in ranked[:max(0, target_count)]]
+    return _select_factor_candidates(pool, target_count, direction.upper())

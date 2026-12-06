@@ -11,7 +11,7 @@ import zipfile
 import pandas as pd
 from pathlib import Path
 from typing import Optional
-from datetime import datetime
+from datetime import datetime, timedelta
 from fastapi import APIRouter, HTTPException
 from pydantic import BaseModel
 from app.services.config_service import ConfigService
@@ -70,9 +70,11 @@ def _pair_to_filename(pair: str) -> str:
 
 
 def _get_local_range(pair: str, timeframe: str,
-                     data_dir: Path) -> Optional[tuple]:
+                     data_dir: Path,
+                     candle_type: Optional[str] = None) -> Optional[tuple]:
     stem = _pair_to_filename(pair)
-    fname = f"{stem}-{timeframe}-{data_dir.name}.feather"
+    suffix = candle_type or data_dir.name
+    fname = f"{stem}-{timeframe}-{suffix}.feather"
     fpath = data_dir / fname
 
     if not fpath.exists():
@@ -152,13 +154,15 @@ def _check_local_data(pairs: list,
                       timeframes: list,
                       timerange: str,
                       exchange_name: str = "binance",
-                      trading_mode: str = "futures") -> dict:
+                      trading_mode: str = "futures",
+                      include_funding: bool = False) -> dict:
     key = (
         ",".join(sorted(pairs)),
         ",".join(sorted(timeframes)),
         timerange,
         exchange_name,
         trading_mode,
+        include_funding,
     )
     now = time.time()
     if key in _check_cache and now - _check_cache[key][0] < 5:
@@ -214,6 +218,26 @@ def _check_local_data(pairs: list,
                 "local": local, "covered": covered,
             })
 
+        if include_funding and trading_mode == "futures":
+            funding_tf = "1h"
+            local = _get_local_range(pair, funding_tf, data_dir, "funding_rate")
+            tolerance = max(_tf_to_seconds(funding_tf), 3600)
+            covered = bool(
+                local is not None
+                and req_start >= local[0] - tolerance
+                and req_end <= local[1] + tolerance
+            )
+            if not covered:
+                all_covered = False
+                missing_ranges.add(timerange)
+            details.append({
+                "pair": pair,
+                "tf": funding_tf,
+                "local": local,
+                "covered": covered,
+                "candle_type": "funding_rate",
+            })
+
     result = {
         "all_covered": all_covered,
         "details": details,
@@ -221,6 +245,23 @@ def _check_local_data(pairs: list,
     }
     _check_cache[key] = (now, result)
     return result
+
+
+def _local_data_gap_flags(local_check: dict, timerange: str) -> tuple[bool, bool]:
+    target = _timerange_to_ts(timerange)
+    if target is None:
+        return True, True
+    req_start, req_end = target
+    missing_start = missing_end = False
+    for detail in local_check.get("details", []):
+        local = detail.get("local")
+        tolerance = max(_tf_to_seconds(detail.get("tf", "")), 3600)
+        if local is None:
+            missing_start = missing_end = True
+            continue
+        missing_start |= req_start < local[0] - tolerance
+        missing_end |= req_end > local[1] + tolerance
+    return missing_start, missing_end
 
 
 def _resolve_freqtrade_exe() -> str:
@@ -283,6 +324,190 @@ def _get_htf_timeframes(bot: dict, side: str = "long") -> list:
     return ["4h"]
 
 
+def _resolve_backtest_side(bot: dict, requested_side: str) -> str:
+    if requested_side in ("long", "short"):
+        return requested_side
+    if requested_side != "both":
+        raise HTTPException(400, "side 必须为 long 或 short")
+    if (bot.get("strategyType") or "dca") != "grid":
+        raise HTTPException(400, "回测每次只能选择一个方向")
+
+    grid_config = bot.get("gridConfig") or {}
+    if isinstance(grid_config, str):
+        try:
+            grid_config = json.loads(grid_config)
+        except json.JSONDecodeError:
+            grid_config = {}
+    grid = grid_config.get("grid", {}) if isinstance(grid_config, dict) else {}
+    hedge_side = grid.get("hedge_side") if isinstance(grid, dict) else None
+    if hedge_side in ("long", "short"):
+        return hedge_side
+    if bool(bot.get("enableLong")):
+        return "long"
+    if bool(bot.get("enableShort")):
+        return "short"
+    raise HTTPException(400, "机器人未启用可回测的方向")
+
+
+def _scanner_config(bot: dict, side: str | None = None) -> dict | None:
+    """Return the persisted scanner settings for this bot/side, if scanner mode is active."""
+    strategy_type = bot.get("strategyType") or "dca"
+    if strategy_type == "grid":
+        config = bot.get("gridConfig") or {}
+        if isinstance(config, str):
+            try:
+                config = json.loads(config)
+            except json.JSONDecodeError:
+                return None
+        grid = config.get("grid", {}) if isinstance(config, dict) else {}
+        if not isinstance(grid, dict):
+            return None
+        try:
+            lower = float(grid.get("lower_price", 0) or 0)
+            upper = float(grid.get("upper_price", 0) or 0)
+        except (TypeError, ValueError):
+            lower = upper = 0
+        has_scanner_bounds = (
+            grid.get("smart_range_mode") and (lower <= 0 or upper <= 0)
+        )
+        scanner_enabled = (
+            bool(grid.get("scanner_enabled"))
+            if "scanner_enabled" in grid
+            else bool(has_scanner_bounds)
+        )
+        if scanner_enabled or grid.get("dynamic_whitelist") or grid.get("hedge_mode"):
+            return grid
+        return None
+
+    sides = [side] if side in ("long", "short") else ["long", "short"]
+    for selected_side in sides:
+        config = bot.get(f"{selected_side}Config") or {}
+        if isinstance(config, str):
+            try:
+                config = json.loads(config)
+            except json.JSONDecodeError:
+                continue
+        pair_switch = config.get("pair_switch", {}) if isinstance(config, dict) else {}
+        if isinstance(pair_switch, dict) and str(pair_switch.get("mode", "")).lower() == "scanner":
+            return pair_switch
+    return None
+
+
+def _scanner_filter_settings(bot: dict, side: str | None = None) -> dict | None:
+    config = _scanner_config(bot, side)
+    if config is None:
+        return None
+    try:
+        volume_top_n = int(config.get("scanner_volume_top_n", 200))
+        mcap_top_n = int(config.get("scanner_mcap_top_n", 200))
+    except (TypeError, ValueError):
+        raise HTTPException(400, "扫描器 TopN 配置必须是整数")
+    if volume_top_n < 0 or volume_top_n > 2000 or mcap_top_n < 0 or mcap_top_n > 2000:
+        raise HTTPException(400, "扫描器 TopN 配置范围为 0 至 2000")
+    return {"volume_top_n": volume_top_n, "mcap_top_n": mcap_top_n}
+
+
+def _require_historic_market_cap_support(bot: dict, side: str) -> None:
+    settings = _scanner_filter_settings(bot, side)
+    if settings and settings["mcap_top_n"] > 0:
+        raise HTTPException(
+            400,
+            "严格回测不支持启用市值 TopN：当前未配置历史市值数据源。"
+            "请将市值 TopN 设为 0（关闭市值过滤）后再回测；不会使用当前市值排名替代历史排名。",
+        )
+
+
+_backtest_universe_cache: dict[tuple[str, str], tuple[float, list[str]]] = {}
+
+
+def _backtest_universe_pairs(bot: dict, side: str | None = None) -> list[str]:
+    """Expand scanner backtests to the exchange market list without consulting tickers."""
+    configured_pairs = [
+        item.get("name") if isinstance(item, dict) else item
+        for item in (bot.get("pair") or [])
+    ]
+    configured_pairs = [pair for pair in configured_pairs if isinstance(pair, str) and pair]
+    if _scanner_config(bot, side) is None:
+        return configured_pairs
+
+    trading_mode = str(bot.get("tradingMode") or "futures").lower()
+    cache_key = ("binance", trading_mode)
+    cached = _backtest_universe_cache.get(cache_key)
+    now = time.time()
+    if cached and now - cached[0] < 1800:
+        return sorted(set(cached[1]) | set(configured_pairs))
+
+    try:
+        import ccxt
+
+        market_type = "spot" if trading_mode == "spot" else "future"
+        exchange = ccxt.binance({
+            "enableRateLimit": True,
+            "options": {"defaultType": market_type},
+        })
+        markets = exchange.load_markets()
+    except Exception as exc:
+        raise HTTPException(
+            503,
+            f"无法准备历史扫描器候选市场列表（未读取 ticker 排名）: {exc}",
+        ) from exc
+
+    pairs = []
+    for symbol, market in (markets or {}).items():
+        if not isinstance(market, dict):
+            continue
+        if trading_mode in ("future", "futures", "contract", "swap"):
+            if market.get("linear") is True and market.get("quote") == "USDT":
+                pairs.append(symbol)
+        elif market.get("spot") is True and market.get("quote") == "USDT":
+            pairs.append(symbol)
+
+    if not pairs:
+        raise HTTPException(503, "交易所未返回可用于历史扫描回放的 USDT 市场")
+    pairs = sorted(set(pairs) | set(configured_pairs))
+    _backtest_universe_cache[cache_key] = (now, pairs)
+    return pairs
+
+
+def _grid_range_warmup_days(bot: dict, side: str | None = None) -> int:
+    scanner_warmup = 15 if _scanner_config(bot, side) else 0
+    if (bot.get("strategyType") or "dca") != "grid":
+        return scanner_warmup
+    grid_config = bot.get("gridConfig") or {}
+    if isinstance(grid_config, str):
+        try:
+            grid_config = json.loads(grid_config)
+        except json.JSONDecodeError:
+            return scanner_warmup
+    grid = grid_config.get("grid", {}) if isinstance(grid_config, dict) else {}
+    if not isinstance(grid, dict):
+        return scanner_warmup
+    mode_days = {"aggressive": 7, "moderate": 30, "conservative": 90}
+    return max(scanner_warmup, mode_days.get(str(grid.get("smart_range_mode", "")).lower(), 0))
+
+
+def _extend_timerange_start(timerange: str, days: int) -> str:
+    if days <= 0:
+        return timerange
+    start, end = _parse_timerange(timerange)
+    if not start or len(start) != 8:
+        return timerange
+    try:
+        extended_start = datetime.strptime(start, "%Y%m%d") - timedelta(days=days)
+    except ValueError:
+        return timerange
+    return f"{extended_start.strftime('%Y%m%d')}-{end}"
+
+
+def _download_timeframes(bot: dict, side: str, timeframe: str) -> list[str]:
+    timeframes = [timeframe, *_get_htf_timeframes(bot, side=side)]
+    if _grid_range_warmup_days(bot, side):
+        timeframes.append("1d")
+    if _scanner_config(bot, side):
+        timeframes.append("4h")
+    return list(dict.fromkeys(tf for tf in timeframes if tf))
+
+
 def _require_config_path(bot: dict, bot_id: int, side: str) -> Path:
     enable_long = bool(bot.get("enableLong", True))
     enable_short = bool(bot.get("enableShort", False))
@@ -296,6 +521,29 @@ def _require_config_path(bot: dict, bot_id: int, side: str) -> Path:
     if not p.exists():
         raise HTTPException(400, f"配置文件不存在: {p}")
     return p
+
+
+def _prepare_backtest_config(bot: dict, bot_id: int, side: str) -> Path:
+    """Create an isolated scanner backtest config without widening the live whitelist."""
+    ConfigService.generate_configs(bot_id, _build_config_for_backtest(bot))
+    live_config_path = _require_config_path(bot, bot_id, side)
+    if _scanner_config(bot, side) is None:
+        return live_config_path
+
+    config = ConfigService.read_json(live_config_path)
+    exchange_config = config.setdefault("exchange", {})
+    exchange_config["pair_whitelist"] = _backtest_universe_pairs(bot, side)
+    for pairlist in config.get("pairlists", []):
+        if isinstance(pairlist, dict) and pairlist.get("method") == "StaticPairList":
+            pairlist["allow_inactive"] = True
+    exchange_config["key"] = ""
+    exchange_config["secret"] = ""
+    exchange_config.pop("password", None)
+    backtest_path = live_config_path.with_name(
+        f"{live_config_path.stem}_backtest.json"
+    )
+    ConfigService.write_json(backtest_path, config)
+    return backtest_path
 
 
 class BacktestRequest(BaseModel):
@@ -316,7 +564,9 @@ def _default_timerange() -> str:
 def _run_freqtrade_download(config_path: Path,
                             timeframe: str,
                             timerange: Optional[str],
-                            extra_timeframes: Optional[list] = None) -> dict:
+                            extra_timeframes: Optional[list] = None,
+                            prepend: bool = False,
+                            trading_mode: str = "futures") -> dict:
     if not FREQTRADE_EXE:
         return {"success": False, "stdout_tail": "", "stderr_tail": "freqtrade 可执行文件未找到"}
 
@@ -330,13 +580,15 @@ def _run_freqtrade_download(config_path: Path,
         "download-data",
         "--config", str(config_path),
         "-t", *tf_set,
-        "--trading-mode", "futures",
+        "--trading-mode", trading_mode,
     ]
 
     if timerange:
         start, end = _parse_timerange(timerange)
         if start and end:
             cmd += ["--timerange", f"{start}-{end}"]
+    if prepend:
+        cmd.append("--prepend")
 
     print(f"[backtest] download cmd = {' '.join(cmd)}")
 
@@ -606,7 +858,7 @@ def _run_freqtrade_backtest(config_path: Path, strategy: str,
         "--strategy", strategy,
         "-i", timeframe,
         "--timerange", timerange,
-        "--cache", "none",
+        "--cache", "day",
         "--export", "trades",
     ]
 
@@ -905,21 +1157,21 @@ async def run_backtest(bot_id: int, req: BacktestRequest):
     bot = BotManager.get(bot_id)
     if not bot:
         raise HTTPException(404, "bot not found")
+    side = _resolve_backtest_side(bot, req.side)
+    _require_historic_market_cap_support(bot, side)
 
     print(f"[debug] bot keys = {list(bot.keys())}")
     print(
         f"[debug] exchange-related = { {k: bot[k] for k in bot if 'xchange' in k or 'api' in k.lower() or 'key' in k.lower() or 'secret' in k.lower()} }")
 
-    ConfigService.generate_configs(bot_id, _build_config_for_backtest(bot))
-
-    config_path = _require_config_path(bot, bot_id, req.side)
+    config_path = _prepare_backtest_config(bot, bot_id, side)
     print(f"[backtest] config_path = {config_path}, exists = {config_path.exists()}")
 
     cfg_dict = ConfigService.read_json(config_path)
     strategy = cfg_dict.get("strategy")
     if not strategy:
         strategy_type = bot.get("strategyType") or "dca"
-        strategy = strategy_class(strategy_type, req.side)
+        strategy = strategy_class(strategy_type, side)
     if not strategy:
         raise HTTPException(400, f"无法确定策略类名: bot={bot_id}, side={req.side}")
 
@@ -957,7 +1209,7 @@ async def run_backtest(bot_id: int, req: BacktestRequest):
 
     result = raw
     result["config"] = {
-        "side": req.side,
+        "side": side,
         "timeframe": req.timeframe,
         "timerange": timerange,
         "strategy": strategy,
@@ -979,9 +1231,9 @@ async def download_data(bot_id: int, req: DownloadDataRequest):
     bot = BotManager.get(bot_id)
     if not bot:
         raise HTTPException(404, "bot not found")
+    side = _resolve_backtest_side(bot, req.side)
 
-    ConfigService.generate_configs(bot_id, _build_config_for_backtest(bot))
-    config_path = _require_config_path(bot, bot_id, req.side)
+    config_path = _prepare_backtest_config(bot, bot_id, side)
 
     with open(config_path, "r", encoding="utf-8") as f:
         cfg = json.load(f)
@@ -989,17 +1241,18 @@ async def download_data(bot_id: int, req: DownloadDataRequest):
     trading_mode = cfg.get("trading_mode", "futures")
 
     timerange = req.timerange or _default_timerange()
+    download_timerange = _extend_timerange_start(
+        timerange, _grid_range_warmup_days(bot, side)
+    )
 
-    pairs = bot.get("pair") or []
-    tf_list = [req.timeframe]
-    for tf in _get_htf_timeframes(bot, side=req.side):
-        if tf not in tf_list:
-            tf_list.append(tf)
+    pairs = _backtest_universe_pairs(bot, side)
+    tf_list = _download_timeframes(bot, side, req.timeframe)
 
     local_check = _check_local_data(
-        pairs, tf_list, timerange,
+        pairs, tf_list, download_timerange,
         exchange_name=exchange_name,
         trading_mode=trading_mode,
+        include_funding=_scanner_config(bot, side) is not None,
     )
     print(f"[download-data] 本地数据检查: all_covered={local_check['all_covered']}")
     for d in local_check["details"]:
@@ -1016,12 +1269,33 @@ async def download_data(bot_id: int, req: DownloadDataRequest):
             "timerange": timerange,
         }
 
-    res = _run_freqtrade_download(
-        config_path=config_path,
-        timeframe=req.timeframe,
-        timerange=timerange,
-        extra_timeframes=_get_htf_timeframes(bot, side=req.side),
-    )
+    scanner_mode = _scanner_config(bot, side) is not None
+    missing_start, missing_end = _local_data_gap_flags(local_check, download_timerange)
+    if scanner_mode and missing_start:
+        res = _run_freqtrade_download(
+            config_path=config_path,
+            timeframe=req.timeframe,
+            timerange=download_timerange,
+            extra_timeframes=_download_timeframes(bot, side, req.timeframe)[1:],
+            prepend=True,
+            trading_mode=trading_mode,
+        )
+        if res["success"] and missing_end:
+            res = _run_freqtrade_download(
+                config_path=config_path,
+                timeframe=req.timeframe,
+                timerange=download_timerange,
+                extra_timeframes=_download_timeframes(bot, side, req.timeframe)[1:],
+                trading_mode=trading_mode,
+            )
+    else:
+        res = _run_freqtrade_download(
+            config_path=config_path,
+            timeframe=req.timeframe,
+            timerange=download_timerange,
+            extra_timeframes=_download_timeframes(bot, side, req.timeframe)[1:],
+            trading_mode=trading_mode,
+        )
     if not res["success"]:
         raise HTTPException(
             500,
@@ -1040,11 +1314,13 @@ async def download_data(bot_id: int, req: DownloadDataRequest):
     }
 
 
-def _make_download_parse_fn(bot: dict, req_timeframe: str, req_timerange: str):
+def _make_download_parse_fn(
+    bot: dict, req_timeframe: str, req_timerange: str, side: str
+):
     def _parse(stdout: str) -> dict:
         _check_cache.clear()  # 清空缓存
 
-        pairs = bot.get("pair") or []
+        pairs = _backtest_universe_pairs(bot, side)
         exchange_name = "binance"
         trading_mode = "futures"
 
@@ -1082,9 +1358,9 @@ async def download_data_start(bot_id: int, req: DownloadDataRequest):
     bot = BotManager.get(bot_id)
     if not bot:
         raise HTTPException(404, "bot not found")
+    side = _resolve_backtest_side(bot, req.side)
 
-    ConfigService.generate_configs(bot_id, _build_config_for_backtest(bot))
-    config_path = _require_config_path(bot, bot_id, req.side)
+    config_path = _prepare_backtest_config(bot, bot_id, side)
 
     with open(config_path, "r", encoding="utf-8") as f:
         cfg = json.load(f)
@@ -1093,16 +1369,17 @@ async def download_data_start(bot_id: int, req: DownloadDataRequest):
     data_dir = _get_data_dir(exchange_name, trading_mode)
 
     req_timerange = req.timerange or _default_timerange()
-    pairs = bot.get("pair") or []
-    tf_list = [req.timeframe]
-    for tf in _get_htf_timeframes(bot, side=req.side):
-        if tf not in tf_list:
-            tf_list.append(tf)
+    download_timerange = _extend_timerange_start(
+        req_timerange, _grid_range_warmup_days(bot, side)
+    )
+    pairs = _backtest_universe_pairs(bot, side)
+    tf_list = _download_timeframes(bot, side, req.timeframe)
 
     local_check = _check_local_data(
-        pairs, tf_list, req_timerange,
+        pairs, tf_list, download_timerange,
         exchange_name=exchange_name,
         trading_mode=trading_mode,
+        include_funding=_scanner_config(bot, side) is not None,
     )
 
     if local_check["all_covered"]:
@@ -1115,23 +1392,27 @@ async def download_data_start(bot_id: int, req: DownloadDataRequest):
         job.result = {"skipped": True, "message": "数据已完全覆盖，无需下载", "timerange": req_timerange}
         return {"job_id": job.job_id, "status": job.status, "skipped": True}
 
+    scanner_mode = _scanner_config(bot, side) is not None
+    missing_start, missing_end = _local_data_gap_flags(local_check, download_timerange)
+
     # ★ 核心修改：把旧文件重命名成 .bak 隐藏起来（而不是复制）
     # 这样 Freqtrade 就以为没有数据，才会老老实实下整个 req_timerange。
-    for p in pairs:
-        for tf in tf_list:
-            stem = _pair_to_filename(p)
-            fname = f"{stem}-{tf}-{data_dir.name}.feather"
-            fpath = data_dir / fname
-            if fpath.exists():
-                bak_path = data_dir / f"{fname}.bak"
-                if bak_path.exists():
-                    bak_path.unlink()
-                # 用 replace 重命名，Freqtrade 看不到原文件
-                fpath.replace(bak_path)
-                print(f"[download:start] 隐藏旧文件: {fname} -> .bak")
+    if _scanner_config(bot, side) is None:
+        for p in pairs:
+            for tf in tf_list:
+                stem = _pair_to_filename(p)
+                fname = f"{stem}-{tf}-{data_dir.name}.feather"
+                fpath = data_dir / fname
+                if fpath.exists():
+                    bak_path = data_dir / f"{fname}.bak"
+                    if bak_path.exists():
+                        bak_path.unlink()
+                    # Preserve existing behavior for ordinary/manual bots.
+                    fpath.replace(bak_path)
+                    print(f"[download:start] 隐藏旧文件: {fname} -> .bak")
 
     # 强制用请求的完整时间段去下载
-    cmd_timerange = req_timerange
+    cmd_timerange = download_timerange
 
     tf_set = tf_list
     cmd = [
@@ -1142,22 +1423,43 @@ async def download_data_start(bot_id: int, req: DownloadDataRequest):
         "--trading-mode", trading_mode,
         "--timerange", cmd_timerange,
     ]
+    if scanner_mode and missing_start:
+        cmd.append("--prepend")
 
     print(f"[download:start] bot={bot_id} cmd={' '.join(cmd)}")
     job = create_job(bot_id, kind="download")
 
     # ★ 核心修改：在 _wrap_parse 外包一层容错，确保无论 Freqtrade 成功还是失败，都执行合并
     def _wrap_parse(stdout: str):
+        if scanner_mode and missing_start and missing_end:
+            update_result = _run_freqtrade_download(
+                config_path=config_path,
+                timeframe=req.timeframe,
+                timerange=download_timerange,
+                extra_timeframes=tf_list[1:],
+                trading_mode=trading_mode,
+            )
+            if not update_result.get("success"):
+                return {
+                    "success": False,
+                    "message": "前置历史已下载，但增量更新失败：" +
+                    (update_result.get("stderr_tail") or update_result.get("stdout_tail") or ""),
+                }
         try:
-            result = _make_download_parse_fn(bot, req.timeframe, req_timerange)(stdout)
+            result = _make_download_parse_fn(
+                bot, req.timeframe, download_timerange, side
+            )(stdout)
         except Exception as e:
             print(f"[download] 标准解析失败，尝试作为兜底错误处理: {e}")
             result = {"success": False, "message": "解析失败"}
 
-        # 无论成功失败，都尝试合并数据（因为如果报错，可能只下了部分数据，合并能保证已有数据不丢）
-        for p in pairs:
-            for tf in tf_list:
-                _merge_feather_files(p, tf, data_dir)
+        # Freqtrade incrementally merges scanner cache files itself; avoid rewriting the
+        # entire multi-market universe after each refresh. Keep the legacy merge path for
+        # ordinary/manual downloads that temporarily hide their cache files.
+        if not scanner_mode:
+            for p in pairs:
+                for tf in tf_list:
+                    _merge_feather_files(p, tf, data_dir)
 
         # 重新计算完整的真实区间返回给前端
         local_ranges = []
@@ -1233,7 +1535,7 @@ def _build_config_for_backtest(bot: dict):
     return {
         "base": {
             "name": bot["name"],
-            "pair": bot["pair"],
+            "pair": bot.get("pair") or [],
             "capital": bot["capital"],
             "stakeAmount": bot.get("stakeAmount", 10),
             "leverage": bot.get("leverage", 10),
@@ -1316,6 +1618,8 @@ async def start_backtest(bot_id: int, req: BacktestRequest):
     bot = BotManager.get(bot_id)
     if not bot:
         raise HTTPException(404, "bot not found")
+    side = _resolve_backtest_side(bot, req.side)
+    _require_historic_market_cap_support(bot, side)
 
     print(f"[debug] bot keys = {list(bot.keys())}")
     print(
@@ -1323,18 +1627,17 @@ async def start_backtest(bot_id: int, req: BacktestRequest):
 
     enable_long = bool(bot.get("enableLong", True))
     enable_short = bool(bot.get("enableShort", False))
-    if req.side == "long" and not enable_long:
+    if side == "long" and not enable_long:
         raise HTTPException(400, "当前机器人未启用做多，无法回测 long 方向")
-    if req.side == "short" and not enable_short:
+    if side == "short" and not enable_short:
         raise HTTPException(400, "当前机器人未启用做空，无法回测 short 方向")
 
-    ConfigService.generate_configs(bot_id, _build_config_for_backtest(bot))
-    config_path = _require_config_path(bot, bot_id, req.side)
+    config_path = _prepare_backtest_config(bot, bot_id, side)
 
     strategy_type = bot.get("strategyType") or "dca"
-    strategy = strategy_class(strategy_type, req.side)
+    strategy = strategy_class(strategy_type, side)
     if not strategy:
-        raise HTTPException(400, f"未知策略类型: {strategy_type}/{req.side}")
+        raise HTTPException(400, f"未知策略类型: {strategy_type}/{side}")
 
     timerange = req.timerange or _default_timerange()
 
@@ -1345,7 +1648,7 @@ async def start_backtest(bot_id: int, req: BacktestRequest):
         "--strategy", strategy,
         "-i", req.timeframe,
         "--timerange", timerange,
-        "--cache", "none",
+        "--cache", "day",
         "--export", "trades",
     ]
 

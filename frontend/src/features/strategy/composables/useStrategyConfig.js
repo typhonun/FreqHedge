@@ -436,7 +436,9 @@ const createDefaultStrategyConfig = (side = "long") => ({
     pair_switch: {
         mode: "manual",
         dynamic_whitelist: false,
-        dynamic_whitelist_interval_hours: 2
+        dynamic_whitelist_interval_hours: 2,
+        scanner_volume_top_n: 200,
+        scanner_mcap_top_n: 200
     },
     grid: {
         enable: false,
@@ -669,6 +671,12 @@ const normalizeAmountMode = (config) => {
     }
     if (config.pair_switch.dynamic_whitelist_interval_hours == null) {
         config.pair_switch.dynamic_whitelist_interval_hours = 2
+    }
+    if (config.pair_switch.scanner_volume_top_n == null) {
+        config.pair_switch.scanner_volume_top_n = 200
+    }
+    if (config.pair_switch.scanner_mcap_top_n == null) {
+        config.pair_switch.scanner_mcap_top_n = 200
     }
 
     // timeframe 兜底

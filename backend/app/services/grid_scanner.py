@@ -682,7 +682,8 @@ class GridScanner:
             'range_pos': best.get('range_pos'),
         }
 
-    def select_top_pairs(self, direction='LONG', count=5, exclude_pairs=None):
+    def select_top_pairs(self, direction='LONG', count=5, exclude_pairs=None,
+                         top_n=None, mcap_max_rank=None):
         """
         动态白名单模式：按评分降序返回前 count 个候选交易对
         只扫描所需方向，exclude_pairs 排除已有持仓
@@ -696,6 +697,8 @@ class GridScanner:
         result = self.scan(
             target_long=count if direction == 'LONG' else 0,
             target_short=count if direction == 'SHORT' else 0,
+            top_n=top_n,
+            mcap_max_rank=mcap_max_rank,
         )
         candidates = result['longs'] if direction == 'LONG' else result['shorts']
         exclude_set = set(exclude_pairs)

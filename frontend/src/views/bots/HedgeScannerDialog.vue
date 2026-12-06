@@ -7,14 +7,14 @@
           <div class="field">
             <span class="field-label">24h成交量 TopN</span>
             <el-input-number
-              v-model="filters.volumeTopN" :min="50" :max="2000"
+              v-model="filters.volumeTopN" :min="0" :max="2000"
               size="small" controls-position="right" class="num-input"
             />
           </div>
           <div class="field">
             <span class="field-label">市值 TopN</span>
             <el-input-number
-              v-model="filters.mcapTopN" :min="50" :max="2000"
+              v-model="filters.mcapTopN" :min="0" :max="2000"
               size="small" controls-position="right" class="num-input"
             />
           </div>
@@ -29,6 +29,7 @@
             {{ loading ? '扫描中...' : '立即扫描' }}
           </el-button>
         </div>
+        <div class="filter-hint">市值 TopN 设为 0 可关闭市值过滤；严格历史回测仅支持该模式。</div>
       </div>
     </div>
 
@@ -99,7 +100,7 @@
 </template>
 
 <script setup>
-import { ref } from 'vue'
+import { ref, watch } from 'vue'
 import axios from 'axios'
 import { ElMessage } from 'element-plus'
 
@@ -117,25 +118,37 @@ const loadFilters = () => {
     const raw = localStorage.getItem(FILTER_STORAGE_KEY)
     if (raw) Object.assign(f, JSON.parse(raw))
   } catch (e) { /* ignore */ }
-  f.volumeTopN = Math.min(2000, Math.max(50, Number(f.volumeTopN) || 200))
-  f.mcapTopN = Math.min(2000, Math.max(50, Number(f.mcapTopN) || 200))
+  f.volumeTopN = Math.min(2000, Math.max(0, Number(f.volumeTopN) || 0))
+  f.mcapTopN = Math.min(2000, Math.max(0, Number(f.mcapTopN) || 0))
   return f
 }
 
 const saveFilters = () => {
   try {
-    localStorage.setItem(FILTER_STORAGE_KEY, JSON.stringify(filters))
+    localStorage.setItem(FILTER_STORAGE_KEY, JSON.stringify(filters.value))
   } catch (e) { /* ignore */ }
 }
 
+const props = defineProps({
+  initialVolumeTopN: { type: Number, default: 200 },
+  initialMcapTopN: { type: Number, default: 200 },
+})
 const emit = defineEmits(['confirm'])
 const visible = defineModel({ type: Boolean, default: false })
+const filters = ref(loadFilters())
 
 const count = ref(5)
 const loading = ref(false)
 const results = ref([])
 const selectedRow = ref(null)
-const filters = ref(loadFilters())
+watch(
+  () => [props.initialVolumeTopN, props.initialMcapTopN],
+  ([volumeTopN, mcapTopN]) => {
+    filters.value.volumeTopN = Math.min(2000, Math.max(0, Number(volumeTopN) || 0))
+    filters.value.mcapTopN = Math.min(2000, Math.max(0, Number(mcapTopN) || 0))
+  },
+  { immediate: true }
+)
 
 const startScan = async () => {
   loading.value = true
@@ -166,7 +179,7 @@ const handleRowClick = (row) => {
 
 const confirm = () => {
   if (!selectedRow.value) return
-  emit('confirm', [selectedRow.value])
+  emit('confirm', [selectedRow.value], { ...filters.value })
   onClose()
 }
 
@@ -193,6 +206,11 @@ const onClose = () => {
   color: var(--el-text-color-secondary);
   margin-bottom: 8px;
   letter-spacing: 0.5px;
+}
+.filter-hint {
+  margin-top: 6px;
+  color: var(--el-text-color-secondary);
+  font-size: 12px;
 }
 .fields {
   display: flex;
