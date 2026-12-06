@@ -1633,6 +1633,27 @@ class GridBotBase(DcaTpBotBase):
                 logger.warning(
                     f"{GRID_TAG} 清理无订单的遗留减仓状态 | pending={sorted(pending_reduce_set)}"
                 )
+                deferred_reduce = self._get(trade, "grid_deferred_reduce", [])
+                if isinstance(deferred_reduce, str):
+                    try:
+                        deferred_reduce = json.loads(deferred_reduce)
+                    except (TypeError, ValueError):
+                        deferred_reduce = []
+                try:
+                    deferred_reduce_set = {
+                        int(idx) for idx in (deferred_reduce or [])
+                        if str(int(idx)) in positions
+                    }
+                except (TypeError, ValueError):
+                    deferred_reduce_set = set()
+                deferred_reduce_set.update(
+                    idx for idx in pending_reduce_set if str(idx) in positions
+                )
+                self._set(
+                    trade,
+                    "grid_deferred_reduce",
+                    sorted(deferred_reduce_set),
+                )
                 pending_reduce_set.clear()
                 self._pending_reduce.pop(trade.id, None)
                 self._set(trade, "grid_pending_reduce", [])
@@ -1668,6 +1689,50 @@ class GridBotBase(DcaTpBotBase):
                 # 减仓分支同样按 K 线节流：一根 K 线最多触发一批减仓，
                 # 防止触发条件在整根 K 线内持续成立时每次迭代都砍一格。
                 self._last_candle_str[trade.pair] = candle_str
+                deferred_reduce = self._get(trade, "grid_deferred_reduce", [])
+                if isinstance(deferred_reduce, str):
+                    try:
+                        deferred_reduce = json.loads(deferred_reduce)
+                    except (TypeError, ValueError):
+                        deferred_reduce = []
+                try:
+                    deferred_reduce_set = {
+                        int(idx) for idx in (deferred_reduce or [])
+                        if str(int(idx)) in positions
+                    }
+                except (TypeError, ValueError):
+                    deferred_reduce_set = set()
+
+                current_reduce_set = {int(item[0]) for item in to_close}
+                if deferred_reduce_set and current_reduce_set.issubset(deferred_reduce_set):
+                    # Advance to the next un-deferred slot so small fragments can
+                    # accumulate into an executable batch instead of stalling on
+                    # the same newest slot forever.
+                    available_positions = {
+                        key: value for key, value in positions.items()
+                        if int(key) not in deferred_reduce_set
+                    }
+                    next_to_close = self._select_lifo_reduce_slots(available_positions)
+                    if next_to_close:
+                        to_close = next_to_close
+                        current_reduce_set = {int(item[0]) for item in to_close}
+                    else:
+                        # Recheck the accumulated batch in case price or exchange
+                        # limits changed; no order is submitted unless validation passes.
+                        to_close = [
+                            (idx, float(positions[str(idx)]["entry"]), positions[str(idx)])
+                            for idx in sorted(deferred_reduce_set, reverse=True)
+                            if str(idx) in positions
+                        ]
+                        current_reduce_set = {int(item[0]) for item in to_close}
+                reduce_batch_set = deferred_reduce_set | current_reduce_set
+                if reduce_batch_set != current_reduce_set:
+                    to_close = [
+                        (int(idx), float(positions[str(idx)]["entry"]), positions[str(idx)])
+                        for idx in sorted(reduce_batch_set, reverse=True)
+                        if str(idx) in positions
+                    ]
+
                 try:
                     actual_amount_chk = float(getattr(trade, "amount", 0) or 0)
                 except (TypeError, ValueError):
@@ -1749,6 +1814,7 @@ class GridBotBase(DcaTpBotBase):
                 ):
                     self._pending_reduce.pop(trade.id, None)
                     self._set(trade, "grid_pending_reduce", [])
+                    self._set(trade, "grid_deferred_reduce", [])
                     self._set(trade, "grid_cleanup_pending", True)
                     return -float(trade_stake), "grid_reduce_full"
 
@@ -1782,6 +1848,7 @@ class GridBotBase(DcaTpBotBase):
                     if len(positions) == 1 and leaves_untradeable_tail and trade_stake > 0:
                         self._pending_reduce.pop(trade.id, None)
                         self._set(trade, "grid_pending_reduce", [])
+                        self._set(trade, "grid_deferred_reduce", [])
                         self._set(trade, "grid_cleanup_pending", True)
                         logger.warning(
                             f"{GRID_TAG} 仅剩最后一格，单格减仓会留下低于交易所下限的尾仓，"
@@ -1791,14 +1858,23 @@ class GridBotBase(DcaTpBotBase):
                         )
                         return -float(trade_stake), "grid_reduce_tail_cleanup"
 
+                    deferred_reduce_set.update(
+                        int(item[0]) for item in to_close
+                    )
+                    self._set(
+                        trade,
+                        "grid_deferred_reduce",
+                        sorted(deferred_reduce_set),
+                    )
                     logger.warning(
                         f"{GRID_TAG} 减仓无法形成可成交数量 | "
                         f"网格数量={exec_info['requested_qty']:.6f} | 换算数量={exec_info['converted_qty']:.6f} | "
                         f"可成交数量={exec_info['executable_qty']:.6f} | 最小数量={exec_info['min_qty']:.6f} | "
+                        f"订单名义价值={exec_info['order_cost']:.6f} | 最小名义价值={exec_info['min_cost']:.6f} | "
                         f"精度后剩余数量={exec_info['remaining_qty']:.6f} | "
                         f"精度后剩余保证金={exec_info['remaining_stake_after_precision']:.6f} | "
                         f"剩余保证金={exec_info['remaining_stake']:.6f}，"
-                        f"本轮跳过，不扩大到其他格或整笔平仓。"
+                        f"本轮不下单，待后续减仓格位合并后重新校验。"
                     )
                     return None
 
@@ -1806,6 +1882,7 @@ class GridBotBase(DcaTpBotBase):
                 pending_reduce_set.update([idx for idx, _, _, _, _ in closed])
                 self._pending_reduce[trade.id] = pending_reduce_set
                 self._set(trade, "grid_pending_reduce", sorted(pending_reduce_set))
+                self._set(trade, "grid_deferred_reduce", [])
                 self._log_reduce(trade, close_price, closed, total_margin, total_pnl)
                 self._log_state_detail(trade, close_price)
 
@@ -2262,6 +2339,7 @@ class GridBotBase(DcaTpBotBase):
                 is_tail_cleanup = reason.startswith("grid_reduce_tail_cleanup")
                 self._clear_full_reduce_retry(trade)
                 self._set(trade, "grid_pending_reduce", [])
+                self._set(trade, "grid_deferred_reduce", [])
                 # ★ 尾仓整笔平仓前先按分格口径累加已实现盈亏，避免单币止盈少算
                 _rp = self._get_grid_positions(trade)
                 if _rp:
@@ -2390,6 +2468,14 @@ class GridBotBase(DcaTpBotBase):
                 self._set_grid_positions(trade, positions)
                 self._set(trade, "grid_pending_reduce", [])
                 self._pending_reduce.pop(trade.id, None)
+                self._set(
+                    trade,
+                    "grid_deferred_reduce",
+                    sorted(
+                        idx for idx in pending_reduce_set
+                        if str(int(idx)) in positions
+                    ),
+                )
 
                 removed_grid_count = sum(
                     1 for idx in pending_slots if str(idx) not in positions
@@ -2506,6 +2592,7 @@ class GridBotBase(DcaTpBotBase):
                 self._pending_add.pop(trade.id, None)
                 self._set(trade, "grid_positions", "{}")
                 self._set(trade, "grid_pending_reduce", [])
+                self._set(trade, "grid_deferred_reduce", [])
                 self._set(trade, "grid_pending_add", None)
                 # ★ 动态加仓步长：残余仓位清理后复位
                 self._set(trade, "grid_add_streak", 0)
@@ -2539,6 +2626,7 @@ class GridBotBase(DcaTpBotBase):
                 self._pending_reduce.pop(trade.id, None)
                 self._pending_add.pop(trade.id, None)
                 self._set(trade, "grid_pending_reduce", [])
+                self._set(trade, "grid_deferred_reduce", [])
                 self._set(trade, "grid_pending_add", None)
 
                 actual_amount = float(getattr(trade, "amount", 0) or 0)
@@ -2598,6 +2686,7 @@ class GridBotBase(DcaTpBotBase):
                 )
                 logger.info(f"{GRID_TAG} ✖ 整体止损成交 | 价格={entry_price:.4f}")
                 self._set(trade, "grid_positions", "{}")
+                self._set(trade, "grid_deferred_reduce", [])
                 self._set(trade, "grid_stopped", True)
                 # ★ 动态加仓步长：整体止损后完全复位
                 self._set(trade, "grid_add_streak", 0)
@@ -2612,6 +2701,7 @@ class GridBotBase(DcaTpBotBase):
                     candle_time=current_time
                 )
             elif (is_manual_exit or combo_exit_reason) and order.ft_order_side == self._exit_order_side:
+                self._set(trade, "grid_deferred_reduce", [])
                 trade_amount = float(getattr(trade, "amount", 0) or 0)
                 positions_before = self._get_grid_positions(trade)
                 grid_qty_before = sum(
@@ -2655,6 +2745,7 @@ class GridBotBase(DcaTpBotBase):
                     # ★ 动态加仓步长：手动全平后完全复位
                     self._set(trade, "grid_add_streak", 0)
                     self._set(trade, "grid_pending_reduce", [])
+                    self._set(trade, "grid_deferred_reduce", [])
                     self._set(trade, "grid_pending_add", None)
                     self._pending_reduce.pop(trade.id, None)
                     self._pending_add.pop(trade.id, None)
@@ -2780,6 +2871,7 @@ class GridBotBase(DcaTpBotBase):
         if trade.id in self._pending_reduce:
             self._pending_reduce.pop(trade.id, None)
             self._set(trade, "grid_pending_reduce", [])
+            self._set(trade, "grid_deferred_reduce", [])
         self._clear_full_reduce_retry(trade)
         if trade.id in self._pending_add:
             self._pending_add.pop(trade.id, None)
@@ -2793,6 +2885,7 @@ class GridBotBase(DcaTpBotBase):
         if trade.id in self._pending_reduce:
             self._pending_reduce.pop(trade.id, None)
             self._set(trade, "grid_pending_reduce", [])
+            self._set(trade, "grid_deferred_reduce", [])
         self._clear_full_reduce_retry(trade)
         if trade.id in self._pending_add:
             self._pending_add.pop(trade.id, None)
@@ -3005,28 +3098,42 @@ class GridBotBase(DcaTpBotBase):
         self._set_grid_positions(trade, positions)
 
     def _get_amount_limits(self, trade):
-        """Return (min_qty, amount_step) for the pair's market limits."""
+        """Return (min_qty, amount_step, min_cost) for the pair's market limits."""
         min_qty = 0.001
         amount_step = min_qty
+        min_cost = 0.0
         try:
             market = self.dp.market(trade.pair)
             if market and market.get("limits", {}).get("amount", {}).get("min"):
                 min_qty = float(market["limits"]["amount"]["min"])
+            if market and market.get("limits", {}).get("cost", {}).get("min"):
+                min_cost = float(market["limits"]["cost"]["min"])
             precision = (market or {}).get("precision", {}).get("amount")
             if precision is not None:
                 precision = float(precision)
-                # CCXT uses decimal places for DECIMAL_PLACES and a
-                # step size for TICK_SIZE markets.
-                amount_step = (
-                    10.0 ** (-precision)
-                    if precision >= 1 or precision == 0
-                    else precision
-                )
+                exchange = getattr(self.dp, "_exchange", None)
+                precision_mode = getattr(exchange, "precisionMode", None)
+                if precision_mode is not None:
+                    from ccxt import DECIMAL_PLACES, SIGNIFICANT_DIGITS, TICK_SIZE
+                    if precision_mode == TICK_SIZE:
+                        amount_step = precision
+                    elif precision_mode == DECIMAL_PLACES:
+                        amount_step = 10.0 ** (-precision)
+                    elif precision_mode == SIGNIFICANT_DIGITS:
+                        position_amount = abs(float(getattr(trade, "amount", 0) or 0))
+                        if position_amount > 0:
+                            amount_step = 10.0 ** (
+                                math.floor(math.log10(position_amount)) - precision + 1
+                            )
+                else:
+                    amount_step = 10.0 ** (-precision) if precision >= 0 else min_qty
         except Exception:
             pass
         if not np.isfinite(amount_step) or amount_step <= 0:
             amount_step = min_qty
-        return min_qty, amount_step
+        if not np.isfinite(min_cost) or min_cost < 0:
+            min_cost = 0.0
+        return min_qty, amount_step, min_cost
 
     def _build_grid_reduce_closed(self, to_close, lev, close_price):
         total_margin = 0.0
@@ -3050,7 +3157,7 @@ class GridBotBase(DcaTpBotBase):
         # quantity before applying exchange precision. Check that result,
         # not only the quantity stored in each grid slot.
         requested_qty = sum(item[2] for item in closed)
-        min_qty, amount_step = self._get_amount_limits(trade)
+        min_qty, amount_step, min_cost = self._get_amount_limits(trade)
         try:
             actual_amount = float(getattr(trade, "amount", 0) or 0)
             trade_stake = float(getattr(trade, "stake_amount", 0) or 0)
@@ -3065,10 +3172,16 @@ class GridBotBase(DcaTpBotBase):
             close_stake * actual_amount / trade_stake
             if trade_stake > 0 else 0.0
         )
-        executable_qty = (
+        exchange = getattr(self.dp, "_exchange", None)
+        if exchange is not None and hasattr(exchange, "amount_to_contract_precision"):
+            executable_qty = float(
+                exchange.amount_to_contract_precision(trade.pair, converted_qty)
+            )
+        else:
+            executable_qty = (
                 np.floor((converted_qty + amount_step * 1e-9) / amount_step)
                 * amount_step
-        )
+            )
         try:
             min_exit_stake = float(min_exit_stake or 0.0)
         except (TypeError, ValueError):
@@ -3093,10 +3206,13 @@ class GridBotBase(DcaTpBotBase):
                         )
                 )
         )
+        order_cost = executable_qty * close_price
+        below_min_cost = min_cost > 0 and order_cost + 1e-12 < min_cost
         ok = not (
                 requested_qty < min_qty
                 or executable_qty < min_qty
                 or executable_qty > actual_amount + amount_step
+                or below_min_cost
                 or would_leave_unexitable_remainder
                 or would_leave_precision_remainder
         )
@@ -3104,6 +3220,9 @@ class GridBotBase(DcaTpBotBase):
             "ok": ok,
             "requested_qty": requested_qty,
             "min_qty": min_qty,
+            "min_cost": min_cost,
+            "order_cost": order_cost,
+            "below_min_cost": below_min_cost,
             "amount_step": amount_step,
             "converted_qty": converted_qty,
             "executable_qty": executable_qty,
