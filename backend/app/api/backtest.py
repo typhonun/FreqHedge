@@ -15,7 +15,7 @@ import pandas as pd
 from pathlib import Path
 from typing import Optional
 from datetime import datetime, timedelta, timezone
-from fastapi import APIRouter, HTTPException
+from fastapi import APIRouter, HTTPException, Response
 from pydantic import BaseModel
 from app.services.config_service import ConfigService
 from app.services import backtest_job
@@ -726,6 +726,123 @@ def _backtest_universe_pairs(bot: dict, side: str | None = None) -> list[str]:
     return filtered
 
 
+def _grid_grid_config(bot: dict) -> dict:
+    config = bot.get("gridConfig") or {}
+    if isinstance(config, str):
+        try:
+            config = json.loads(config)
+        except json.JSONDecodeError:
+            return {}
+    grid = config.get("grid", {}) if isinstance(config, dict) else {}
+    return grid if isinstance(grid, dict) else {}
+
+
+def _bot_pairs(bot: dict) -> list[str]:
+    pairs = [
+        item.get("name") if isinstance(item, dict) else item
+        for item in (bot.get("pair") or [])
+    ]
+    return list(dict.fromkeys(pair for pair in pairs if isinstance(pair, str) and pair))
+
+
+def _combo_profit_groups() -> list[dict]:
+    path = Path("config") / "combo_profit.json"
+    try:
+        data = json.loads(path.read_text(encoding="utf-8"))
+    except (OSError, json.JSONDecodeError):
+        return []
+    groups = data.get("groups") if isinstance(data, dict) else []
+    return groups if isinstance(groups, list) else []
+
+
+def _combo_group_for_bot_ids(bot_ids: set[int]) -> dict | None:
+    ids = {int(bot_id) for bot_id in bot_ids}
+    for group in _combo_profit_groups():
+        if not isinstance(group, dict):
+            continue
+        if group.get("enabled") is False:
+            continue
+        group_ids = set()
+        for item in group.get("bot_ids") or []:
+            try:
+                group_ids.add(int(item))
+            except (TypeError, ValueError):
+                continue
+        if ids and ids <= group_ids:
+            return group
+    return None
+
+
+def _hedge_peer_bot(bot: dict, bot_id: int) -> tuple[int | None, dict | None]:
+    grid = _grid_grid_config(bot)
+    peer_id = grid.get("hedge_peer_id")
+    try:
+        peer_id = int(peer_id) if peer_id not in (None, "") else None
+    except (TypeError, ValueError):
+        peer_id = None
+    if peer_id and peer_id != bot_id:
+        peer = BotManager.get(peer_id)
+        if isinstance(peer, dict) and _grid_grid_config(peer).get("hedge_mode"):
+            return peer_id, peer
+    group = str(grid.get("hedge_group") or "").strip()
+    my_side = str(grid.get("hedge_side") or "").lower()
+    want_side = "short" if my_side == "long" else "long"
+    for item in BotManager.list_all(include_draft=False):
+        item_id = item.get("id") or item.get("bot_id")
+        try:
+            item_id = int(item_id)
+        except (TypeError, ValueError):
+            continue
+        if item_id == bot_id:
+            continue
+        peer = BotManager.get(item_id)
+        if not isinstance(peer, dict):
+            continue
+        peer_grid = _grid_grid_config(peer)
+        if not peer_grid.get("hedge_mode"):
+            continue
+        if str(peer_grid.get("hedge_group") or "") != group:
+            continue
+        if str(peer_grid.get("hedge_side") or "").lower() != want_side:
+            continue
+        return item_id, peer
+    return None, None
+
+
+def _hedge_backtest_plan(bot: dict, bot_id: int) -> dict:
+    """返回对冲回测/下载计划；非对冲返回 mode=single。"""
+    grid = _grid_grid_config(bot)
+    if not grid.get("hedge_mode"):
+        return {"mode": "single"}
+    peer_id, peer = _hedge_peer_bot(bot, bot_id)
+    if peer is None:
+        return {"mode": "single", "hedge": {"bot_id": bot_id, "side": grid.get("hedge_side") or "long", "joint_switch": bool(grid.get("hedge_joint_switch", False))}}
+
+    my_side = str(grid.get("hedge_side") or "long").lower()
+    peer_side = "short" if my_side == "long" else "long"
+    legs = [
+        {"bot_id": bot_id, "bot": bot, "side": my_side, "label": f"{bot.get('name') or bot_id}-{my_side}"},
+        {"bot_id": peer_id, "bot": peer, "side": peer_side, "label": f"{peer.get('name') or peer_id}-{peer_side}"},
+    ]
+    joint_switch = all(
+        bool((_grid_grid_config(leg["bot"]).get("hedge_joint_switch", False)))
+        for leg in legs
+    )
+    combo_group = _combo_group_for_bot_ids({leg["bot_id"] for leg in legs}) if joint_switch else None
+    mode = "joint" if combo_group is not None else "fixed"
+    pair = _bot_pairs(bot) or _bot_pairs(peer) or []
+    return {
+        "mode": mode,
+        "hedge": {
+            "group_id": (combo_group or {}).get("id"),
+            "group_name": (combo_group or {}).get("name"),
+            "pair": pair[0] if pair else None,
+            "joint_switch": bool(joint_switch and combo_group),
+            "legs": legs,
+        },
+    }
+
+
 def _grid_range_warmup_days(bot: dict, side: str | None = None) -> int:
     scanner_warmup = 15 if _scanner_config(bot, side) else 0
     if (bot.get("strategyType") or "dca") != "grid":
@@ -756,11 +873,13 @@ def _extend_timerange_start(timerange: str, days: int) -> str:
     return f"{extended_start.strftime('%Y%m%d')}-{end}"
 
 
-def _download_timeframes(bot: dict, side: str, timeframe: str) -> list[str]:
+def _download_timeframes(
+    bot: dict, side: str, timeframe: str, scanner_active: bool | None = None
+) -> list[str]:
     timeframes = [timeframe, *_get_htf_timeframes(bot, side=side)]
     if _grid_range_warmup_days(bot, side):
         timeframes.append("1d")
-    if _scanner_config(bot, side):
+    if (_scanner_config(bot, side) is not None) if scanner_active is None else scanner_active:
         timeframes.append("4h")
     return list(dict.fromkeys(tf for tf in timeframes if tf))
 
@@ -1101,16 +1220,56 @@ def _prepare_backtest_config(
     timerange: str | None = None,
     timeframe: str | None = None,
     require_scanner_manifest: bool = False,
+    scanner_manifest: dict | None = None,
+    force_fixed_pairs: list[str] | None = None,
+    disable_scanner: bool = False,
 ) -> Path:
     """Create an isolated scanner backtest config without widening the live whitelist."""
     ConfigService.generate_configs(bot_id, _build_config_for_backtest(bot))
     live_config_path = _require_config_path(bot, bot_id, side)
+
+    if force_fixed_pairs is not None:
+        if not force_fixed_pairs:
+            raise HTTPException(400, "对冲固定单币回测缺少可用交易对。")
+        config = ConfigService.read_json(live_config_path)
+        config.setdefault("exchange", {})["pair_whitelist"] = list(force_fixed_pairs)
+        custom_params = config.setdefault("custom_params", {})
+        custom_params.pop("historical_scanner_universe", None)
+        custom_params.pop("historical_scanner_snapshots", None)
+        if disable_scanner:
+            strategy_cfg = custom_params.get("config")
+            if isinstance(strategy_cfg, dict):
+                grid = strategy_cfg.get("grid") if isinstance(strategy_cfg.get("grid"), dict) else strategy_cfg
+                if isinstance(grid, dict):
+                    grid["scanner_enabled"] = False
+                    grid["dynamic_whitelist"] = False
+                    grid["hedge_mode"] = False
+                    grid["pair_tp_enabled"] = False
+            grid_cfg = custom_params.get("grid")
+            if isinstance(grid_cfg, dict):
+                grid_cfg["scanner_enabled"] = False
+                grid_cfg["dynamic_whitelist"] = False
+                grid_cfg["hedge_mode"] = False
+                grid_cfg["pair_tp_enabled"] = False
+        for pairlist in config.get("pairlists", []):
+            if isinstance(pairlist, dict) and pairlist.get("method") == "StaticPairList":
+                pairlist["allow_inactive"] = True
+        exchange_config = config.setdefault("exchange", {})
+        exchange_config["key"] = ""
+        exchange_config["secret"] = ""
+        exchange_config.pop("password", None)
+        backtest_path = live_config_path.with_name(
+            f"{live_config_path.stem}_fixed_backtest.json"
+        )
+        ConfigService.write_json(backtest_path, config)
+        return backtest_path
+
     if _scanner_config(bot, side) is None:
         return live_config_path
 
     config = ConfigService.read_json(live_config_path)
-    manifest = None
-    if timerange and timeframe:
+    manifest = scanner_manifest
+    if manifest is None and timerange and timeframe:
         manifest = _load_scanner_manifest(
             bot, bot_id, side, timerange, timeframe
         )
@@ -1129,6 +1288,9 @@ def _prepare_backtest_config(
     if manifest:
         custom_params["historical_scanner_universe"] = manifest["candidate_pairs"]
         custom_params["historical_scanner_snapshots"] = manifest["snapshot_path"]
+    else:
+        custom_params.pop("historical_scanner_universe", None)
+        custom_params.pop("historical_scanner_snapshots", None)
     for pairlist in config.get("pairlists", []):
         if isinstance(pairlist, dict) and pairlist.get("method") == "StaticPairList":
             pairlist["allow_inactive"] = True
@@ -1297,6 +1459,177 @@ def _parse_stdout_report(stdout: str) -> dict:
                 pass
 
     return result
+
+
+# ══════════════════════════════════════════════════════════════
+# ★ 对冲双腿回测：合并结果
+# ══════════════════════════════════════════════════════════════
+def _merge_group_rows(rows: list[dict], name_key: str) -> list[dict]:
+    merged = {}
+    for row in rows or []:
+        if not isinstance(row, dict):
+            continue
+        name = row.get(name_key) or row.get("pair") or row.get("reason") or row.get("key") or "-"
+        item = merged.setdefault(
+            name,
+            {
+                "name": name,
+                name_key: name,
+                "trades": 0,
+                "avg_profit_pct": 0.0,
+                "total_profit_usdt": 0.0,
+                "total_profit_pct": 0.0,
+                "avg_duration": "-",
+                "win_rate": None,
+                "win_text": None,
+                "profit_factor": None,
+                "exits": 0,
+                "wins": 0,
+                "losses": 0,
+            },
+        )
+        trades = _safe_int(row.get("trades", row.get("exits")), 0)
+        item["trades"] += trades
+        item["exits"] += trades
+        item["wins"] += _safe_int(row.get("wins"), 0)
+        item["losses"] += _safe_int(row.get("losses"), 0)
+        item["total_profit_usdt"] = round(
+            item["total_profit_usdt"] + _safe_float(row.get("total_profit_usdt"), 0.0), 4
+        )
+        item["total_profit_pct"] = round(
+            item["total_profit_pct"] + _safe_float(row.get("total_profit_pct"), 0.0), 4
+        )
+        avg_pct = row.get("avg_profit_pct")
+        if avg_pct is not None:
+            item["avg_profit_pct"] = round(
+                item["avg_profit_pct"]
+                + _safe_float(avg_pct, 0.0) * max(trades, 1),
+                4,
+            )
+        if trades and row.get("win_rate") is not None:
+            item["win_rate"] = round(
+                (item["win_rate"] or 0.0)
+                + _safe_float(row.get("win_rate"), 0.0) * trades,
+                4,
+            )
+    rows_out = []
+    for item in merged.values():
+        trades = item["trades"] or item["exits"]
+        if trades:
+            item["avg_profit_pct"] = round(item["avg_profit_pct"] / trades, 4)
+            if item["win_rate"] is not None:
+                item["win_rate"] = round(item["win_rate"] / trades, 4)
+        item.pop("exits", None)
+        item.pop("wins", None)
+        item.pop("losses", None)
+        rows_out.append(item)
+    return rows_out
+
+
+def _merge_hedge_results(long_result: dict, short_result: dict, meta: dict) -> dict:
+    long_result = long_result if isinstance(long_result, dict) else {}
+    short_result = short_result if isinstance(short_result, dict) else {}
+    long_summary = long_result.get("summary") if isinstance(long_result.get("summary"), dict) else {}
+    short_summary = short_result.get("summary") if isinstance(short_result.get("summary"), dict) else {}
+
+    starting = _safe_float(long_summary.get("starting_balance"), 0.0) + _safe_float(
+        short_summary.get("starting_balance"), 0.0
+    )
+    final = _safe_float(long_summary.get("final_balance"), 0.0) + _safe_float(
+        short_summary.get("final_balance"), 0.0
+    )
+    absolute = _safe_float(long_summary.get("absolute_profit"), 0.0) + _safe_float(
+        short_summary.get("absolute_profit"), 0.0
+    )
+    total_trades = _safe_int(long_summary.get("total_trades"), 0) + _safe_int(
+        short_summary.get("total_trades"), 0
+    )
+    win_rate = 0.0
+    if total_trades:
+        win_rate = round(
+            (
+                _safe_float(long_summary.get("win_rate"), 0.0) * _safe_int(long_summary.get("total_trades"), 0)
+                + _safe_float(short_summary.get("win_rate"), 0.0) * _safe_int(short_summary.get("total_trades"), 0)
+            )
+            / total_trades,
+            2,
+        )
+    summary = {
+        "backtest_start": long_summary.get("backtest_start") or short_summary.get("backtest_start"),
+        "backtest_end": long_summary.get("backtest_end") or short_summary.get("backtest_end"),
+        "starting_balance": round(starting, 2),
+        "final_balance": round(final, 2),
+        "absolute_profit": round(absolute, 2),
+        "total_profit_pct": round((absolute / starting * 100.0) if starting else 0.0, 2),
+        "total_trades": total_trades,
+        "max_open_trades": _safe_int(long_summary.get("max_open_trades"), 0)
+        + _safe_int(short_summary.get("max_open_trades"), 0),
+        "win_rate": win_rate,
+        "profit_factor": max(
+            _safe_float(long_summary.get("profit_factor"), 0.0),
+            _safe_float(short_summary.get("profit_factor"), 0.0),
+        ),
+        "sharpe": max(
+            _safe_float(long_summary.get("sharpe"), 0.0),
+            _safe_float(short_summary.get("sharpe"), 0.0),
+        ),
+        "sortino": max(
+            _safe_float(long_summary.get("sortino"), 0.0),
+            _safe_float(short_summary.get("sortino"), 0.0),
+        ),
+        "cagr": max(
+            _safe_float(long_summary.get("cagr"), 0.0),
+            _safe_float(short_summary.get("cagr"), 0.0),
+        ),
+        "max_drawdown": max(
+            _safe_float(long_summary.get("max_drawdown"), 0.0),
+            _safe_float(short_summary.get("max_drawdown"), 0.0),
+        ),
+        "best_pair": long_summary.get("best_pair") or short_summary.get("best_pair"),
+        "worst_pair": long_summary.get("worst_pair") or short_summary.get("worst_pair"),
+        "best_trade_pct": max(
+            _safe_float(long_summary.get("best_trade_pct"), 0.0),
+            _safe_float(short_summary.get("best_trade_pct"), 0.0),
+        ),
+        "worst_trade_pct": min(
+            _safe_float(long_summary.get("worst_trade_pct"), 0.0),
+            _safe_float(short_summary.get("worst_trade_pct"), 0.0),
+        ),
+    }
+
+    trades = []
+    for leg_result, leg_meta in ((long_result, meta.get("long") or {}), (short_result, meta.get("short") or {})):
+        for trade in leg_result.get("trades") or []:
+            if not isinstance(trade, dict):
+                continue
+            item = dict(trade)
+            item["hedge_side"] = leg_meta.get("side")
+            item["hedge_bot_id"] = leg_meta.get("bot_id")
+            item["hedge_label"] = leg_meta.get("label")
+            trades.append(item)
+    trades.sort(key=lambda t: _safe_float(t.get("open_timestamp"), 0.0))
+
+    return {
+        "summary": summary,
+        "pairs": _merge_group_rows(
+            (long_result.get("pairs") or []) + (short_result.get("pairs") or []), "pair"
+        ),
+        "exit_reasons": _merge_group_rows(
+            (long_result.get("exit_reasons") or []) + (short_result.get("exit_reasons") or []),
+            "reason",
+        ),
+        "trades": trades,
+        "hedge": meta,
+        "result_file": None,
+        "config": {
+            "side": "hedge",
+            "timeframe": meta.get("timeframe"),
+            "timerange": meta.get("timerange"),
+            "strategy": "GridBotLong+GridBotShort",
+            "hedge": meta,
+        },
+    }
+
 
 
 # ══════════════════════════════════════════════════════════════
@@ -1494,6 +1827,31 @@ def _first_not_none(*vals):
     return None
 
 
+def _extract_strategy_payload(data: dict) -> dict:
+    """Return the per-strategy result object from a freqtrade result document."""
+    if not isinstance(data, dict):
+        return {}
+
+    strategy_root = data.get("strategy", {}) or {}
+    if isinstance(strategy_root, dict):
+        for value in strategy_root.values():
+            if isinstance(value, dict) and (
+                "trades" in value or "total_trades" in value
+            ):
+                return value
+        if "total_trades" in strategy_root:
+            return strategy_root
+
+    comparison = data.get("strategy_comparison") or []
+    if (
+        isinstance(comparison, list)
+        and comparison
+        and isinstance(comparison[0], dict)
+    ):
+        return comparison[0]
+    return {}
+
+
 def _parse_summary(data: dict) -> dict:
     """
     把 freqtrade backtest-result-*.json 解析成前端统一结构。
@@ -1508,25 +1866,7 @@ def _parse_summary(data: dict) -> dict:
         data = {}
 
     # ── 1. 取出真实策略对象（兼容新旧两种结构）──
-    strategy_root = data.get("strategy", {}) or {}
-    strategy = {}
-
-    if isinstance(strategy_root, dict):
-        # 结构 B（新）：strategy 下嵌套策略名
-        # 过滤掉非 dict 的值和通用字段，找到真正带 trades 的那个
-        for k, v in strategy_root.items():
-            if isinstance(v, dict) and "trades" in v:
-                strategy = v
-                break
-        # 结构 A（旧）：strategy 本身就是指标 dict
-        if not strategy and "total_trades" in strategy_root:
-            strategy = strategy_root
-
-    # 兜底：从 strategy_comparison 里找
-    if not strategy:
-        sc = data.get("strategy_comparison") or []
-        if isinstance(sc, list) and sc:
-            strategy = sc[0] if isinstance(sc[0], dict) else {}
+    strategy = _extract_strategy_payload(data)
 
     # ── 2. trades 从 strategy 里取（新版）或 data 里取（旧版）──
     trades = strategy.get("trades") or data.get("trades") or []
@@ -1678,6 +2018,494 @@ def _parse_summary(data: dict) -> dict:
         "exit_reasons": exit_reasons,
         "trades": trades,
     }
+
+
+# ══════════════════════════════════════════════════════════════
+# ★ 回测 TXT 报告
+# ══════════════════════════════════════════════════════════════
+def _report_number(value, digits: int = 4) -> str:
+    if value is None or value == "":
+        return "-"
+    if isinstance(value, bool):
+        return "是" if value else "否"
+    try:
+        number = float(value)
+    except (TypeError, ValueError):
+        return str(value)
+    if number != number or number in (float("inf"), float("-inf")):
+        return "N/A"
+    return f"{number:,.{digits}f}"
+
+
+def _report_optional_number(value, digits: int = 4) -> str:
+    if value is None or value == "":
+        return "-"
+    return _report_number(value, digits)
+
+
+def _report_percent_value(value, digits: int = 2) -> str:
+    """Format a value that is already expressed in percent."""
+    if value is None or value == "":
+        return "-"
+    try:
+        return f"{float(value):.{digits}f}%"
+    except (TypeError, ValueError):
+        return str(value)
+
+
+def _report_ratio_as_percent(value, digits: int = 2) -> str:
+    """Format a freqtrade ratio field (0.019 -> 1.90%)."""
+    if value is None or value == "":
+        return "-"
+    try:
+        return f"{float(value) * 100:.{digits}f}%"
+    except (TypeError, ValueError):
+        return str(value)
+
+
+def _report_price(value) -> str:
+    if value is None or value == "":
+        return "-"
+    try:
+        text = f"{float(value):.10f}".rstrip("0").rstrip(".")
+        return text or "0"
+    except (TypeError, ValueError):
+        return str(value)
+
+
+def _report_duration(minutes_value) -> str:
+    try:
+        minutes = float(minutes_value)
+    except (TypeError, ValueError):
+        return "-"
+    if minutes != minutes or minutes in (float("inf"), float("-inf")):
+        return "N/A"
+    total_seconds = int(round(minutes * 60))
+    days = total_seconds // 86400
+    hours = (total_seconds % 86400) // 3600
+    mins = (total_seconds % 3600) // 60
+    secs = total_seconds % 60
+    if days:
+        return f"{days}天 {hours:02d}:{mins:02d}:{secs:02d}"
+    return f"{hours:02d}:{mins:02d}:{secs:02d}"
+
+
+def _report_trade_duration(trade: dict) -> str:
+    start_ts = _safe_float(trade.get("open_timestamp"), None)
+    end_ts = _safe_float(trade.get("close_timestamp"), None)
+    if start_ts is not None and end_ts is not None and end_ts >= start_ts:
+        return _report_duration((end_ts - start_ts) / 60000)
+    return _report_duration(trade.get("trade_duration"))
+
+
+def _report_timestamp_ms(value) -> str:
+    try:
+        return datetime.fromtimestamp(
+            float(value) / 1000, tz=timezone.utc
+        ).strftime("%Y-%m-%d %H:%M:%S UTC")
+    except (TypeError, ValueError, OSError, OverflowError):
+        return "-"
+
+
+def _report_bool_text(value) -> str:
+    if value is None:
+        return "-"
+    return "是" if bool(value) else "否"
+
+
+def _raw_group_row(row: dict, name_key: str = "key") -> dict:
+    winrate = _safe_float(row.get("winrate"), None)
+    win_rate = None
+    if winrate is not None:
+        win_rate = winrate * 100 if winrate <= 1 else winrate
+    wins = _safe_int(row.get("wins"), None)
+    losses = _safe_int(row.get("losses"), None)
+    win_text = None
+    if wins is not None or losses is not None:
+        win_text = f"{wins or 0}/{losses or 0}"
+    return {
+        "name": row.get(name_key) or "-",
+        "trades": _safe_int(row.get("trades"), 0),
+        "avg_profit_pct": _safe_float(row.get("profit_mean_pct"), None),
+        "total_profit_usdt": _safe_float(row.get("profit_total_abs"), None),
+        "total_profit_pct": _safe_float(row.get("profit_total_pct"), None),
+        "avg_duration": row.get("duration_avg") or "-",
+        "win_rate": win_rate,
+        "win_text": win_text,
+        "profit_factor": _safe_float(row.get("profit_factor"), None),
+    }
+
+
+def _parsed_pair_row(row: dict) -> dict:
+    trades_count = _safe_int(row.get("trades"), 0)
+    avg_profit_pct = _safe_float(row.get("avg_profit_pct"), None)
+    total_profit_pct = None
+    if avg_profit_pct is not None:
+        total_profit_pct = avg_profit_pct * trades_count
+    return {
+        "name": row.get("pair") or "-",
+        "trades": trades_count,
+        "avg_profit_pct": avg_profit_pct,
+        "total_profit_usdt": _safe_float(row.get("total_profit_usdt"), None),
+        "total_profit_pct": total_profit_pct,
+        "avg_duration": row.get("avg_duration") or "-",
+        "win_rate": _safe_float(row.get("win_rate"), None),
+        "win_text": None,
+        "profit_factor": None,
+    }
+
+
+def _normalized_pair_rows(strategy: dict, parsed: dict) -> list[dict]:
+    raw_rows = strategy.get("results_per_pair")
+    if isinstance(raw_rows, list) and raw_rows:
+        return [
+            _raw_group_row(row)
+            for row in raw_rows
+            if isinstance(row, dict)
+            and str(row.get("key")) != "TOTAL"
+            and _safe_int(row.get("trades"), 0) > 0
+        ]
+    return [
+        _parsed_pair_row(row)
+        for row in (parsed.get("pairs") or [])
+        if isinstance(row, dict)
+    ]
+
+
+def _normalized_enter_tag_rows(strategy: dict) -> list[dict]:
+    raw_rows = strategy.get("results_per_enter_tag")
+    if not isinstance(raw_rows, list):
+        return []
+    return [
+        _raw_group_row(row)
+        for row in raw_rows
+        if isinstance(row, dict)
+        and str(row.get("key")) != "TOTAL"
+        and _safe_int(row.get("trades"), 0) > 0
+    ]
+
+
+def _normalized_exit_rows(strategy: dict, parsed: dict) -> list[dict]:
+    raw_rows = strategy.get("exit_reason_summary")
+    if isinstance(raw_rows, list) and raw_rows:
+        return [
+            _raw_group_row(row)
+            for row in raw_rows
+            if isinstance(row, dict) and str(row.get("key")) != "TOTAL"
+        ]
+    rows = []
+    for row in (parsed.get("exit_reasons") or []):
+        if not isinstance(row, dict):
+            continue
+        wins = _safe_int(row.get("wins"), None)
+        losses = _safe_int(row.get("losses"), None)
+        win_text = None
+        if wins is not None or losses is not None:
+            win_text = f"{wins or 0}/{losses or 0}"
+        rows.append({
+            "name": row.get("reason") or "-",
+            "trades": _safe_int(row.get("exits"), 0),
+            "avg_profit_pct": _safe_float(row.get("avg_profit_pct"), None),
+            "total_profit_usdt": _safe_float(row.get("total_profit_usdt"), None),
+            "total_profit_pct": _safe_float(row.get("total_profit_pct"), None),
+            "avg_duration": row.get("avg_duration") or "-",
+            "win_rate": _safe_float(row.get("win_rate"), None),
+            "win_text": win_text,
+            "profit_factor": None,
+        })
+    return rows
+
+
+def _normalized_left_open_rows(strategy: dict) -> list[dict]:
+    raw_rows = strategy.get("left_open_trades")
+    if not isinstance(raw_rows, list):
+        return []
+    return [
+        _raw_group_row(row)
+        for row in raw_rows
+        if isinstance(row, dict) and str(row.get("key")) != "TOTAL"
+    ]
+
+
+def _append_group_stats(lines: list[str], title: str, rows: list[dict],
+                        name_label: str = "名称") -> None:
+    lines.extend(["", title, "-" * 72])
+    if not rows:
+        lines.append("无记录")
+        return
+
+    lines.append(
+        f"{name_label} | 笔数 | 平均收益% | 总收益USDT | 总收益% | "
+        "平均持仓 | 胜率 | 胜/负 | Profit Factor"
+    )
+    lines.append("-" * 110)
+    for row in rows:
+        lines.append(
+            " | ".join([
+                str(row.get("name") or "-"),
+                _report_number(row.get("trades"), 0),
+                _report_percent_value(row.get("avg_profit_pct"), 2),
+                _report_optional_number(row.get("total_profit_usdt"), 2),
+                _report_percent_value(row.get("total_profit_pct"), 2),
+                str(row.get("avg_duration") or "-"),
+                _report_percent_value(row.get("win_rate"), 1),
+                str(row.get("win_text") or "-"),
+                _report_optional_number(row.get("profit_factor"), 2),
+            ])
+        )
+
+
+def _append_overview(lines: list[str], parsed: dict, strategy: dict) -> None:
+    summary = parsed.get("summary") if isinstance(parsed.get("summary"), dict) else {}
+    lines.extend(["", "【核心指标（与页面一致）】", "-" * 72])
+    items = [
+        ("回测区间", f"{summary.get('backtest_start') or '-'} ~ {summary.get('backtest_end') or '-'}"),
+        ("初始资金", f"{_report_number(summary.get('starting_balance'), 2)} USDT"),
+        ("结束资金", f"{_report_number(summary.get('final_balance'), 2)} USDT"),
+        ("绝对收益", f"{_report_number(summary.get('absolute_profit'), 2)} USDT"),
+        ("总收益率", _report_percent_value(summary.get("total_profit_pct"), 2)),
+        ("年化收益 CAGR", _report_percent_value(summary.get("cagr"), 2)),
+        ("交易次数", _report_number(summary.get("total_trades"), 0)),
+        ("胜率", _report_percent_value(summary.get("win_rate"), 2)),
+        ("最大回撤", _report_percent_value(summary.get("max_drawdown"), 2)),
+        ("Sharpe", _report_number(summary.get("sharpe"), 2)),
+        ("Sortino", _report_number(summary.get("sortino"), 2)),
+        ("Profit Factor", _report_number(summary.get("profit_factor"), 2)),
+        ("最佳交易对", summary.get("best_pair") or "-"),
+        ("最差交易对", summary.get("worst_pair") or "-"),
+    ]
+    for label, value in items:
+        lines.append(f"- {label}: {value}")
+
+    if not strategy:
+        return
+
+    wallet = strategy.get("wallet_stats") if isinstance(strategy.get("wallet_stats"), dict) else {}
+    lines.extend(["", "【扩展指标（Freqtrade 原始结果）】", "-" * 72])
+    extended_items = [
+        ("总成交量", f"{_report_number(strategy.get('total_volume'), 2)} USDT"),
+        ("多头交易数", _report_number(strategy.get("trade_count_long"), 0)),
+        ("空头交易数", _report_number(strategy.get("trade_count_short"), 0)),
+        ("平均每笔收益率", _report_ratio_as_percent(strategy.get("profit_mean"))),
+        ("中位数每笔收益率", _report_ratio_as_percent(strategy.get("profit_median"))),
+        ("期望值 Expectancy", f"{_report_number(strategy.get('expectancy'), 4)} USDT"),
+        ("期望比率 Expectancy Ratio", _report_number(strategy.get("expectancy_ratio"), 4)),
+        ("Calmar", _report_number(strategy.get("calmar"), 2)),
+        ("SQN", _report_number(strategy.get("sqn"), 2)),
+        ("最大回撤金额", f"{_report_number(strategy.get('max_drawdown_abs'), 2)} USDT"),
+    ]
+    if wallet:
+        extended_items.extend([
+            ("钱包最高余额", f"{_report_number(wallet.get('high_balance'), 2)} USDT"),
+            ("钱包最低余额", f"{_report_number(wallet.get('low_balance'), 2)} USDT"),
+            ("回撤起止", f"{wallet.get('drawdown_start') or '-'} ~ {wallet.get('drawdown_end') or '-'}"),
+            ("回撤持续时间", wallet.get("drawdown_duration") or "-"),
+        ])
+    for label, value in extended_items:
+        lines.append(f"- {label}: {value}")
+
+
+def _append_trade_details(lines: list[str], trades: list) -> None:
+    lines.extend(["", "【逐笔交易明细】", "-" * 72])
+    if not trades:
+        lines.append("无交易记录")
+        return
+
+    known_trade_keys = {
+        "pair", "stake_amount", "max_stake_amount", "amount", "open_date",
+        "close_date", "open_rate", "close_rate", "fee_open", "fee_close",
+        "trade_duration", "profit_ratio", "profit_abs", "exit_reason",
+        "initial_stop_loss_abs", "initial_stop_loss_ratio", "stop_loss_abs",
+        "stop_loss_ratio", "min_rate", "max_rate", "is_open", "enter_tag",
+        "leverage", "is_short", "open_timestamp", "close_timestamp", "orders",
+        "funding_fees", "weekday", "hedge_side", "hedge_bot_id", "hedge_label",
+    }
+    known_order_keys = {
+        "amount", "safe_price", "ft_order_side", "order_filled_timestamp",
+        "ft_is_entry", "ft_order_tag", "cost",
+    }
+
+    for index, trade in enumerate(trades, 1):
+        if not isinstance(trade, dict):
+            continue
+        direction = "空" if trade.get("is_short") else "多"
+        status = "未平仓" if trade.get("is_open") else "已平仓"
+        lines.extend([
+            "",
+            "=" * 72,
+            f"交易 #{index}",
+            "=" * 72,
+            f"交易对: {trade.get('pair') or '-'}",
+            f"方向: {direction} ({'SHORT' if trade.get('is_short') else 'LONG'})",
+            *([f"对冲腿: {trade.get('hedge_label') or trade.get('hedge_side') or '-'}"] if trade.get("hedge_side") else []),
+            f"状态: {status}",
+            f"入场时间: {trade.get('open_date') or _report_timestamp_ms(trade.get('open_timestamp'))}",
+            f"平仓时间: {trade.get('close_date') or _report_timestamp_ms(trade.get('close_timestamp'))}",
+            f"持仓时长: {_report_trade_duration(trade)}",
+            f"杠杆: {_report_number(trade.get('leverage'), 2)}x",
+            f"入场标签: {trade.get('enter_tag') or '-'}",
+            f"退出原因: {trade.get('exit_reason') or '-'}",
+            f"开仓价: {_report_price(trade.get('open_rate'))}",
+            f"平仓价: {_report_price(trade.get('close_rate'))}",
+            f"成交数量: {_report_number(trade.get('amount'), 8)}",
+            f"初始保证金: {_report_number(trade.get('stake_amount'), 4)} USDT",
+            f"最大保证金: {_report_number(trade.get('max_stake_amount'), 4)} USDT",
+            f"开仓手续费率: {_report_ratio_as_percent(trade.get('fee_open'), 4)}",
+            f"平仓手续费率: {_report_ratio_as_percent(trade.get('fee_close'), 4)}",
+            f"资金费: {_report_number(trade.get('funding_fees'), 6)} USDT",
+            f"收益率: {_report_ratio_as_percent(trade.get('profit_ratio'), 4)}",
+            f"绝对收益: {_report_number(trade.get('profit_abs'), 4)} USDT",
+            f"初始止损(绝对值/比例): {_report_number(trade.get('initial_stop_loss_abs'), 6)} / {_report_number(trade.get('initial_stop_loss_ratio'), 4)}",
+            f"止损(绝对值/比例): {_report_number(trade.get('stop_loss_abs'), 6)} / {_report_number(trade.get('stop_loss_ratio'), 4)}",
+            f"最低/最高价: {_report_price(trade.get('min_rate'))} / {_report_price(trade.get('max_rate'))}",
+            f"星期(0=周一): {_report_number(trade.get('weekday'), 0)}",
+        ])
+
+        extra_trade = {
+            key: value
+            for key, value in trade.items()
+            if key not in known_trade_keys and value is not None
+        }
+        if extra_trade:
+            lines.append(
+                "其他字段: " + json.dumps(extra_trade, ensure_ascii=False, default=str)
+            )
+
+        orders = trade.get("orders")
+        if isinstance(orders, list) and orders:
+            lines.append(f"订单明细（共 {len(orders)} 笔）:")
+            for order_index, order in enumerate(orders, 1):
+                if not isinstance(order, dict):
+                    continue
+                side_text = {"buy": "买入", "sell": "卖出"}.get(
+                    str(order.get("ft_order_side") or "").lower(),
+                    str(order.get("ft_order_side") or "-"),
+                )
+                kind_text = "开仓单" if order.get("ft_is_entry") else "退出单"
+                lines.append(
+                    f"  #{order_index} | {_report_timestamp_ms(order.get('order_filled_timestamp'))} | "
+                    f"{side_text} | {kind_text} | 标签={order.get('ft_order_tag') or '-'} | "
+                    f"价格={_report_price(order.get('safe_price'))} | "
+                    f"数量={_report_number(order.get('amount'), 8)} | "
+                    f"成本={_report_number(order.get('cost'), 4)} USDT"
+                )
+                extra_order = {
+                    key: value
+                    for key, value in order.items()
+                    if key not in known_order_keys and value is not None
+                }
+                if extra_order:
+                    lines.append(
+                        "      其他字段: "
+                        + json.dumps(extra_order, ensure_ascii=False, default=str)
+                    )
+        else:
+            lines.append("订单明细: 无")
+
+
+def _build_backtest_report_text(job) -> str:
+    parsed = job.result if isinstance(job.result, dict) else {}
+    if not parsed:
+        raise ValueError("回测结果为空")
+
+    summary = parsed.get("summary") if isinstance(parsed.get("summary"), dict) else {}
+    config = parsed.get("config") if isinstance(parsed.get("config"), dict) else {}
+    result_file_name = parsed.get("result_file")
+
+    raw_data = None
+    strategy = {}
+    if isinstance(result_file_name, str) and result_file_name:
+        candidate = (
+            FREQTRADE_DIR
+            / "user_data"
+            / "backtest_results"
+            / Path(result_file_name).name
+        )
+        if candidate.is_file():
+            raw_data = _read_backtest_result_json(candidate)
+            if isinstance(raw_data, dict):
+                strategy = _extract_strategy_payload(raw_data)
+
+    parsed_trades = parsed.get("trades") if isinstance(parsed.get("trades"), list) else []
+    raw_trades = strategy.get("trades") if isinstance(strategy, dict) else None
+    trades = raw_trades if isinstance(raw_trades, list) else parsed_trades
+    report_timerange = config.get("timerange") or (
+        f"{summary.get('backtest_start') or '-'} ~ {summary.get('backtest_end') or '-'}"
+    )
+
+    lines = [
+        "=" * 72,
+        "Freqtrade 回测详细报告",
+        "=" * 72,
+        f"报告生成时间(UTC): {datetime.now(timezone.utc).strftime('%Y-%m-%d %H:%M:%S')}",
+        f"机器人 ID: {job.bot_id}",
+        f"回测任务 ID: {job.job_id}",
+        f"回测方向: {config.get('side') or '-'}",
+        f"策略: {config.get('strategy') or '-'}",
+        f"K线周期: {config.get('timeframe') or '-'}",
+        f"回测区间: {report_timerange}",
+        f"结果文件: {Path(result_file_name).name if isinstance(result_file_name, str) and result_file_name else '-'}",
+    ]
+
+    hedge_meta = parsed.get("hedge") if isinstance(parsed.get("hedge"), dict) else {}
+    if hedge_meta:
+        mode_text = (
+            "联合止盈换币已启用"
+            if hedge_meta.get("joint_switch")
+            else "固定单币回测（未启用联合止盈换币）"
+        )
+        lines.extend([
+            "",
+            "【对冲双腿回测】",
+            "-" * 72,
+            "- 模式: 双腿独立撮合 + 事后合并；未模拟逐 tick 联合止盈换币",
+            f"- 联合止盈换币: {mode_text}",
+            f"- 对冲组: {hedge_meta.get('group_name') or hedge_meta.get('group_id') or '-'}",
+            f"- 固定交易对: {hedge_meta.get('pair') or '-'}",
+        ])
+        for leg in hedge_meta.get("legs") or []:
+            if not isinstance(leg, dict):
+                continue
+            leg_summary = leg.get("summary") if isinstance(leg.get("summary"), dict) else {}
+            lines.append(
+                f"- {leg.get('label') or leg.get('side') or '-'}: "
+                f"{_report_number(leg.get('total_trades', leg_summary.get('total_trades')), 0)} 笔，"
+                f"绝对收益 {_report_number(leg.get('absolute_profit', leg_summary.get('absolute_profit')), 2)} USDT"
+            )
+
+    _append_overview(lines, parsed, strategy)
+    _append_group_stats(
+        lines,
+        "【按交易对统计】",
+        _normalized_pair_rows(strategy, parsed),
+        "交易对",
+    )
+    enter_tag_rows = _normalized_enter_tag_rows(strategy)
+    if enter_tag_rows:
+        _append_group_stats(lines, "【入场标签统计】", enter_tag_rows, "入场标签")
+    _append_group_stats(
+        lines,
+        "【退出原因统计】",
+        _normalized_exit_rows(strategy, parsed),
+        "退出原因",
+    )
+    left_open_rows = _normalized_left_open_rows(strategy)
+    if left_open_rows:
+        _append_group_stats(
+            lines,
+            "【回测结束时仍持仓交易汇总】",
+            left_open_rows,
+            "交易对",
+        )
+    _append_trade_details(lines, trades)
+
+    lines.extend([
+        "",
+        "=" * 72,
+        "报告结束",
+        "=" * 72,
+    ])
+    return "\n".join(lines) + "\n"
 
 
 # ══════════════════════════════════════════════════════════════
@@ -1992,8 +2820,20 @@ async def download_data_start(bot_id: int, req: DownloadDataRequest):
         raise HTTPException(404, "bot not found")
     side = _resolve_backtest_side(bot, req.side)
     _require_historic_market_cap_support(bot, side)
+    hedge_plan = _hedge_backtest_plan(bot, bot_id)
+    hedge_fixed_pair = None
+    if hedge_plan.get("mode") == "fixed":
+        hedge_fixed_pair = (hedge_plan.get("hedge") or {}).get("pair")
+        if not hedge_fixed_pair:
+            raise HTTPException(400, "对冲固定单币回测缺少可用交易对。")
 
-    config_path = _prepare_backtest_config(bot, bot_id, side)
+    config_path = _prepare_backtest_config(
+        bot,
+        bot_id,
+        side,
+        force_fixed_pairs=[hedge_fixed_pair] if hedge_fixed_pair else None,
+        disable_scanner=bool(hedge_fixed_pair),
+    )
 
     with open(config_path, "r", encoding="utf-8") as f:
         cfg = json.load(f)
@@ -2005,12 +2845,14 @@ async def download_data_start(bot_id: int, req: DownloadDataRequest):
     download_timerange = _extend_timerange_start(
         req_timerange, _grid_range_warmup_days(bot, side)
     )
-    scanner_mode = _scanner_config(bot, side) is not None
-    candidates = _backtest_universe_candidates(bot, side)
+    scanner_mode = _scanner_config(bot, side) is not None and not hedge_fixed_pair
+    candidates = [hedge_fixed_pair] if hedge_fixed_pair else _backtest_universe_candidates(bot, side)
     pairs, excluded_pairs = _filter_download_pairs(
         exchange_name, trading_mode, candidates
     )
-    tf_list = _download_timeframes(bot, side, req.timeframe)
+    tf_list = _download_timeframes(
+        bot, side, req.timeframe, scanner_active=not hedge_fixed_pair
+    )
     for pair in pairs:
         for timeframe in set(tf_list) | ({"4h"} if scanner_mode else set()):
             _merge_feather_files(pair, timeframe, data_dir)
@@ -2369,7 +3211,7 @@ def _build_config_for_backtest(bot: dict):
     }
 
 
-def _make_parse_fn(started_at: float):
+def _make_parse_fn(started_at: float, config: dict | None = None):
     """返回一个纯函数：stdout -> dict。started_at 用于过滤旧结果文件。"""
 
     def _parse_from_stdout(stdout: str) -> dict:
@@ -2395,6 +3237,9 @@ def _make_parse_fn(started_at: float):
             print("[backtest] 使用 stdout 解析")
             result = _parse_stdout_report(stdout)
 
+        result["result_file"] = result_file.name if result_file else None
+        result["config"] = config or {}
+
         try:
             _cleanup_old_results(
                 FREQTRADE_DIR / "user_data" / "backtest_results",
@@ -2408,6 +3253,163 @@ def _make_parse_fn(started_at: float):
     return _parse_from_stdout
 
 
+def _hedge_leg_public(leg: dict, result: dict | None = None) -> dict:
+    item = {
+        "bot_id": leg["bot_id"],
+        "side": leg["side"],
+        "label": leg.get("label"),
+        "name": leg["bot"].get("name"),
+    }
+    if isinstance(result, dict):
+        item["summary"] = result.get("summary")
+        item["result_file"] = result.get("result_file")
+        item["total_trades"] = (result.get("summary") or {}).get("total_trades")
+        item["absolute_profit"] = (result.get("summary") or {}).get("absolute_profit")
+    return item
+
+
+def _start_hedge_backtest(bot_id: int, req: BacktestRequest, plan: dict, timerange: str):
+    hedge = plan.get("hedge") or {}
+    legs = hedge.get("legs") or []
+    if len(legs) != 2:
+        raise HTTPException(400, "对冲回测需要同时存在多、空两条腿机器人。")
+    mode = plan.get("mode") or "fixed"
+    timeframe = req.timeframe or "30m"
+    manifest = None
+    if mode == "joint":
+        for leg in legs:
+            manifest = _load_scanner_manifest(
+                leg["bot"], leg["bot_id"], leg["side"], timerange, timeframe
+            )
+            if manifest is not None:
+                break
+        if manifest is None:
+            raise HTTPException(
+                400,
+                "联合止盈换币回测需要先完成两阶段历史筛选数据下载，请重新点击「下载数据」。",
+            )
+
+    prepared = []
+    cleanup_paths = []
+    excluded_pairs = []
+    for leg in legs:
+        kwargs = {}
+        if mode == "fixed":
+            pair = hedge.get("pair")
+            kwargs = {
+                "force_fixed_pairs": [pair] if pair else [],
+                "disable_scanner": True,
+            }
+        else:
+            kwargs = {
+                "scanner_manifest": manifest,
+                "require_scanner_manifest": True,
+            }
+        config_path = _prepare_backtest_config(
+            leg["bot"],
+            leg["bot_id"],
+            leg["side"],
+            timerange=timerange,
+            timeframe=timeframe,
+            **kwargs,
+        )
+        config_path, leg_excluded, leg_cleanup = _preflight_backtest_config(config_path)
+        excluded_pairs.extend(leg_excluded)
+        cleanup_paths.extend(leg_cleanup)
+        prepared.append({**leg, "config_path": config_path, "excluded_pairs": leg_excluded})
+
+    job = create_job(bot_id)
+    job.cleanup_paths.extend(cleanup_paths)
+    started_at = time.time()
+
+    def _pipeline(run_command):
+        leg_results = {}
+        total = len(prepared)
+        for index, leg in enumerate(prepared):
+            strategy_type = leg["bot"].get("strategyType") or "dca"
+            strategy = strategy_class(strategy_type, leg["side"])
+            if not strategy:
+                return {"success": False, "error": f"未知策略类型: {strategy_type}/{leg['side']}"}
+            cmd = [
+                FREQTRADE_EXE,
+                "backtesting",
+                "--config", str(leg["config_path"]),
+                "--strategy", strategy,
+                "-i", timeframe,
+                "--timerange", timerange,
+                "--cache", "day",
+                "--export", "trades",
+            ]
+            job.set_progress(
+                f"对冲回测 {leg.get('label') or leg['side']}（{index + 1}/{total}）",
+                index,
+                total,
+                (index * (100.0 / total), (index + 1) * (100.0 / total)),
+            )
+            response = run_command(
+                cmd,
+                str(FREQTRADE_DIR),
+                f"对冲回测 {leg.get('label') or leg['side']}",
+            )
+            if not response.get("success"):
+                return {
+                    "success": False,
+                    "error": response.get("error") or response.get("stdout", "")[-3000:],
+                }
+            parse_fn = _make_parse_fn(
+                started_at,
+                config={
+                    "side": leg["side"],
+                    "timeframe": timeframe,
+                    "timerange": timerange,
+                    "strategy": strategy,
+                    "hedge_leg": leg.get("label"),
+                },
+            )
+            leg_results[leg["side"]] = parse_fn(response.get("stdout") or "")
+        by_side = {leg["side"]: leg for leg in prepared}
+        long_leg = by_side.get("long") or prepared[0]
+        short_leg = by_side.get("short") or prepared[-1]
+        merge_meta = {
+            "mode": mode,
+            "pair": hedge.get("pair"),
+            "timeframe": timeframe,
+            "timerange": timerange,
+            "joint_switch": bool(hedge.get("joint_switch")),
+            "group_id": hedge.get("group_id"),
+            "group_name": hedge.get("group_name"),
+            "long": _hedge_leg_public(long_leg, leg_results.get("long")),
+            "short": _hedge_leg_public(short_leg, leg_results.get("short")),
+            "legs": [
+                _hedge_leg_public(leg, leg_results.get(leg["side"]))
+                for leg in prepared
+            ],
+            "note": "双腿独立撮合 + 事后合并；未模拟逐 tick 联合止盈换币。",
+        }
+        return {
+            "success": True,
+            **_merge_hedge_results(
+                leg_results.get("long") or {},
+                leg_results.get("short") or {},
+                merge_meta,
+            ),
+        }
+
+    run_pipeline_async(job, _pipeline)
+    return {
+        "job_id": job.job_id,
+        "status": job.status,
+        "bot_id": bot_id,
+        "hedge": {
+            "mode": mode,
+            "pair": hedge.get("pair"),
+            "joint_switch": bool(hedge.get("joint_switch")),
+            "legs": [_hedge_leg_public(leg) for leg in prepared],
+        },
+        "excluded_pairs": excluded_pairs,
+    }
+
+
 @router.post("/{bot_id}/backtest/start")
 async def start_backtest(bot_id: int, req: BacktestRequest):
     if not FREQTRADE_EXE:
@@ -2416,6 +3418,10 @@ async def start_backtest(bot_id: int, req: BacktestRequest):
     bot = BotManager.get(bot_id)
     if not bot:
         raise HTTPException(404, "bot not found")
+    hedge_plan = _hedge_backtest_plan(bot, bot_id)
+    if hedge_plan.get("mode") in ("fixed", "joint"):
+        timerange = req.timerange or _default_timerange()
+        return _start_hedge_backtest(bot_id, req, hedge_plan, timerange)
     side = _resolve_backtest_side(bot, req.side)
     _require_historic_market_cap_support(bot, side)
 
@@ -2468,7 +3474,15 @@ async def start_backtest(bot_id: int, req: BacktestRequest):
         job=job,
         cmd=cmd,
         cwd=str(FREQTRADE_DIR),
-        parse_result_fn=_make_parse_fn(started_at),  # ← 传入启动时间
+        parse_result_fn=_make_parse_fn(  # ← 传入启动时间和报告元数据
+            started_at,
+            config={
+                "side": side,
+                "timeframe": req.timeframe,
+                "timerange": timerange,
+                "strategy": strategy,
+            },
+        ),
     )
 
     return {
@@ -2489,6 +3503,36 @@ async def backtest_progress(bot_id: int, job_id: str):
 
     finished = job.status in ("success", "failed", "cancelled")
     return job.to_public(include_result=finished)
+
+
+@router.get("/{bot_id}/backtest/report/{job_id}")
+async def download_backtest_report(bot_id: int, job_id: str):
+    job = get_job(job_id)
+    if not job:
+        raise HTTPException(404, "job not found")
+    if job.bot_id != bot_id:
+        raise HTTPException(400, "job / bot 不匹配")
+    if job.kind != "backtest":
+        raise HTTPException(400, "job 不是回测任务")
+    if job.status != "success" or not isinstance(job.result, dict):
+        raise HTTPException(400, "回测尚未成功完成，无法生成报告")
+
+    try:
+        report_text = _build_backtest_report_text(job)
+    except ValueError as exc:
+        raise HTTPException(400, str(exc)) from exc
+    except Exception as exc:
+        raise HTTPException(500, f"生成回测报告失败：{exc}") from exc
+
+    filename = (
+        f"backtest_report_bot{bot_id}_{job_id}_"
+        f"{datetime.now(timezone.utc).strftime('%Y%m%d_%H%M%S')}.txt"
+    )
+    return Response(
+        content=report_text,
+        media_type="text/plain; charset=utf-8",
+        headers={"Content-Disposition": f'attachment; filename="{filename}"'},
+    )
 
 
 @router.post("/{bot_id}/backtest/cancel/{job_id}")

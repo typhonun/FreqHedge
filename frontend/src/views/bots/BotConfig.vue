@@ -85,7 +85,7 @@
                       >
                         <el-radio-button value="manual">手动选择</el-radio-button>
                         <el-radio-button value="scanner">多因子筛选</el-radio-button>
-                        <el-radio-button v-if="strategyType === 'grid' && !isCopy" value="hedge">对冲模式</el-radio-button>
+                        <el-radio-button v-if="strategyType === 'grid'" value="hedge">对冲模式</el-radio-button>
                       </el-radio-group>
                       <div v-if="isPairSelectionModeLocked" class="inline-field__hint text-warning" style="margin-top: 4px;">
                         机器人启动后不可更改选币模式，如需更换请新建机器人
@@ -597,7 +597,7 @@
 
       <!-- ============ 右列：回测区域 ============ -->
       <div class="config-right">
-        <el-card class="backtest-card" shadow="never">
+        <el-card class="backtest-card" shadow="never" :class="{ 'is-running': isAnyRunning }">
           <template #header>
             <div class="bt-header">
               <span class="bt-header__title">回测</span>
@@ -655,7 +655,7 @@
           </template>
 
           <el-alert
-            v-if="downloadExcludedPairs.length"
+            v-if="downloadExcludedPairs.length && !isAnyRunning"
             class="bt-preflight-alert"
             type="warning"
             :closable="true"
@@ -665,7 +665,7 @@
           />
 
           <el-alert
-            v-if="backtestExcludedPairs.length"
+            v-if="backtestExcludedPairs.length && !isAnyRunning"
             class="bt-preflight-alert"
             type="warning"
             :closable="true"
@@ -773,14 +773,27 @@
 
           <el-empty
             v-else-if="!backtestResult"
+            :image-size="72"
             description="选择时间区间后，点击下方「回测」按钮查看结果"
           />
 
           <div v-else class="backtest-result">
-            <!-- ★ 新增：回测时间范围展示 -->
-            <div class="bt-range-header" v-if="backtestResult.summary.backtest_start">
-              <el-icon><Calendar /></el-icon>
-              回测范围：{{ backtestResult.summary.backtest_start }} ~ {{ backtestResult.summary.backtest_end }}
+            <div class="bt-result-toolbar">
+              <!-- ★ 新增：回测时间范围展示 -->
+              <div class="bt-range-header" v-if="backtestResult.summary.backtest_start">
+                <el-icon><Calendar /></el-icon>
+                回测范围：{{ backtestResult.summary.backtest_start }} ~ {{ backtestResult.summary.backtest_end }}
+              </div>
+              <el-button
+                class="bt-report-button"
+                size="small"
+                :icon="Download"
+                :loading="downloadingReport"
+                title="下载包含汇总指标与逐笔订单明细的 TXT 报告"
+                @click="handleDownloadBacktestReport"
+              >
+                {{ downloadingReport ? '生成中…' : '下载详细报告' }}
+              </el-button>
             </div>
 
             <div class="bt-summary">
@@ -962,36 +975,6 @@
               </svg>
             </div>
           </div>
-          <div v-if="!downloading && downloadJobId" class="bt-log-archive">
-            <el-button
-              size="small"
-              text
-              :icon="View"
-              @click="toggleDownloadLogs"
-            >
-              {{ downloadLogsVisible ? '隐藏最近下载日志' : '查看最近下载日志' }}
-            </el-button>
-            <pre
-              v-if="downloadLogsVisible"
-              ref="downloadLogPanel"
-              class="bt-log-view"
-            >{{ downloadLogText }}</pre>
-          </div>
-          <div v-if="!backtesting && backtestJobId" class="bt-log-archive">
-            <el-button
-              size="small"
-              text
-              :icon="View"
-              @click="toggleBacktestLogs"
-            >
-              {{ backtestLogsVisible ? '隐藏最近回测日志' : '查看最近回测日志' }}
-            </el-button>
-            <pre
-              v-if="backtestLogsVisible"
-              ref="backtestLogPanel"
-              class="bt-log-view"
-            >{{ backtestLogText }}</pre>
-          </div>
         </el-card>
       </div>
     </div>
@@ -1059,6 +1042,7 @@ import { getStrategyDef } from '@/config/strategyRegistry.js'
 import {
   startBacktest,
   getBacktestProgress,
+  downloadBacktestReport,
   cancelBacktest,
   startDownload,
   getDownloadProgress,
@@ -1153,7 +1137,7 @@ const isSinglePair = computed(() =>
 
 // 对冲模式：仅网格策略可用，单币多空对冲，保存时自动创建多/空两个机器人
 const isHedgeMode = computed(() =>
-  pairSelectMode.value === 'hedge' && strategyType.value === 'grid' && !isCopy.value
+  pairSelectMode.value === 'hedge' && strategyType.value === 'grid'
 )
 // 多因子/对冲都走「智能区间 + 动态白名单」的扫描器式配置
 const isScannerLikeMode = computed(() =>
@@ -1315,9 +1299,9 @@ const loadBotDetail = async () => {
     const persistedScannerMode =
       (strategyType.value === 'grid' && !!persistedGridConfig?.grid?.smart_range_mode) ||
       persistedDcaScanner
-    // 对冲模式：gridConfig.grid.hedge_mode 标记（复制时剥离，按普通多因子处理）
+    // 对冲模式：gridConfig.grid.hedge_mode 标记
     const persistedGridHedge =
-      strategyType.value === 'grid' && !isCopy.value && !!persistedGridConfig?.grid?.hedge_mode
+      strategyType.value === 'grid' && !!persistedGridConfig?.grid?.hedge_mode
 
     const dir = (() => {
       const l = !!data.enableLong
@@ -1364,9 +1348,11 @@ const loadBotDetail = async () => {
         botBaseInfo.value.tradingMode = 'futures'
       }
       cachedHedgePairs.value = JSON.parse(JSON.stringify(botBaseInfo.value.pair))
-      // 还原原始组名（去掉 -多/-空 后缀）和原始总资金（单边 × 2）
-      const origName = String(data.name || '').replace(/-多$|-空$/, '') || 'hedge'
-      botBaseInfo.value.name = origName
+      // 编辑时还原原始组名（去掉 -多/-空 后缀）；复制时保留空名称，避免复用原对冲组名
+      if (!isCopy.value) {
+        const origName = String(data.name || '').replace(/-多$|-空$/, '') || 'hedge'
+        botBaseInfo.value.name = origName
+      }
       const singleCapital = Number(data.capital) || 0
       if (singleCapital > 0) {
         botBaseInfo.value.capital = singleCapital * 2
@@ -1401,6 +1387,12 @@ const loadBotDetail = async () => {
     const raw = strategyDef.value.unwrap(data, configDir)
     if (raw) {
       deepMerge(strategyConfig, raw)
+    }
+
+    // 复制对冲机器人时断开与原对冲组的关联，保存时会生成新的 peer 关系
+    if (isCopy.value && strategyConfig.grid?.hedge_mode) {
+      strategyConfig.grid.hedge_peer_id = null
+      strategyConfig.grid.hedge_group = ''
     }
 
     // ★ DCA 特有：维护 sideFields（entryRsiValue / dcaLevels）
@@ -2119,7 +2111,7 @@ const buildPayload = () => {
     }
   }
 
-  // ★ 非对冲模式清除对冲标记（含从对冲切走/复制对冲机器人），避免后端误判
+  // ★ 非对冲模式清除对冲标记（含从对冲切走），避免后端误判
   if (strategyConfig.grid && pairSelectMode.value !== 'hedge') {
     strategyConfig.grid.hedge_mode = false
     delete strategyConfig.grid.hedge_side
@@ -2207,7 +2199,7 @@ const buildHedgePayloads = () => {
   // UI 上破位止损开关随面板方向变化：编辑空头机器人时操作的是 stop_above_upper
   const ownSide = grid.hedge_side === 'short' ? 'short' : 'long'
   const stopVal = ownSide === 'short' ? !!grid.stop_above_upper : !!grid.stop_below_lower
-  const peerId = grid.hedge_peer_id ?? null
+  const peerId = isCopy.value ? null : (grid.hedge_peer_id ?? null)
 
   const mk = (side) => {
     const p = JSON.parse(JSON.stringify(tpl))
@@ -2437,7 +2429,7 @@ const revertToSnapshot = async () => {
   }
 }
 
-// 对冲模式保存：新建时一次创建「名称-多」「名称-空」两个机器人并互写 peer_id；
+// 对冲模式保存：新建/复制时复用草稿 bot 作为其中一侧并补建对侧，互写 peer_id；
 // 编辑时更新本侧 + 对侧（对侧缺失则补建）
 const saveHedgeBots = async () => {
   const items = buildHedgePayloads()
@@ -2458,12 +2450,12 @@ const saveHedgeBots = async () => {
     })
   }
 
-  if (isEdit.value) {
+  if (isEdit.value || isCopy.value) {
     const ownSide = strategyConfig.grid?.hedge_side || 'long'
     const ownItem = items.find(i => i.side === ownSide) || longItem
     const peerItem = items.find(i => i.side !== ownItem.side)
     const ownId = Number(botId.value)
-    let peerId = Number(strategyConfig.grid?.hedge_peer_id) || null
+    let peerId = isCopy.value ? null : Number(strategyConfig.grid?.hedge_peer_id || null)
 
     await updateBot(ownId, ownItem.data)
 
@@ -2989,6 +2981,9 @@ const backtestJobId = ref(null)
 const backtestStage = ref('')
 const backtestPercent = ref(0)
 const backtestElapsed = ref(0)
+const downloadingReport = ref(false)
+// 下载或回测任一运行中，用于隐藏下载相关的预检/日志等区块，避免布局拥挤
+const isAnyRunning = computed(() => downloading.value || backtesting.value)
 const downloadExcludedPairs = ref([])
 const downloadExcludedSummary = computed(() => {
   const shown = downloadExcludedPairs.value.slice(0, 12)
@@ -3196,6 +3191,54 @@ const handleCancelBacktest = async () => {
   }
 }
 
+const handleDownloadBacktestReport = async () => {
+  if (downloadingReport.value) return
+  if (!botId.value || !backtestJobId.value || !backtestResult.value) return
+
+  downloadingReport.value = true
+  try {
+    const res = await downloadBacktestReport(botId.value, backtestJobId.value)
+    const blob = res?.data
+    if (!(blob instanceof Blob)) {
+      throw new Error('回测报告响应不是文件')
+    }
+
+    const disposition = res?.headers?.['content-disposition'] || ''
+    const match = disposition.match(/filename\*?=(?:UTF-8'')?"?([^";]+)"?/i)
+    const filename = match?.[1]
+      ? decodeURIComponent(match[1])
+      : `backtest_report_bot${botId.value}_${backtestJobId.value}.txt`
+
+    const url = URL.createObjectURL(blob)
+    const link = document.createElement('a')
+    link.href = url
+    link.download = filename
+    document.body.appendChild(link)
+    link.click()
+    link.remove()
+    setTimeout(() => URL.revokeObjectURL(url), 0)
+    ElMessage.success('回测报告已下载')
+  } catch (e) {
+    console.error(e)
+    let message = '回测报告下载失败'
+    const data = e?.response?.data
+    if (data instanceof Blob) {
+      try {
+        const text = await data.text()
+        const parsed = JSON.parse(text)
+        message = parsed?.detail || message
+      } catch {
+        // 保留默认错误提示
+      }
+    } else if (data?.detail) {
+      message = data.detail
+    }
+    ElMessage.error(message)
+  } finally {
+    downloadingReport.value = false
+  }
+}
+
 /* ══════════════════════════════════════════════════════════════════
  * 16. 下载数据 / 保存策略 / 保存并启动 / 返回
  * ══════════════════════════════════════════════════════════════════ */
@@ -3289,12 +3332,17 @@ const handleSaveAndStart = async () => {
   if (isCopy.value) {
     saving.value = true
     try {
-      const payload = buildPayload()
-      await updateBot(botId.value, payload)
-      isDraft.value = false
-      axios.post(`${API}/bots/${botId.value}/start`).catch((e) => {
-        console.warn('[copy] start 失败', e)
-      })
+      if (isHedgeMode.value) {
+        const ok = await saveHedgeBots()
+        if (!ok) return
+      } else {
+        const payload = buildPayload()
+        await updateBot(botId.value, payload)
+        isDraft.value = false
+        axios.post(`${API}/bots/${botId.value}/start`).catch((e) => {
+          console.warn('[copy] start 失败', e)
+        })
+      }
       ElMessage.success('复制成功')
       router.push({ name: 'BotList' })
     } catch (e) {
@@ -3859,10 +3907,20 @@ onUnmounted(() => {
   display: flex;
   flex-direction: column;
 }
+/* 内容自上而下排列，避免整体居中导致各区块挤在一起 */
 .backtest-card :deep(.el-card__body) {
   flex: 1;
   display: flex;
-  align-items: center;
+  flex-direction: column;
+  justify-content: flex-start;
+  gap: 12px;
+  overflow: auto;
+}
+/* 仅空状态时居中展示 */
+.backtest-card:not(.is-running) :deep(.el-card__body) > .el-empty {
+  flex: 1;
+  align-self: stretch;
+  display: flex;
   justify-content: center;
 }
 
@@ -3996,16 +4054,6 @@ onUnmounted(() => {
   justify-content: flex-end;
   gap: 8px;
 }
-.bt-log-archive {
-  width: 100%;
-  display: flex;
-  flex-direction: column;
-  align-items: flex-end;
-  gap: 8px;
-}
-.bt-log-archive .bt-log-view {
-  width: 100%;
-}
 .bt-log-view {
   max-height: 260px;
   margin: 0;
@@ -4031,7 +4079,22 @@ onUnmounted(() => {
   padding: 4px;
 }
 
-/* 加在 .backtest-result 下面 */
+.bt-result-toolbar {
+  display: flex;
+  align-items: center;
+  gap: 12px;
+  flex-wrap: wrap;
+}
+.bt-result-toolbar .bt-range-header {
+  flex: 1;
+  min-width: 0;
+  margin-bottom: 0;
+}
+.bt-report-button {
+  margin-left: auto;
+  flex-shrink: 0;
+}
+
 .bt-range-header {
   display: flex;
   align-items: center;
@@ -4041,7 +4104,6 @@ onUnmounted(() => {
   background: var(--el-fill-color-light);
   padding: 8px 12px;
   border-radius: 6px;
-  margin-bottom: 4px;
 }
 
 /* 原先的网格是 3 列，现在增加了两个指标（11个），改为 4 列更紧凑好看 */

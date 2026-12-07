@@ -1531,6 +1531,71 @@ class GridBotBase(DcaTpBotBase):
                 except Exception:
                     lev = 1.0
 
+            # ★ 自愈兜底：账本中低于可成交下限的"尘埃格"会让 deferred 批次合并
+            #   覆盖全部持仓，触发"最近格覆盖全部实际持仓"护栏造成死锁。
+            #   这里主动把尘埃格并入相邻格（仅改账本，不提前卖出），
+            #   保证后续每次减仓批次数量都小于实际持仓。
+            if len(positions) > 1:
+                try:
+                    heal_min_qty, _, _ = self._get_amount_limits(trade)
+                    heal_min_qty = float(heal_min_qty or 0.0)
+                except Exception:
+                    heal_min_qty = 0.0
+                heal_total = 0.0
+                for _v in positions.values():
+                    try:
+                        heal_total += float((_v or {}).get("qty", 0.0) or 0.0)
+                    except (TypeError, ValueError):
+                        pass
+                heal_guard = 0
+                while len(positions) > 1 and heal_guard < 16:
+                    heal_guard += 1
+                    dust_key = None
+                    dust_qty = 0.0
+                    dust_entry = 0.0
+                    for k, v in positions.items():
+                        if not isinstance(v, dict):
+                            continue
+                        try:
+                            q = float(v.get("qty", 0.0) or 0.0)
+                            e = float(v.get("entry", 0.0) or 0.0)
+                        except (TypeError, ValueError):
+                            continue
+                        if q <= 0 or not np.isfinite(q):
+                            continue
+                        slot_margin = (q * e) / lev if lev > 0 and e > 0 else q * e
+                        is_dust = (
+                            (heal_min_qty > 0 and q < heal_min_qty)
+                            or (heal_total > 0 and q <= heal_total * 0.002)
+                            or (0 < slot_margin < 0.5)
+                        )
+                        if is_dust and (dust_key is None or q < dust_qty):
+                            dust_key, dust_qty, dust_entry = k, q, e
+                    if dust_key is None:
+                        break
+                    try:
+                        didx = int(dust_key)
+                    except (TypeError, ValueError):
+                        break
+                    slot = positions.get(dust_key)
+                    merged_idx = self._merge_smallest_reduce_slot(
+                        trade, positions, [(didx, dust_entry, slot or {})]
+                    )
+                    if merged_idx is None:
+                        break
+                    positions = self._get_grid_positions(trade)
+                    heal_total = 0.0
+                    for _v in positions.values():
+                        try:
+                            heal_total += float((_v or {}).get("qty", 0.0) or 0.0)
+                        except (TypeError, ValueError):
+                            pass
+                    logger.info(
+                        f"{GRID_TAG} 自愈合并尘埃格 | {trade.pair} | "
+                        f"格位={dust_key} 建仓={dust_entry:.4f} 数量={dust_qty:.6f} | "
+                        f"剩余格位={len(positions)}"
+                    )
+
             if not positions:
                 trade_stake = float(getattr(trade, "stake_amount", 0) or 0)
                 if actual_amount > 0 and trade_stake > 0 and np.isfinite(trade_stake):
@@ -1792,8 +1857,17 @@ class GridBotBase(DcaTpBotBase):
                     return None
 
                 requested_qty = sum(item[2] for item in closed)
+                batch_idxs = {int(item[0]) for item in to_close}
+                position_idxs = {int(k) for k in positions.keys()}
+                covers_all_slots = bool(position_idxs) and batch_idxs == position_idxs
+
+                # 真·账本虚增护栏：仅当"单个格位"的账本数量就覆盖全部实际持仓、
+                # 且账本里还残留其它格位时才跳过（说明账本数量不可信）。
+                # 不能用批次总量判断——deferred 合并后批次=全部格位是正常情形，
+                # 用批次总量判断会把正常全平误判成账本错乱，造成永久死锁。
                 if (
-                        actual_amount > 0
+                        len(to_close) == 1
+                        and actual_amount > 0
                         and requested_qty >= actual_amount - 1e-9
                         and len(positions) > 1
                 ):
@@ -1804,6 +1878,26 @@ class GridBotBase(DcaTpBotBase):
                         f"格位数={len(positions)}"
                     )
                     return None
+
+                # 减仓批次覆盖全部网格格位且数量≈实际持仓：经济上等价于整笔平仓，
+                # 走 grid_reduce_full 而不是死锁跳过（同时清理 deferred，防止死循环）。
+                if (
+                        covers_all_slots
+                        and actual_amount > 0
+                        and trade_stake > 0
+                        and requested_qty >= actual_amount - 1e-9
+                ):
+                    self._pending_reduce.pop(trade.id, None)
+                    self._set(trade, "grid_pending_reduce", [])
+                    self._set(trade, "grid_deferred_reduce", [])
+                    self._set(trade, "grid_cleanup_pending", True)
+                    logger.warning(
+                        f"{GRID_TAG} 减仓批次覆盖全部网格格位且数量≈实际持仓，"
+                        f"按整笔平仓处理 | Pair={trade.pair} | "
+                        f"批次数量={requested_qty:.6f} | 实际持仓={actual_amount:.6f} | "
+                        f"格位数={len(positions)}"
+                    )
+                    return -float(trade_stake), "grid_reduce_full"
 
                 # Only a final grid whose quantity covers the whole position may close the trade.
                 if (
@@ -2443,6 +2537,12 @@ class GridBotBase(DcaTpBotBase):
                 if not np.isfinite(scale) or scale <= 0:
                     scale = 1.0
 
+                try:
+                    _rd_min_qty, _, _ = self._get_amount_limits(trade)
+                    _rd_min_qty = float(_rd_min_qty or 0.0)
+                except Exception:
+                    _rd_min_qty = 0.0
+
                 for idx, slot in pending_slots.items():
                     s_entry = float(slot.get("entry", 0.0) or 0.0)
                     s_qty = float(slot.get("qty", 0.0) or 0.0)
@@ -2455,7 +2555,15 @@ class GridBotBase(DcaTpBotBase):
                                                                                                     filled_price - s_entry) * closed_qty
                     est_fee = (s_entry + filled_price) * closed_qty * (fee_rate / 2.0)
                     batch_realized_pnl += (gross - est_fee)
-                    if remaining_qty <= 1e-12:
+                    # 尘埃残量（低于交易所最小数量、或不足原格 0.5%）不再留账：
+                    # 残渣格会被 deferred 机制反复并入减仓批次，最终触发
+                    # "最近格覆盖全部持仓"护栏造成死锁。
+                    is_dust = (
+                        remaining_qty <= 1e-12
+                        or (_rd_min_qty > 0 and remaining_qty < _rd_min_qty)
+                        or remaining_qty <= s_qty * 0.005
+                    )
+                    if is_dust:
                         positions.pop(str(idx), None)
                     else:
                         new_slot = dict(slot)
@@ -2472,8 +2580,13 @@ class GridBotBase(DcaTpBotBase):
                     trade,
                     "grid_deferred_reduce",
                     sorted(
-                        idx for idx in pending_reduce_set
+                        idx
+                        for idx in pending_reduce_set
                         if str(int(idx)) in positions
+                        and float(
+                            (positions.get(str(int(idx))) or {}).get("qty", 0.0) or 0.0
+                        )
+                        > max(1e-12, _rd_min_qty)
                     ),
                 )
 

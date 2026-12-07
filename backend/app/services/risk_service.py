@@ -390,7 +390,7 @@ class RiskService:
                 continue
             hedge_group = str(grid.get("hedge_group") or f"bot_{bot_id}")
             hedge_side = str(grid.get("hedge_side") or "long").lower()
-            if not grid.get("hedge_joint_switch", True):
+            if not grid.get("hedge_joint_switch", False):
                 logger.info(
                     f"[Combo] 对冲组 {hedge_group} 机器人 {bot_id} 关闭了联合止盈换币，跳过"
                 )

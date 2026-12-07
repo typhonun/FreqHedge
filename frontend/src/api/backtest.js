@@ -29,6 +29,14 @@ export async function getBacktestProgress(botId, jobId) {
   return data
 }
 
+/** ★ 下载回测 TXT 报告（返回完整 axios response，便于读取文件名） */
+export async function downloadBacktestReport(botId, jobId) {
+  return axios.get(
+    `${API}/bots/${botId}/backtest/report/${jobId}`,
+    { responseType: 'blob' }
+  )
+}
+
 /** ★ 取消回测 */
 export async function cancelBacktest(botId, jobId) {
   const { data } = await axios.post(
