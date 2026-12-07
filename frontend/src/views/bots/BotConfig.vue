@@ -654,6 +654,26 @@
             </div>
           </template>
 
+          <el-alert
+            v-if="downloadExcludedPairs.length"
+            class="bt-preflight-alert"
+            type="warning"
+            :closable="true"
+            :title="`下载预检已过滤 ${downloadExcludedPairs.length} 个不支持的交易对`"
+            :description="downloadExcludedSummary"
+            @close="downloadExcludedPairs = []"
+          />
+
+          <el-alert
+            v-if="backtestExcludedPairs.length"
+            class="bt-preflight-alert"
+            type="warning"
+            :closable="true"
+            :title="`预检已过滤 ${backtestExcludedPairs.length} 个不支持的交易对`"
+            :description="backtestExcludedSummary"
+            @close="backtestExcludedPairs = []"
+          />
+
           <div v-if="downloading" class="bt-progress">
             <el-progress
               :percentage="Math.min(100, Math.round(downloadPercent))"
@@ -2969,6 +2989,20 @@ const backtestJobId = ref(null)
 const backtestStage = ref('')
 const backtestPercent = ref(0)
 const backtestElapsed = ref(0)
+const downloadExcludedPairs = ref([])
+const downloadExcludedSummary = computed(() => {
+  const shown = downloadExcludedPairs.value.slice(0, 12)
+  const details = shown.map(item => `${item.pair}（${item.reason}）`).join('、')
+  const remaining = downloadExcludedPairs.value.length - shown.length
+  return remaining > 0 ? `${details}，另有 ${remaining} 个` : details
+})
+const backtestExcludedPairs = ref([])
+const backtestExcludedSummary = computed(() => {
+  const shown = backtestExcludedPairs.value.slice(0, 12)
+  const details = shown.map(item => `${item.pair}（${item.reason}）`).join('、')
+  const remaining = backtestExcludedPairs.value.length - shown.length
+  return remaining > 0 ? `${details}，另有 ${remaining} 个` : details
+})
 let pollTimer = null
 let elapsedTimer = null
 
@@ -3125,6 +3159,7 @@ const handleBacktest = async () => {
 
   backtesting.value = true
   backtestResult.value = null
+  backtestExcludedPairs.value = []
   backtestStage.value = '提交任务'
   backtestPercent.value = 0
   backtestElapsed.value = 0
@@ -3141,6 +3176,7 @@ const handleBacktest = async () => {
     })
     const data = res?.data || res
     backtestJobId.value = data.job_id
+    backtestExcludedPairs.value = data.excluded_pairs || []
     startPolling(botId.value, data.job_id)
   } catch (e) {
     backtesting.value = false
@@ -3205,6 +3241,7 @@ const handleDownloadData = async () => {
   downloadLogsVisible.value = false
   downloadLogText.value = ''
   downloadLogCursor.value = 0
+  downloadExcludedPairs.value = []
 
   try {
     const res = await startDownload(botId.value, {
@@ -3213,6 +3250,7 @@ const handleDownloadData = async () => {
       timerange,
     })
     const data = res?.data || res
+    downloadExcludedPairs.value = data.excluded_pairs || []
 
     if (data.skipped) {
       downloading.value = false

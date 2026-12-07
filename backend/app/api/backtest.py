@@ -427,9 +427,221 @@ def _require_historic_market_cap_support(bot: dict, side: str) -> None:
 
 
 _backtest_universe_cache: dict[tuple[str, str], tuple[float, list[str]]] = {}
+_backtest_preflight_cache: dict[tuple[str, str, tuple[str, ...]], tuple[float, dict]] = {}
+_backtest_market_cache: dict[tuple[str, str], tuple[float, dict]] = {}
+_backtest_exchange_data_cache: dict[tuple[str, str], tuple[float, dict, dict]] = {}
 
 
-def _backtest_universe_pairs(bot: dict, side: str | None = None) -> list[str]:
+def _backtest_market_preflight(
+    exchange_name: str, trading_mode: str, pairs: list[str]
+) -> tuple[set[str], dict[str, str]]:
+    """Keep only active markets supported by the backtest exchange and leverage data."""
+    cache_key = (exchange_name.lower(), trading_mode, tuple(sorted(set(pairs))))
+    cached = _backtest_preflight_cache.get(cache_key)
+    if cached and time.time() - cached[0] < 300:
+        return cached[1]["valid"], cached[1]["excluded"]
+
+    exchange_key = (exchange_name.lower(), trading_mode)
+    exchange_data = _backtest_exchange_data_cache.get(exchange_key)
+    exchange_data_is_current = bool(
+        exchange_data and time.time() - exchange_data[0] < 300
+    )
+    futures = trading_mode != "spot"
+    try:
+        import ccxt
+
+        exchange_class = getattr(ccxt, exchange_name.lower())
+        market_type = "spot" if trading_mode == "spot" else "future"
+        exchange = exchange_class({
+            "enableRateLimit": True,
+            "options": {"defaultType": market_type},
+        })
+        if exchange_data_is_current:
+            markets, tiers = exchange_data[1], exchange_data[2]
+        else:
+            market_data = _backtest_market_cache.get(exchange_key)
+            if market_data and time.time() - market_data[0] < 300:
+                markets = market_data[1]
+            else:
+                markets = exchange.load_markets()
+                _backtest_market_cache[exchange_key] = (time.time(), markets)
+            tiers = {}
+            if futures and exchange_name.lower() == "binance":
+                tiers_path = (
+                    FREQTRADE_DIR / "freqtrade" / "exchange"
+                    / "binance_leverage_tiers.json"
+                )
+                with tiers_path.open(encoding="utf-8") as file:
+                    tiers = json.load(file)
+            elif futures:
+                cached_tiers_path = (
+                    FREQTRADE_DIR / "user_data" / "data" / exchange_name.lower()
+                    / "futures" / "leverage_tiers_USDT.json"
+                )
+                if cached_tiers_path.is_file():
+                    cached_tiers = json.loads(
+                        cached_tiers_path.read_text(encoding="utf-8")
+                    )
+                    updated = cached_tiers.get("updated")
+                    cache_is_current = True
+                    if updated:
+                        updated_at = datetime.fromisoformat(
+                            str(updated).replace("Z", "+00:00")
+                        )
+                        if updated_at.tzinfo is None:
+                            updated_at = updated_at.replace(tzinfo=timezone.utc)
+                        cache_is_current = (
+                            datetime.now(timezone.utc) - updated_at
+                            < timedelta(weeks=4)
+                        )
+                    if cache_is_current:
+                        tiers = cached_tiers.get("data", cached_tiers)
+                exchange_has = getattr(exchange, "has", {}) or {}
+                if not tiers and exchange_has.get("fetchLeverageTiers"):
+                    tiers = exchange.fetch_leverage_tiers()
+
+        if not isinstance(tiers, dict):
+            tiers = {}
+        exchange_has = getattr(exchange, "has", {}) or {}
+        if (
+            futures
+            and exchange_name.lower() != "binance"
+            and exchange_has.get("fetchMarketLeverageTiers")
+        ):
+            for pair in pairs:
+                market = markets.get(pair)
+                if (
+                    pair not in tiers
+                    and market
+                    and market.get("swap")
+                    and market.get("linear")
+                ):
+                    tiers[pair] = exchange.fetch_market_leverage_tiers(pair)
+        _backtest_exchange_data_cache[exchange_key] = (
+            time.time(), markets, tiers
+        )
+    except Exception as exc:
+        raise HTTPException(
+            503, f"无法验证交易所市场或杠杆档位，请稍后重试：{exchange_name}: {exc}"
+        ) from exc
+
+    valid: set[str] = set()
+    excluded: dict[str, str] = {}
+    for pair in set(pairs):
+        market = markets.get(pair)
+        if not isinstance(market, dict):
+            excluded[pair] = "交易所不存在此市场（可能是股指/杠杆代币）"
+            continue
+        if market.get("active") is False:
+            excluded[pair] = "交易市场已下架或暂停"
+            continue
+        if futures:
+            if not (
+                market.get("contract") is True
+                and market.get("swap") is True
+                and market.get("linear") is True
+                and market.get("quote") == "USDT"
+                and market.get("settle") == "USDT"
+            ):
+                excluded[pair] = "不是活跃的 USDT 线性永续合约（股指/杠杆代币不支持）"
+                continue
+            pair_tiers = tiers.get(pair)
+            if not isinstance(pair_tiers, list) or not pair_tiers:
+                excluded[pair] = "Freqtrade 无此交易对的杠杆档位"
+                continue
+        elif market.get("spot") is not True:
+            excluded[pair] = "不是可用的现货市场"
+            continue
+        valid.add(pair)
+
+    _backtest_preflight_cache[cache_key] = (
+        time.time(),
+        {"valid": valid, "excluded": excluded},
+    )
+    return valid, excluded
+
+
+def _preflight_backtest_config(config_path: Path) -> tuple[Path, list[dict], list[Path]]:
+    """Create an isolated backtest config with unsupported pairs removed."""
+    config = ConfigService.read_json(config_path)
+    exchange_config = config.get("exchange") or {}
+    exchange_name = str(exchange_config.get("name") or "binance")
+    trading_mode = str(config.get("trading_mode") or "futures").lower()
+    whitelist = exchange_config.get("pair_whitelist") or []
+    custom_params = config.get("custom_params") or {}
+    scanner_universe = custom_params.get("historical_scanner_universe")
+    candidates = list(whitelist)
+    if isinstance(scanner_universe, list):
+        candidates.extend(scanner_universe)
+    candidates = list(
+        dict.fromkeys(
+            pair for pair in candidates if isinstance(pair, str) and pair
+        )
+    )
+    if not candidates:
+        raise HTTPException(400, "没有配置可回测的交易对。")
+
+    valid, excluded_reasons = _backtest_market_preflight(
+        exchange_name, trading_mode, candidates
+    )
+    filtered_whitelist = [pair for pair in whitelist if pair in valid]
+    if not filtered_whitelist:
+        shown = list(excluded_reasons.items())[:30]
+        details = "; ".join(f"{pair}: {reason}" for pair, reason in shown)
+        remaining = len(excluded_reasons) - len(shown)
+        if remaining:
+            details += f"; 另有 {remaining} 个交易对已过滤"
+        raise HTTPException(400, f"没有可回测的有效交易对。已过滤：{details}")
+
+    config.setdefault("exchange", {})["pair_whitelist"] = filtered_whitelist
+    cleanup_paths = []
+    if isinstance(scanner_universe, list):
+        custom_params["historical_scanner_universe"] = [
+            pair for pair in scanner_universe if pair in valid
+        ]
+        snapshot_path = custom_params.get("historical_scanner_snapshots")
+        if isinstance(snapshot_path, str) and Path(snapshot_path).is_file():
+            source = Path(snapshot_path)
+            filtered_snapshot = source.with_name(
+                f"{source.stem}_preflight_{os.getpid()}_{time.time_ns()}{source.suffix}"
+            )
+            try:
+                filtered_lines = []
+                for line in source.read_text(encoding="utf-8").splitlines():
+                    snapshot = json.loads(line)
+                    if isinstance(snapshot.get("pairs"), list):
+                        snapshot["pairs"] = [
+                            pair for pair in snapshot["pairs"] if pair in valid
+                        ]
+                    filtered_lines.append(json.dumps(snapshot, separators=(",", ":")))
+                filtered_snapshot.write_text(
+                    "\n".join(filtered_lines) + "\n", encoding="utf-8"
+                )
+            except (OSError, json.JSONDecodeError, AttributeError) as exc:
+                raise HTTPException(400, f"历史交易对快照预检失败：{exc}") from exc
+            custom_params["historical_scanner_snapshots"] = str(filtered_snapshot)
+            cleanup_paths.append(filtered_snapshot)
+
+    validated_config = config_path.with_name(
+        f"{config_path.stem}_preflight_{os.getpid()}_{time.time_ns()}.json"
+    )
+    try:
+        validated_config.write_text(
+            json.dumps(config, ensure_ascii=False, indent=2), encoding="utf-8"
+        )
+    except OSError as exc:
+        for path in cleanup_paths:
+            path.unlink(missing_ok=True)
+        raise HTTPException(500, f"无法写入回测预检配置：{exc}") from exc
+    cleanup_paths.append(validated_config)
+    excluded = [
+        {"pair": pair, "reason": reason}
+        for pair, reason in excluded_reasons.items()
+    ]
+    return validated_config, excluded, cleanup_paths
+
+
+def _backtest_universe_candidates(bot: dict, side: str | None = None) -> list[str]:
     """Expand scanner backtests to the exchange market list without consulting tickers."""
     configured_pairs = [
         item.get("name") if isinstance(item, dict) else item
@@ -454,7 +666,12 @@ def _backtest_universe_pairs(bot: dict, side: str | None = None) -> list[str]:
             "enableRateLimit": True,
             "options": {"defaultType": market_type},
         })
-        markets = exchange.load_markets()
+        market_data = _backtest_market_cache.get(cache_key)
+        if market_data and time.time() - market_data[0] < 300:
+            markets = market_data[1]
+        else:
+            markets = exchange.load_markets()
+            _backtest_market_cache[cache_key] = (time.time(), markets)
     except Exception as exc:
         raise HTTPException(
             503,
@@ -476,6 +693,37 @@ def _backtest_universe_pairs(bot: dict, side: str | None = None) -> list[str]:
     pairs = sorted(set(pairs) | set(configured_pairs))
     _backtest_universe_cache[cache_key] = (now, pairs)
     return pairs
+
+
+def _filter_download_pairs(
+    exchange_name: str, trading_mode: str, pairs: list[str]
+) -> tuple[list[str], list[dict]]:
+    valid, excluded_reasons = _backtest_market_preflight(
+        exchange_name, trading_mode, pairs
+    )
+    filtered_pairs = list(dict.fromkeys(pair for pair in pairs if pair in valid))
+    excluded = [
+        {"pair": pair, "reason": reason}
+        for pair, reason in sorted(excluded_reasons.items())
+    ]
+    if not filtered_pairs:
+        details = "；".join(
+            f"{item['pair']}（{item['reason']}）" for item in excluded[:12]
+        )
+        remaining = len(excluded) - min(len(excluded), 12)
+        if remaining:
+            details += f"；另有 {remaining} 个"
+        raise HTTPException(400, f"没有可下载的有效交易对。已过滤：{details}")
+    return filtered_pairs, excluded
+
+
+def _backtest_universe_pairs(bot: dict, side: str | None = None) -> list[str]:
+    pairs = _backtest_universe_candidates(bot, side)
+    if _scanner_config(bot, side) is None:
+        return pairs
+    trading_mode = str(bot.get("tradingMode") or "futures").lower()
+    filtered, _ = _filter_download_pairs("binance", trading_mode, pairs)
+    return filtered
 
 
 def _grid_range_warmup_days(bot: dict, side: str | None = None) -> int:
@@ -907,71 +1155,6 @@ def _default_timerange() -> str:
     end = datetime.utcnow()
     start = end - timedelta(days=60)
     return f"{start.strftime('%Y%m%d')}-{end.strftime('%Y%m%d')}"
-
-
-def _run_freqtrade_download(config_path: Path,
-                            timeframe: str,
-                            timerange: Optional[str],
-                            extra_timeframes: Optional[list] = None,
-                            prepend: bool = False,
-                            trading_mode: str = "futures") -> dict:
-    if not FREQTRADE_EXE:
-        return {"success": False, "stdout_tail": "", "stderr_tail": "freqtrade 可执行文件未找到"}
-
-    tf_set = []
-    for tf in [timeframe] + (extra_timeframes or []):
-        if tf and tf not in tf_set:
-            tf_set.append(tf)
-
-    cmd = [
-        FREQTRADE_EXE,
-        "download-data",
-        "--config", str(config_path),
-        "-t", *tf_set,
-        "--trading-mode", trading_mode,
-    ]
-
-    if timerange:
-        start, end = _parse_timerange(timerange)
-        if start and end:
-            cmd += ["--timerange", f"{start}-{end}"]
-    if prepend:
-        cmd.append("--prepend")
-
-    print(f"[backtest] download cmd = {' '.join(cmd)}")
-
-    try:
-        proc = subprocess.run(
-            cmd,
-            cwd=str(FREQTRADE_DIR),
-            capture_output=True,
-            text=True,
-            encoding="utf-8",
-            errors="ignore",
-        )
-    except Exception as e:
-        print(f"[backtest] download subprocess failed: {e}")
-        return {
-            "success": False,
-            "stdout_tail": "",
-            "stderr_tail": str(e),
-        }
-
-    ok = proc.returncode == 0
-    if not ok:
-        print(
-            "[backtest] download-data failed:\n"
-            f"stdout tail:\n{proc.stdout[-1500:]}\n"
-            f"stderr tail:\n{proc.stderr[-1500:]}"
-        )
-    else:
-        print("[backtest] download-data OK")
-
-    return {
-        "success": ok,
-        "stdout_tail": proc.stdout[-1500:],
-        "stderr_tail": proc.stderr[-1500:],
-    }
 
 
 def _split_table_row(line: str) -> list[str]:
@@ -1521,6 +1704,7 @@ async def run_backtest(bot_id: int, req: BacktestRequest):
         timeframe=req.timeframe,
         require_scanner_manifest=_scanner_config(bot, side) is not None,
     )
+    config_path, _, cleanup_paths = _preflight_backtest_config(config_path)
     print(f"[backtest] config_path = {config_path}, exists = {config_path.exists()}")
 
     cfg_dict = ConfigService.read_json(config_path)
@@ -1529,6 +1713,8 @@ async def run_backtest(bot_id: int, req: BacktestRequest):
         strategy_type = bot.get("strategyType") or "dca"
         strategy = strategy_class(strategy_type, side)
     if not strategy:
+        for path in cleanup_paths:
+            path.unlink(missing_ok=True)
         raise HTTPException(400, f"无法确定策略类名: bot={bot_id}, side={req.side}")
 
     print(f"[backtest] auto_download flag = {req.auto_download} (ignored, use /download-data)")
@@ -1560,6 +1746,9 @@ async def run_backtest(bot_id: int, req: BacktestRequest):
             )
         except Exception as e:
             raise HTTPException(500, str(e))
+        finally:
+            for path in cleanup_paths:
+                path.unlink(missing_ok=True)
 
     result = raw
     result["config"] = {
@@ -1790,127 +1979,7 @@ def _run_scanner_download(
 
 @router.post("/{bot_id}/download-data")
 async def download_data(bot_id: int, req: DownloadDataRequest):
-    bot = BotManager.get(bot_id)
-    if not bot:
-        raise HTTPException(404, "bot not found")
-    side = _resolve_backtest_side(bot, req.side)
-    if _scanner_config(bot, side) is not None:
-        return await download_data_start(bot_id, req)
-
-    config_path = _prepare_backtest_config(bot, bot_id, side)
-
-    with open(config_path, "r", encoding="utf-8") as f:
-        cfg = json.load(f)
-    exchange_name = (cfg.get("exchange") or {}).get("name", "binance")
-    trading_mode = cfg.get("trading_mode", "futures")
-
-    download_timerange = _extend_timerange_start(
-        timerange, _grid_range_warmup_days(bot, side)
-    )
-
-    pairs = _backtest_universe_pairs(bot, side)
-    tf_list = _download_timeframes(bot, side, req.timeframe)
-
-    local_check = _check_local_data(
-        pairs, tf_list, download_timerange,
-        exchange_name=exchange_name,
-        trading_mode=trading_mode,
-        include_funding=_scanner_config(bot, side) is not None,
-    )
-    print(f"[download-data] 本地数据检查: all_covered={local_check['all_covered']}")
-    for d in local_check["details"]:
-        print(f"  {d['pair']:20s} {d['tf']:5s} local={d['local']} covered={d['covered']}")
-
-    if local_check["all_covered"]:
-        print("[download-data] ✅ 本地数据已覆盖，跳过下载")
-        return {
-            "success": True,
-            "skipped": True,
-            "message": "数据已下载",
-            "bot_id": bot_id,
-            "timeframe": req.timeframe,
-            "timerange": timerange,
-        }
-
-    scanner_mode = _scanner_config(bot, side) is not None
-    missing_start, missing_end = _local_data_gap_flags(local_check, download_timerange)
-    if scanner_mode and missing_start:
-        res = _run_freqtrade_download(
-            config_path=config_path,
-            timeframe=req.timeframe,
-            timerange=download_timerange,
-            extra_timeframes=_download_timeframes(bot, side, req.timeframe)[1:],
-            prepend=True,
-            trading_mode=trading_mode,
-        )
-        if res["success"] and missing_end:
-            res = _run_freqtrade_download(
-                config_path=config_path,
-                timeframe=req.timeframe,
-                timerange=download_timerange,
-                extra_timeframes=_download_timeframes(bot, side, req.timeframe)[1:],
-                trading_mode=trading_mode,
-            )
-    else:
-        res = _run_freqtrade_download(
-            config_path=config_path,
-            timeframe=req.timeframe,
-            timerange=download_timerange,
-            extra_timeframes=_download_timeframes(bot, side, req.timeframe)[1:],
-            trading_mode=trading_mode,
-        )
-    if not res["success"]:
-        raise HTTPException(
-            500,
-            "数据下载失败：\n"
-            + (res.get("stderr_tail") or res.get("stdout_tail") or "未知错误")
-        )
-
-    _check_cache.clear()
-
-    return {
-        "success": True,
-        "skipped": False,
-        "bot_id": bot_id,
-        "timeframe": req.timeframe,
-        "timerange": timerange,
-    }
-
-
-def _make_download_parse_fn(
-    bot: dict, req_timeframe: str, req_timerange: str, side: str
-):
-    def _parse(stdout: str) -> dict:
-        _check_cache.clear()  # 清空缓存
-
-        pairs = _backtest_universe_pairs(bot, side)
-        exchange_name = "binance"
-        trading_mode = "futures"
-
-        data_dir = _get_data_dir(exchange_name, trading_mode)
-        if not pairs:
-            return {"success": True, "skipped": False, "message": "下载完成"}
-
-        local_ranges = []
-        for p in pairs:
-            local = _get_local_range(p, req_timeframe, data_dir)
-            if local:
-                import datetime
-                s = datetime.datetime.fromtimestamp(local[0]).strftime('%Y-%m-%d %H:%M')
-                e = datetime.datetime.fromtimestamp(local[1]).strftime('%Y-%m-%d %H:%M')
-                local_ranges.append(f"{p} ({s} 至 {e})")
-
-        msg = "数据下载完成"
-        if local_ranges:
-            msg += "。实际可用数据区间：" + ", ".join(local_ranges) + "。"
-
-        return {
-            "success": True,
-            "skipped": False,
-            "message": msg,
-        }
-
-    return _parse
+    return await download_data_start(bot_id, req)
 
 
 @router.post("/{bot_id}/download-data/start")
@@ -1937,8 +2006,14 @@ async def download_data_start(bot_id: int, req: DownloadDataRequest):
         req_timerange, _grid_range_warmup_days(bot, side)
     )
     scanner_mode = _scanner_config(bot, side) is not None
-    pairs = _backtest_universe_pairs(bot, side)
+    candidates = _backtest_universe_candidates(bot, side)
+    pairs, excluded_pairs = _filter_download_pairs(
+        exchange_name, trading_mode, candidates
+    )
     tf_list = _download_timeframes(bot, side, req.timeframe)
+    for pair in pairs:
+        for timeframe in set(tf_list) | ({"4h"} if scanner_mode else set()):
+            _merge_feather_files(pair, timeframe, data_dir)
 
     if scanner_mode:
         screen_tasks = _make_download_tasks(
@@ -1950,6 +2025,14 @@ async def download_data_start(bot_id: int, req: DownloadDataRequest):
         )
         trade_timeframes = [tf for tf in tf_list if tf != "4h"]
         job = create_job(bot_id, kind="download")
+        if excluded_pairs:
+            job.append_log(
+                f"[Preflight] 已过滤 {len(excluded_pairs)} 个不支持的交易对。\n"
+                + "".join(
+                    f"  {item['pair']}：{item['reason']}\n"
+                    for item in excluded_pairs[:50]
+                )
+            )
         base_config = ConfigService.read_json(config_path)
         screen_config = config_path.with_name(
             f"{config_path.stem}_screen_{job.job_id}.json"
@@ -2082,6 +2165,7 @@ async def download_data_start(bot_id: int, req: DownloadDataRequest):
                 "success": True,
                 "skipped": False,
                 "message": "两阶段动态白名单数据准备完成",
+                "excluded_pairs": excluded_pairs,
                 "candidate_count": manifest["candidate_count"],
                 "available_4h_count": manifest["available_4h_count"],
                 "missing_4h_count": manifest["missing_4h_count"],
@@ -2102,6 +2186,7 @@ async def download_data_start(bot_id: int, req: DownloadDataRequest):
             "status": job.status,
             "skipped": False,
             "pipeline": "historical-screen-then-trade",
+            "excluded_pairs": excluded_pairs,
         }
 
     local_check = _check_local_data(
@@ -2122,40 +2207,24 @@ async def download_data_start(bot_id: int, req: DownloadDataRequest):
             "skipped": True,
             "message": "数据已完全覆盖，无需下载",
             "timerange": req_timerange,
+            "excluded_pairs": excluded_pairs,
         }
-        return {"job_id": job.job_id, "status": job.status, "skipped": True}
+        return {
+            "job_id": job.job_id,
+            "status": job.status,
+            "skipped": True,
+            "excluded_pairs": excluded_pairs,
+        }
 
-    missing_start, missing_end = _local_data_gap_flags(local_check, download_timerange)
-
-    for p in pairs:
-        for tf in tf_list:
-            stem = _pair_to_filename(p)
-            fname = f"{stem}-{tf}-{data_dir.name}.feather"
-            fpath = data_dir / fname
-            if fpath.exists():
-                bak_path = data_dir / f"{fname}.bak"
-                if bak_path.exists():
-                    bak_path.unlink()
-                fpath.replace(bak_path)
-                print(f"[download:start] 隐藏旧文件: {fname} -> .bak")
-
-    # 强制用请求的完整时间段去下载
-    cmd_timerange = download_timerange
-
-    tf_set = tf_list
-    cmd = [
-        FREQTRADE_EXE,
-        "download-data",
-        "--config", str(config_path),
-        "-t", *tf_set,
-        "--trading-mode", trading_mode,
-        "--timerange", cmd_timerange,
-    ]
-    if missing_start:
-        cmd.append("--prepend")
-
-    print(f"[download:start] bot={bot_id} cmd={' '.join(cmd)}")
     job = create_job(bot_id, kind="download")
+    if excluded_pairs:
+        job.append_log(
+            f"[Preflight] 已过滤 {len(excluded_pairs)} 个不支持的交易对。\n"
+            + "".join(
+                f"  {item['pair']}：{item['reason']}\n"
+                for item in excluded_pairs[:50]
+            )
+        )
     download_tasks = _make_download_tasks(
         pairs, tf_list, data_dir, download_timerange
     )
@@ -2167,43 +2236,42 @@ async def download_data_start(bot_id: int, req: DownloadDataRequest):
         _task_progress_probe(download_tasks, data_dir, "下载数据"),
     )
 
-    # ★ 核心修改：在 _wrap_parse 外包一层容错，确保无论 Freqtrade 成功还是失败，都执行合并
-    def _wrap_parse(stdout: str):
-        try:
-            result = _make_download_parse_fn(
-                bot, req.timeframe, download_timerange, side
-            )(stdout)
-        except Exception as e:
-            print(f"[download] 标准解析失败，尝试作为兜底错误处理: {e}")
-            result = {"success": False, "message": "解析失败"}
+    def _download_pipeline(run_command):
+        ok, error = _run_scanner_download(
+            run_command,
+            config_path,
+            data_dir,
+            download_tasks,
+            download_timerange,
+            trading_mode,
+            "下载数据",
+            candle_types=["futures"] if trading_mode == "futures" else None,
+        )
+        if not ok:
+            return {"success": False, "error": error}
 
-        for p in pairs:
-            for tf in tf_list:
-                _merge_feather_files(p, tf, data_dir)
+        _check_cache.clear()
+        for pair in pairs:
+            for timeframe in tf_list:
+                _merge_feather_files(pair, timeframe, data_dir)
+        completed = _count_completed_tasks(download_tasks, data_dir)
+        return {
+            "success": True,
+            "skipped": False,
+            "message": "数据下载完成（仅补齐区间缺口）",
+            "excluded_pairs": excluded_pairs,
+            "downloaded_files": completed,
+            "total_files": len(download_tasks),
+            "timerange": req_timerange,
+        }
 
-        # 重新计算完整的真实区间返回给前端
-        local_ranges = []
-        for p in pairs:
-            local = _get_local_range(p, req.timeframe, data_dir)
-            if local:
-                s = datetime.fromtimestamp(local[0]).strftime('%Y-%m-%d %H:%M')
-                e = datetime.fromtimestamp(local[1]).strftime('%Y-%m-%d %H:%M')
-                local_ranges.append(f"{p} ({s} 至 {e})")
-
-        msg = "数据下载完成"
-        if local_ranges:
-            msg += "。实际可用数据区间：" + ", ".join(local_ranges) + "。"
-        result["message"] = msg
-        return result
-
-    run_job_async(
-        job=job,
-        cmd=cmd,
-        cwd=str(FREQTRADE_DIR),
-        parse_result_fn=_wrap_parse,
-    )
-
-    return {"job_id": job.job_id, "status": job.status, "skipped": False}
+    run_pipeline_async(job, _download_pipeline)
+    return {
+        "job_id": job.job_id,
+        "status": job.status,
+        "skipped": False,
+        "excluded_pairs": excluded_pairs,
+    }
 
 
 @router.get("/{bot_id}/download-data/progress/{job_id}")
@@ -2371,10 +2439,13 @@ async def start_backtest(bot_id: int, req: BacktestRequest):
         timeframe=req.timeframe,
         require_scanner_manifest=_scanner_config(bot, side) is not None,
     )
+    config_path, excluded_pairs, cleanup_paths = _preflight_backtest_config(config_path)
 
     strategy_type = bot.get("strategyType") or "dca"
     strategy = strategy_class(strategy_type, side)
     if not strategy:
+        for path in cleanup_paths:
+            path.unlink(missing_ok=True)
         raise HTTPException(400, f"未知策略类型: {strategy_type}/{side}")
 
     cmd = [
@@ -2392,6 +2463,7 @@ async def start_backtest(bot_id: int, req: BacktestRequest):
 
     started_at = time.time()
     job = create_job(bot_id)
+    job.cleanup_paths.extend(cleanup_paths)
     run_job_async(
         job=job,
         cmd=cmd,
@@ -2403,6 +2475,7 @@ async def start_backtest(bot_id: int, req: BacktestRequest):
         "job_id": job.job_id,
         "status": job.status,
         "bot_id": bot_id,
+        "excluded_pairs": excluded_pairs,
     }
 
 

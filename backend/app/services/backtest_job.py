@@ -290,6 +290,11 @@ def run_job_async(job: BacktestJob, cmd: list, cwd: str, parse_result_fn):
             job.finished_at = time.time()
             job.elapsed = job.finished_at - job.started_at
         finally:
+            for path in job.cleanup_paths:
+                try:
+                    path.unlink(missing_ok=True)
+                except OSError as exc:
+                    job.append_log(f"\n[cleanup] {path}: {exc}\n")
             job.elapsed = time.time() - job.started_at
 
     t = threading.Thread(target=_worker, daemon=True)
