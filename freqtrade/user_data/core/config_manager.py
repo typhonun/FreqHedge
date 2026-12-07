@@ -1,4 +1,3 @@
-# E:\code\python_code\DcaTp\freqtrade\user_data\core\config_manager.py
 import json
 import time
 import logging
