@@ -174,6 +174,7 @@ class DcaTpBotBase(IStrategy):
         self._historical_universe_frames = None
         self._historical_funding_frames = None
         self._historical_universe_whitelist = None
+        self._historical_universe_ranked = None
         self._historical_universe_last_scan = None
         self._historical_universe_pending_at = None
         self._historical_snapshot_cache = {}
@@ -675,9 +676,9 @@ class DcaTpBotBase(IStrategy):
         snapshot_time = now.floor("4h") if has_precomputed else now
         snapshot_timestamp = snapshot_time.isoformat()
         if snapshot_timestamp in self._historical_snapshot_cache:
-            self._historical_universe_whitelist = set(
-                self._historical_snapshot_cache[snapshot_timestamp]
-            )
+            cached_pairs = self._historical_snapshot_cache[snapshot_timestamp]
+            self._historical_universe_whitelist = set(cached_pairs)
+            self._historical_universe_ranked = list(cached_pairs)
             self._historical_universe_last_scan = now
             self._historical_universe_pending_at = None
             return
@@ -698,6 +699,7 @@ class DcaTpBotBase(IStrategy):
             ),
         )
         self._historical_universe_whitelist = set(selected)
+        self._historical_universe_ranked = list(selected)
         self._historical_snapshot_cache[snapshot_timestamp] = selected
         if self._historical_snapshot_cache_path is not None:
             try:

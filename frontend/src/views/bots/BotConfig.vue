@@ -806,11 +806,15 @@
                 class="bt-hedge__alert"
               >
                 <template #title>
-                  {{ backtestResult.hedge.joint_switch ? '联合止盈换币模式' : '固定单币回测' }}
+                  {{ backtestResult.hedge.joint_switch
+                    ? (backtestResult.hedge.simulated ? '联合止盈换币模式（策略内仿真）' : '联合止盈换币模式')
+                    : '固定单币回测' }}
                 </template>
                 <div class="bt-hedge__desc">
                   {{ backtestResult.hedge.joint_switch
-                    ? '两腿共享同一历史选币名单同步回测；未模拟逐 tick 的联合止盈触发与强平换币。'
+                    ? (backtestResult.hedge.simulated
+                      ? '单策略同时回测多空两腿；组合利润触达目标时强平全部持仓，双腿空仓后按历史扫描排名换币。'
+                      : '两腿共享同一历史选币名单同步回测；未模拟逐 tick 的联合止盈触发与强平换币。')
                     : '未同时启用「联合止盈换币」与「联合风控」，仅回测固定单币多空持仓，不模拟换币。' }}
                 </div>
                 <div v-if="backtestResult.hedge.group_name || backtestResult.hedge.pair" class="bt-hedge__meta">
@@ -829,6 +833,77 @@
                   <span :class="profitClass(hedgeLegProfit(leg))">
                     {{ hedgeLegProfitText(leg) }} USDT
                   </span>
+                </div>
+              </div>
+              <div
+                v-if="backtestResult.hedge.combo_replay"
+                class="bt-hedge__replay"
+              >
+                <div class="bt-hedge__replay-title">
+                  {{ backtestResult.hedge.combo_replay.simulated ? '联合止盈仿真' : '联合止盈回放' }}：触发 {{ backtestResult.hedge.combo_replay.trigger_count || 0 }} 次
+                  <span class="bt-hedge__replay-target">
+                    （目标 {{ backtestResult.hedge.combo_replay.target_profit }} USDT{{ backtestResult.hedge.combo_replay.simulated ? '' : '，已实现盈亏口径' }}）
+                  </span>
+                </div>
+                <div
+                  v-if="!(backtestResult.hedge.combo_replay.events || []).length"
+                  class="bt-hedge__replay-empty"
+                >
+                  {{ backtestResult.hedge.combo_replay.simulated
+                    ? '回测区间内组合权益未达到目标，未触发联合止盈。'
+                    : '回放区间内组合已实现盈亏未达到目标，未触发联合止盈。' }}
+                </div>
+                <el-table
+                  v-else
+                  :data="backtestResult.hedge.combo_replay.events || []"
+                  size="small"
+                  max-height="320"
+                >
+                  <el-table-column label="#" width="50" align="center">
+                    <template #default="{ row }">{{ row.index }}</template>
+                  </el-table-column>
+                  <el-table-column label="触发时间(UTC)" min-width="160">
+                    <template #default="{ row }">{{ row.time }}</template>
+                  </el-table-column>
+                  <el-table-column label="本轮利润" width="110" align="right">
+                    <template #default="{ row }">
+                      <span :class="profitClass(row.round_profit)">
+                        {{ Number(row.round_profit || 0).toFixed(2) }}
+                      </span>
+                    </template>
+                  </el-table-column>
+                  <el-table-column label="多腿" min-width="140">
+                    <template #default="{ row }">
+                      {{ (row.legs && row.legs.long && row.legs.long.current_pair) || '-' }}
+                      <span class="bt-hedge__leg-state">
+                        {{ row.legs && row.legs.long && row.legs.long.flat ? '空仓' : '持仓' }}
+                      </span>
+                    </template>
+                  </el-table-column>
+                  <el-table-column label="空腿" min-width="140">
+                    <template #default="{ row }">
+                      {{ (row.legs && row.legs.short && row.legs.short.current_pair) || '-' }}
+                      <span class="bt-hedge__leg-state">
+                        {{ row.legs && row.legs.short && row.legs.short.flat ? '空仓' : '持仓' }}
+                      </span>
+                    </template>
+                  </el-table-column>
+                  <el-table-column label="换币条件" width="120" align="center">
+                    <template #default="{ row }">
+                      <el-tag
+                        :type="(row.both_flat || row.simulated) ? 'success' : 'warning'"
+                        size="small"
+                      >
+                        {{ row.simulated ? `已换币→${row.switch_pair || '-'}` : (row.both_flat ? '可直接换币' : `强平${row.force_close_count || 0}笔`) }}
+                      </el-tag>
+                    </template>
+                  </el-table-column>
+                </el-table>
+                <div class="bt-hedge__replay-note">
+                  {{ backtestResult.hedge.combo_replay.note }}
+                  <template v-if="backtestResult.hedge.combo_replay.truncated">
+                    （事件过多，仅展示前 100 条）
+                  </template>
                 </div>
               </div>
             </div>
@@ -3220,7 +3295,7 @@ const handleBacktest = async () => {
     if (data.hedge) {
       ElMessage.info({
         message: data.hedge.joint_switch
-          ? '对冲双腿回测已启动：联合止盈换币模式（两腿共享历史名单，近似模拟）'
+          ? '对冲联合回测已启动：单策略双向仿真（组合利润触发→强平换币）'
           : '对冲双腿回测已启动：固定单币模式（未同时启用联合止盈换币与联合风控，不模拟换币）',
         duration: 6000,
       })
@@ -4272,6 +4347,37 @@ onUnmounted(() => {
 .bt-hedge__leg-name {
   font-weight: 600;
   color: var(--el-text-color-primary);
+}
+.bt-hedge__replay {
+  margin-top: 10px;
+  border-top: 1px dashed var(--el-border-color);
+  padding-top: 8px;
+}
+.bt-hedge__replay-title {
+  font-size: 13px;
+  font-weight: 600;
+  color: var(--el-text-color-primary);
+  margin-bottom: 6px;
+}
+.bt-hedge__replay-target {
+  font-weight: 400;
+  font-size: 12px;
+  color: var(--el-text-color-secondary);
+}
+.bt-hedge__replay-empty {
+  font-size: 12px;
+  color: var(--el-text-color-secondary);
+}
+.bt-hedge__leg-state {
+  margin-left: 6px;
+  font-size: 12px;
+  color: var(--el-text-color-secondary);
+}
+.bt-hedge__replay-note {
+  margin-top: 6px;
+  font-size: 12px;
+  line-height: 1.5;
+  color: var(--el-text-color-secondary);
 }
 
 /* ══════════════════════════════════════════════════════════════════

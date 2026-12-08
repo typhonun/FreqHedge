@@ -2,6 +2,7 @@
 # 文件顶部：只定义一次
 # ══════════════════════════════════════════════════════════════
 import json
+import copy
 import hashlib
 import os
 import shutil
@@ -836,6 +837,7 @@ def _hedge_backtest_plan(bot: dict, bot_id: int) -> dict:
         "hedge": {
             "group_id": (combo_group or {}).get("id"),
             "group_name": (combo_group or {}).get("name"),
+            "target_profit": (combo_group or {}).get("target_profit"),
             "pair": pair[0] if pair else None,
             "joint_switch": bool(joint_switch and combo_group),
             "legs": legs,
@@ -1647,6 +1649,118 @@ def _merge_hedge_results(long_result: dict, short_result: dict, meta: dict) -> d
             "strategy": "GridBotLong+GridBotShort",
             "hedge": meta,
         },
+    }
+
+
+def _replay_hedge_combo_triggers(
+    long_result: dict, short_result: dict, target_profit
+) -> dict | None:
+    """事后回放联合止盈触发点（近似，不改变交易路径）。
+
+    口径：实盘 check_combo_profit 用「持仓浮盈 + 本轮已平仓盈亏」，回放只有
+    逐笔已平仓 profit_abs，故按 realized-only 累计，触发时点为保守下界。
+    触发后按实盘语义（force_exit_all + 重启）重置轮次基线，但后续交易仍是
+    原回测路径，未真正换币。
+    """
+    target = _safe_float(target_profit, 0.0)
+    if target <= 0:
+        return None
+
+    legs_trades = {
+        side: [
+            t
+            for t in ((result or {}).get("trades") or [])
+            if isinstance(t, dict)
+        ]
+        for side, result in (("long", long_result), ("short", short_result))
+    }
+    close_events = []
+    for side, trades in legs_trades.items():
+        for trade in trades:
+            if trade.get("is_open"):
+                continue
+            close_ts = _safe_float(trade.get("close_timestamp"), 0.0)
+            if close_ts > 0:
+                close_events.append((close_ts, side, trade))
+    close_events.sort(key=lambda item: item[0])
+
+    def _leg_state(side: str, ts: float) -> dict:
+        open_items = []
+        current_pair = None
+        last_close = -1.0
+        for trade in legs_trades[side]:
+            open_ts = _safe_float(trade.get("open_timestamp"), 0.0)
+            close_ts = _safe_float(trade.get("close_timestamp"), 0.0)
+            is_open = bool(trade.get("is_open"))
+            if open_ts <= ts and (is_open or close_ts <= 0 or close_ts > ts):
+                open_items.append(trade.get("pair"))
+            if not is_open and 0 < close_ts <= ts and close_ts >= last_close:
+                last_close = close_ts
+                current_pair = trade.get("pair")
+        if open_items:
+            current_pair = open_items[0] or current_pair
+        return {
+            "flat": not open_items,
+            "open_count": len(open_items),
+            "open_pairs": [p for p in open_items if p],
+            "current_pair": current_pair,
+        }
+
+    triggers = []
+    trigger_total = 0
+    realized_total = 0.0
+    baseline = 0.0
+    round_peak = 0.0
+    max_round_profit = 0.0
+    round_pairs = {"long": [], "short": []}
+    truncated = False
+
+    for close_ts, side, trade in close_events:
+        realized_total += _safe_float(trade.get("profit_abs"), 0.0)
+        pair = trade.get("pair")
+        if pair and pair not in round_pairs[side]:
+            round_pairs[side].append(pair)
+        round_profit = realized_total - baseline
+        round_peak = max(round_peak, round_profit)
+        if round_profit < target:
+            continue
+
+        states = {s: _leg_state(s, close_ts) for s in ("long", "short")}
+        both_flat = all(state["flat"] for state in states.values())
+        trigger = {
+            "index": len(triggers) + 1,
+            "timestamp": int(close_ts),
+            "time": _report_timestamp_ms(close_ts),
+            "round_profit": round(round_profit, 2),
+            "target_profit": target,
+            "both_flat": both_flat,
+            "force_close_count": sum(state["open_count"] for state in states.values()),
+            "legs": states,
+            "round_pairs": {s: list(pairs) for s, pairs in round_pairs.items()},
+        }
+        trigger_total += 1
+        if len(triggers) < 100:
+            triggers.append(trigger)
+        else:
+            truncated = True
+        baseline = realized_total
+        round_peak = 0.0
+        max_round_profit = max(max_round_profit, round(round_profit, 2))
+        round_pairs = {"long": [], "short": []}
+
+    max_round_profit = max(max_round_profit, round(round_peak, 2))
+    return {
+        "target_profit": target,
+        "trigger_count": trigger_total,
+        "events": triggers,
+        "truncated": truncated,
+        "total_realized_profit": round(realized_total, 2),
+        "final_round_profit": round(realized_total - baseline, 2),
+        "max_round_profit": round(max_round_profit, 2),
+        "note": (
+            "基于两腿已平仓 profit_abs 回放；未计入持仓浮盈，触发时点为保守下界。"
+            "触发后按实盘语义重置轮次基线，但后续交易仍为原回测路径，未模拟换币。"
+        ),
     }
 
 
@@ -2477,7 +2591,7 @@ def _build_backtest_report_text(job) -> str:
             "",
             "【对冲双腿回测】",
             "-" * 72,
-            "- 模式: 双腿独立撮合 + 事后合并；未模拟逐 tick 联合止盈换币",
+            "- 模式: 双腿独立撮合 + 事后合并；联合止盈触发点为已平仓盈亏口径回放标注，未改变交易路径",
             f"- 联合止盈换币: {mode_text}",
             f"- 对冲组: {hedge_meta.get('group_name') or hedge_meta.get('group_id') or '-'}",
             f"- 固定交易对: {hedge_meta.get('pair') or '-'}",
@@ -2491,6 +2605,29 @@ def _build_backtest_report_text(job) -> str:
                 f"{_report_number(leg.get('total_trades', leg_summary.get('total_trades')), 0)} 笔，"
                 f"绝对收益 {_report_number(leg.get('absolute_profit', leg_summary.get('absolute_profit')), 2)} USDT"
             )
+        replay = hedge_meta.get("combo_replay")
+        if isinstance(replay, dict):
+            lines.append(
+                f"- 联合止盈回放: 目标 {_report_number(replay.get('target_profit'), 2)} USDT，"
+                f"触发 {_report_number(replay.get('trigger_count'), 0)} 次"
+                f"（已实现盈亏口径，未计浮盈）"
+            )
+            for event in (replay.get("events") or [])[:20]:
+                if not isinstance(event, dict):
+                    continue
+                legs_state = event.get("legs") or {}
+                long_state = legs_state.get("long") or {}
+                short_state = legs_state.get("short") or {}
+                lines.append(
+                    f"  · #{_report_number(event.get('index'), 0)} "
+                    f"{_report_timestamp_ms(event.get('timestamp'))} "
+                    f"本轮利润 {_report_number(event.get('round_profit'), 2)} USDT | "
+                    f"多腿 {'空仓' if long_state.get('flat') else '持仓'} "
+                    f"({long_state.get('current_pair') or '-'}) | "
+                    f"空腿 {'空仓' if short_state.get('flat') else '持仓'} "
+                    f"({short_state.get('current_pair') or '-'}) | "
+                    f"{'双腿均空仓可换币' if event.get('both_flat') else '有持仓将先强平'}"
+                )
 
     _append_overview(lines, parsed, strategy)
     _append_group_stats(
@@ -3295,6 +3432,155 @@ def _hedge_leg_public(leg: dict, result: dict | None = None) -> dict:
     return item
 
 
+def _prepare_hedge_joint_config(
+    long_path: Path, short_path: Path, hedge: dict, report_path: Path
+) -> Path:
+    """以多腿扫描器配置为底，注入两腿 custom_params 与 combo 参数，生成 HedgeGridBacktest 合并配置。"""
+    config = ConfigService.read_json(long_path)
+    short_config = ConfigService.read_json(short_path)
+    custom = config.setdefault("custom_params", {})
+    long_custom = copy.deepcopy(custom)
+    short_custom = copy.deepcopy(short_config.get("custom_params") or {})
+    custom["hedge_legs"] = [
+        {"side": "long", "custom_params": long_custom},
+        {"side": "short", "custom_params": short_custom},
+    ]
+    try:
+        target_profit = float(hedge.get("target_profit") or 0.0)
+    except (TypeError, ValueError):
+        target_profit = 0.0
+    custom["hedge_combo"] = {
+        "target_profit": target_profit,
+        "group_name": hedge.get("group_name"),
+        "report_path": str(report_path),
+    }
+    try:
+        config["max_open_trades"] = int(config.get("max_open_trades") or 1) + int(
+            short_config.get("max_open_trades") or 1
+        )
+    except (TypeError, ValueError):
+        pass
+    config["position_stacking"] = True
+    try:
+        config["dry_run_wallet"] = float(config.get("dry_run_wallet") or 0.0) + float(
+            short_config.get("dry_run_wallet") or 0.0
+        )
+    except (TypeError, ValueError):
+        pass
+    config["strategy"] = "HedgeGridBacktest"
+    out_path = long_path.with_name(f"{long_path.stem}_hedge_joint.json")
+    ConfigService.write_json(out_path, config)
+    return out_path
+
+
+def _hedge_leg_split(result: dict, want_short: bool) -> dict:
+    """从合并回测结果中按 is_short 拆出单腿视图（用于腿摘要展示）。"""
+    trades = [
+        t
+        for t in ((result or {}).get("trades") or [])
+        if isinstance(t, dict) and bool(t.get("is_short")) == want_short
+    ]
+    closed = [t for t in trades if not t.get("is_open")]
+    profit = sum(_safe_float(t.get("profit_abs"), 0.0) for t in closed)
+    wins = sum(1 for t in closed if _safe_float(t.get("profit_abs"), 0.0) > 0)
+    n = len(closed)
+    return {
+        "trades": trades,
+        "summary": {
+            "total_trades": n,
+            "absolute_profit": round(profit, 2),
+            "win_rate": round(wins / n * 100, 1) if n else 0.0,
+        },
+    }
+
+
+def _load_hedge_combo_report(report_path) -> dict | None:
+    """读取 HedgeGridBacktest 策略写出的联合止盈仿真事件；文件不存在返回 None。"""
+    if not report_path:
+        return None
+    try:
+        data = json.loads(Path(report_path).read_text(encoding="utf-8"))
+    except (OSError, json.JSONDecodeError):
+        return None
+    if not isinstance(data, dict):
+        return None
+    events = []
+    for index, event in enumerate(data.get("events") or [], 1):
+        if not isinstance(event, dict):
+            continue
+        item = dict(event)
+        item["index"] = index
+        ts = item.get("timestamp")
+        if ts:
+            item["time"] = _report_timestamp_ms(ts)
+        events.append(item)
+    return {
+        "target_profit": _safe_float(data.get("target_profit"), 0.0),
+        "group_name": data.get("group_name"),
+        "trigger_count": _safe_int(data.get("trigger_count"), len(events)),
+        "events": events,
+        "simulated": True,
+        "note": (
+            "策略内联合止盈仿真：组合权益（两腿浮盈+已实现）触达目标时 combo_tp 强平，"
+            "双腿空仓后按历史扫描排名换币；强平以市价单近似。"
+        ),
+    }
+
+
+def _finish_hedge_joint_result(
+    combined: dict,
+    legs: list[dict],
+    hedge: dict,
+    timeframe: str,
+    timerange: str,
+    report_path,
+) -> dict:
+    """合并单次 HedgeGridBacktest 回测结果为对冲展示结构。"""
+    combined = combined if isinstance(combined, dict) else {}
+    by_side = {leg["side"]: leg for leg in legs}
+    leg_results = {
+        "long": _hedge_leg_split(combined, False),
+        "short": _hedge_leg_split(combined, True),
+    }
+    for trade in combined.get("trades") or []:
+        if not isinstance(trade, dict):
+            continue
+        side = "short" if trade.get("is_short") else "long"
+        leg_meta = by_side.get(side) or {}
+        trade["hedge_side"] = side
+        trade["hedge_bot_id"] = leg_meta.get("bot_id")
+        trade["hedge_label"] = leg_meta.get("label")
+
+    merge_meta = {
+        "mode": "joint",
+        "pair": hedge.get("pair"),
+        "timeframe": timeframe,
+        "timerange": timerange,
+        "joint_switch": True,
+        "simulated": True,
+        "group_id": hedge.get("group_id"),
+        "group_name": hedge.get("group_name"),
+        "long": _hedge_leg_public(by_side.get("long") or legs[0], leg_results["long"]),
+        "short": _hedge_leg_public(by_side.get("short") or legs[-1], leg_results["short"]),
+        "legs": [
+            _hedge_leg_public(leg, leg_results.get(leg["side"]))
+            for leg in legs
+        ],
+        "combo_replay": _load_hedge_combo_report(report_path)
+        or _replay_hedge_combo_triggers(
+            leg_results["long"], leg_results["short"], hedge.get("target_profit")
+        ),
+        "note": (
+            "单策略双向回测：多空两腿共享同一钱包/时钟/历史名单；"
+            "联合止盈为策略内仿真（权益触发→combo_tp 强平→空仓后换币）。"
+        ),
+    }
+    result = dict(combined)
+    result["hedge"] = merge_meta
+    result.setdefault("config", {})["hedge"] = "joint_simulated"
+    return {"success": True, **result}
+
+
 def _start_hedge_backtest(bot_id: int, req: BacktestRequest, plan: dict, timerange: str):
     hedge = plan.get("hedge") or {}
     legs = hedge.get("legs") or []
@@ -3345,11 +3631,68 @@ def _start_hedge_backtest(bot_id: int, req: BacktestRequest, plan: dict, timeran
         cleanup_paths.extend(leg_cleanup)
         prepared.append({**leg, "config_path": config_path, "excluded_pairs": leg_excluded})
 
+    joint_config_path = None
+    combo_report_path = None
+    if mode == "joint":
+        by_side = {leg["side"]: leg for leg in prepared}
+        long_leg = by_side.get("long")
+        short_leg = by_side.get("short")
+        if long_leg is None or short_leg is None:
+            raise HTTPException(400, "联合止盈回测需要同时存在多、空两条腿机器人。")
+        combo_report_path = (
+            FREQTRADE_DIR / "user_data" / "backtest_results"
+            / f"hedge_combo_{bot_id}_{int(time.time() * 1000)}.json"
+        )
+        joint_config_path = _prepare_hedge_joint_config(
+            long_leg["config_path"], short_leg["config_path"], hedge, combo_report_path
+        )
+        cleanup_paths.append(joint_config_path)
+
     job = create_job(bot_id)
     job.cleanup_paths.extend(cleanup_paths)
     started_at = time.time()
 
     def _pipeline(run_command):
+        if mode == "joint":
+            job.set_progress(
+                "对冲联合回测 HedgeGridBacktest（多空双腿单策略仿真）",
+                0, 1, (0.0, 100.0),
+            )
+            cmd = [
+                FREQTRADE_EXE,
+                "backtesting",
+                "--config", str(joint_config_path),
+                "--strategy", "HedgeGridBacktest",
+                "-i", timeframe,
+                "--timerange", timerange,
+                "--cache", "day",
+                "--export", "trades",
+            ]
+            response = run_command(
+                cmd,
+                str(FREQTRADE_DIR),
+                "对冲联合回测 HedgeGridBacktest",
+            )
+            if not response.get("success"):
+                return {
+                    "success": False,
+                    "error": response.get("error") or response.get("stdout", "")[-3000:],
+                }
+            parse_fn = _make_parse_fn(
+                started_at,
+                config={
+                    "side": "hedge",
+                    "timeframe": timeframe,
+                    "timerange": timerange,
+                    "strategy": "HedgeGridBacktest",
+                    "hedge_joint": True,
+                },
+            )
+            combined = parse_fn(response.get("stdout") or "")
+            return _finish_hedge_joint_result(
+                combined, prepared, hedge, timeframe, timerange, combo_report_path
+            )
+
         leg_results = {}
         total = len(prepared)
         for index, leg in enumerate(prepared):
@@ -3411,7 +3754,16 @@ def _start_hedge_backtest(bot_id: int, req: BacktestRequest, plan: dict, timeran
                 _hedge_leg_public(leg, leg_results.get(leg["side"]))
                 for leg in prepared
             ],
-            "note": "双腿独立撮合 + 事后合并；未模拟逐 tick 联合止盈换币。",
+            "combo_replay": (
+                _replay_hedge_combo_triggers(
+                    leg_results.get("long"),
+                    leg_results.get("short"),
+                    hedge.get("target_profit"),
+                )
+                if hedge.get("joint_switch")
+                else None
+            ),
+            "note": "双腿独立撮合 + 事后合并；联合止盈触发点为已平仓盈亏口径的事后回放标注，未改变交易路径。",
         }
         return {
             "success": True,
