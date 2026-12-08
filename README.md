@@ -2,7 +2,7 @@
 
 # FreqHedge
 
-Manage multiple trading bots from a single web UI: configure dynamic grid or DCA strategies, run backtests, monitor positions, track trade events, and enforce unified risk control with cross-bot take-profit.
+Manage multiple trading bots from a single web UI: configure dynamic grid (manual single-pair / multi-factor multi-pair / long-short hedge) or DCA strategies, run backtests and download reports, monitor positions, track trade events, and enforce unified risk control with cross-bot take-profit.
 
 [Overview](#what-is-freqhedge) · [Preview](#-features) · [Core Capabilities](#core-capabilities) · [Get Started](#quick-start)
 
@@ -31,6 +31,8 @@ It is designed for individual users and small teams who want to manage quant tra
 - No more looking only at final returns — replay every add, reduce, and exit on the K-line chart;
 
 - No more separating backtest parameters from runtime parameters — saved configs can be used directly for backtests and live runs;
+
+- No more digging through terminal output — download a detailed report with summary metrics and per-trade order details right from the results page;
 
 - No more relying only on per-trade stop loss — take profit, stop loss, and trailing stop can be enforced on overall bot returns;
 - No more managing each bot in isolation — joint take-profit, stop loss, and trailing stop can be applied to the combined returns of all bots.
@@ -68,7 +70,7 @@ The K-line chart consolidates signal entries, DCA adds, grid buys/sells, take-pr
 [//]: # (![Strategy Config]&#40;./screenshots/strategy-config.png&#41;)
 
 
-Depending on the bot type, configure DCA parameters or grid ranges, launch mode, stop loss, indicators, ROI rules, and candle timeframe through forms. FreqHedge then generates the corresponding Freqtrade configs automatically — no manual editing of complex JSON.
+Depending on the bot type, configure DCA parameters or grid ranges, pair-selection mode, launch mode, stop loss, indicators, ROI rules, and candle timeframe through forms. Grid supports manual, multi-factor, and hedge modes, each with its own scan range, concurrency, dynamic whitelist, and take-profit/risk settings in the same panel. FreqHedge then generates the corresponding Freqtrade configs automatically — no manual editing of complex JSON.
 
 
 #### Real-time position monitoring
@@ -86,7 +88,7 @@ View positions, direction, PnL, leverage, margin, and "target take-profit %" for
 [//]: # (![Backtest]&#40;./screenshots/backtest.png&#41;)
 
 
-Run backtests with the current strategy config and review returns, drawdown, win rate, profit factor, and exit reasons before deciding whether to start a dry-run or live instance.
+Run backtests with the current strategy config and review starting/final balance, returns, CAGR, drawdown, win rate, Sharpe/Sortino, profit factor, and exit reasons before deciding whether to start a dry-run or live instance. The results page supports one-click download of a detailed TXT report; grid hedge groups can also run dual-leg long/short backtests and replay/simulate joint take-profit triggers when joint take-profit switching is enabled.
 
 ## Core Capabilities
 
@@ -121,7 +123,11 @@ Strategy parameters are managed through web forms and saved as reusable bot conf
 | DCA bot | Entry indicators, layered adds, per-layer add amount, amount/percent mode, cooldown |
 | Exit rules | ROI ladder, stop loss, DCA take-profit, TP/KDJ partial exits, time stop |
 | Market protection | Higher-timeframe trend filter, pump protection, per-pair position cap |
-| Grid bot | Price bounds, grid count, arithmetic/geometric spacing, per-grid buy/reduce amount, launch mode, dynamic grid bounds |
+| Grid bot | Price bounds, grid count, max open grids, arithmetic/geometric spacing, per-grid buy/reduce amount, launch mode, dynamic bounds, up/down trailing |
+| Multi-factor mode | Volume/market-cap TopN, target count per direction, range strategy (7/30/90 days), concurrency and capital split, dynamic whitelist and refresh interval, per-pair take-profit |
+| Grid hedge | Hedge scan range, same-group long/short legs, 50/50 capital split, joint take-profit switching, group-level joint risk control |
+| Add pacing | Dynamic add step, add-size decay (anti-martingale), add cooldown, grid trend filter |
+| Margin usage | Per-pair margin ratio and total-position margin ratio (auto-derived from per-pair ratio × max positions by default) |
 | Pair selection | Manual pair selection, or multi-factor scanning for automatic pair selection (supported by both grid and DCA) |
 | Instance risk | Per-bot take-profit, stop-loss, trailing stop, and auto-stop after trigger |
 | Portfolio risk | Bot-level take/stop/trailing, joint take-profit, and long/short exposure difference limits |
@@ -149,35 +155,58 @@ DCA uses limit-order logic; dry-run and backtests assume maker fees, while live 
 
 ### Grid bot
 
-The grid bot supports two modes — manual single-pair and multi-factor multi-pair. Manual mode automatically buys low and sells high within a configured absolute price range, suited to ranges you are confident about; multi-factor mode lets the selector pick pairs dynamically, compute grid ranges automatically, and split capital across a max concurrency count.
+The grid bot supports three modes — manual single-pair, multi-factor multi-pair, and long/short hedge. Manual mode automatically buys low and sells high within a configured absolute price range, suited to ranges you are confident about; multi-factor mode lets the selector pick pairs dynamically, compute grid ranges automatically, and split capital across a max concurrency count; hedge mode creates long and short legs that trade the same pair in opposite directions.
 
-- **Price range**: manual mode sets lower/upper bounds; multi-factor mode derives the range from scan results;
+- **Price range**: manual mode sets lower/upper bounds; multi-factor mode derives the range from scan results and offers aggressive (7d) / moderate (30d) / conservative (90d) range strategies computed independently from each pair's historical extremes;
 - **Grid spacing**: arithmetic and geometric spacing algorithms, configurable grid count, and selectable candle timeframe (1m / 3m / 5m / 15m / 30m);
 - **Dynamic grid**: anchored on current positions and executed grids rather than pre-placing all orders; as price runs toward the range edge, adjacent grids keep being generated and grid state updates on fills;
 - **Grid trading**: longs add when price drops and reduce at the next grid level on the way up; shorts work in reverse;
 - **Launch modes**: grid-triggered, trigger-price, and immediate start;
 - **Position limits**: caps the number of simultaneously held grids and sizes each grid from capital and grid count; multi-factor mode splits capital by concurrency;
-- **Range stop-loss**: can clear positions when price breaks below the lower bound, as protection against range failure;
-- **Dynamic whitelist**: in multi-factor mode, supports scan locks, prefetched configs, and hot reloads at runtime; the pair whitelist updates automatically after a position closes;
-- **Grid preview**: the config page shows grid lines, spacing, expected per-grid profit, and estimated investment for pre-launch checks.
+- **Range stop-loss & trailing**: clear positions when price breaks the lower/upper bound, or enable up/down trailing to shift the whole range one grid at a time;
+- **Add pacing**: dynamic add step (widens spacing after consecutive adds), add-size decay (anti-martingale: smaller adds as depth grows), add cooldown (prevents immediate re-adds on a breakout), and a trend filter (avoids catching a falling knife in one-way moves);
+- **Margin usage**: cap per-pair margin usage; multi-factor mode can also cap total-position margin usage (auto = per-pair ratio × max positions by default);
+- **Grid preview**: the config page shows grid lines, spacing, expected per-grid profit, and estimated investment, with a warning when per-grid profit cannot cover fees.
+
+#### Multi-factor mode parameters
+
+Multi-factor mode manages scanning and runtime parameters in one panel:
+
+- **Scan scope**: 24h volume TopN, market-cap TopN (0 disables the filter), result count, and per-direction target count;
+- **Concurrency and capital**: max open trades equals the number of concurrent pairs; bot capital is split evenly across them, while per-pair take-profit and stop-loss stay independent;
+- **Dynamic whitelist**: switch pairs on close or on a timer (refresh interval in hours; 0 means close-triggered only); entries are locked during a scan to avoid duplicate orders, and the whitelist updates automatically after a position closes;
+- **Per-pair take-profit**: set a threshold by return rate or amount for each pair's cumulative round profit, then market-close that pair when reached; with the dynamic whitelist enabled, a new pair is scanned automatically;
+- **Fair backtesting**: backtests prepare full-market scan data first, then select actually tradeable pairs at each historical timestamp instead of replaying today's ranking.
+
+#### Grid hedge mode
+
+Hedge mode is a "same-group long/short legs" way of running grids:
+
+- Saving the config automatically creates two independent bots — "<name>-long" and "<name>-short" — in the same hedge group on the same pair, with capital split 50/50 and direction fixed to long/short dual-side;
+- The hedge scanner looks for "high volatility + low directionality" coins: higher ATR, lower ADX, more entangled EMAs, and lower Hurst (more mean-reverting) yield a higher hedge score;
+- Both legs share the same hedge scoreboard for dynamic whitelist rotation, switching pairs in sync so one leg never rotates away from the other;
+- **Joint take-profit switching**: when enabled, once the group's joint take-profit target is hit and all positions are closed, the system rescans and switches both legs to the new hedge pair in sync; when disabled, it only closes without switching;
+- In hedge mode, single-leg risk items such as per-pair take-profit and total-position margin usage are hidden in favor of group-level joint risk control; both legs must exist in the same group for it to take effect.
 
 Grid bots use market-order logic; dry-run and backtests assume taker fees, while live trading follows actual exchange fills.
 
 Typical grid workflow:
 
 ```text
-Choose mode (manual / multi-factor) → Set range or scan params → Preview grid → Backtest → Start bot
+Choose mode (manual / multi-factor / hedge) → Set range or scan params → Preview grid → Backtest → Start bot
 ```
 
 ### Backtesting & data preparation
 
 Backtests and historical data downloads are managed centrally by FreqHedge:
 
-- Checks whether local candles cover the pair, timeframe, and timerange;
-- Triggers downloads when data is missing, with progress display;
-- Runs Freqtrade in the background without blocking web requests;
-- Supports querying, cancelling, and viewing task logs;
-- Gives clear errors for config issues, missing data, process failures, and missing reports;
+- Checks whether local candles cover the pair, timeframe, and timerange, and triggers downloads when data is missing;
+- **Download preflight**: filters unsupported pairs (missing/delisted markets, non-USDT linear perpetuals, etc.) and shows the exclusion reasons in the UI;
+- **Multi-factor backtests**: prepares full-market 4h scan data (historical selection snapshots) first, then downloads the backtest period for historically selected pairs; strict historical backtests require market-cap TopN to be disabled so current rankings are not substituted for historical ones;
+- **Progress and logs**: counts download progress by data file, shows live logs, and supports cancellation;
+- **Report download**: one-click TXT report from the results page, including summary metrics, wallet/strategy stats, per-pair and exit-reason tables, and per-trade order details (open/close price, fees, funding, stop-loss/take-profit, order fills);
+- **Dual-leg hedge backtests**: hedge groups can backtest both long and short legs; with "joint take-profit switching" enabled, the run simulates historical pair switching and replays joint take-profit triggers, otherwise it backtests fixed single-pair long/short positions;
+- Runs Freqtrade in the background without blocking web requests, with clear errors for config issues, missing data, process failures, and missing reports;
 - Uses the same config as the bot, reducing divergence between backtest and live.
 
 ### Real-time monitoring & trade review
@@ -200,7 +229,7 @@ Risk control computes "round returns" per bot, including both realized and float
 - Can auto-stop the bot after triggering, per config;
 - Prevents the same risk condition from triggering repeatedly.
 
-Beyond per-bot risk control, FreqHedge also supports **cross-bot joint take-profit**: realized and floating PnL of multiple independent bots are aggregated into a portfolio return, and all positions are closed uniformly once a target amount is reached.
+Beyond per-bot risk control, FreqHedge also supports **cross-bot joint take-profit**: realized and floating PnL of multiple independent bots are aggregated into a portfolio return, and all positions are closed uniformly once a target amount is reached. A grid hedge group can additionally enable "joint take-profit switching" to rescan and switch both legs to a new pair in sync after the joint close.
 
 ## How it works
 
@@ -270,7 +299,7 @@ cd frontend
 pnpm dev
 ```
 
-Open http://localhost:5173 in your browser to enter the FreqHedge console. When creating a bot, choose the DCA or grid strategy, then configure pairs, direction, capital, and strategy parameters.
+Open http://localhost:5173 in your browser to enter the FreqHedge console. When creating a bot, choose the DCA or grid strategy, then configure pairs, direction, capital, and strategy parameters; grid strategies can run in manual, multi-factor, or hedge mode.
 
 ## Project Structure
 
@@ -283,7 +312,7 @@ FreqHedge/
 │   ├── app/models/              # users, trade events, profit and balance snapshots
 │   └── config/settings.py       # project paths and runtime config
 ├── frontend/src/
-│   ├── features/                # dashboard, strategy config, pair selector and other feature modules
+│   ├── features/                # dashboard, strategy config, multi-factor/hedge scanner and other feature modules
 │   ├── views/                   # dashboard, positions, charts, bot and settings pages
 │   ├── config/                  # frontend strategy registry and default configs
 │   ├── api/                     # backend API wrappers
