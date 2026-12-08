@@ -438,6 +438,22 @@
             </div>
           </el-form-item>
         </div>
+
+        <!-- 趋势过滤 -->
+        <div class="form-row">
+          <el-form-item label="趋势过滤" class="form-item-half" label-width="130px">
+            <div class="input-with-icon">
+              <el-switch v-model="config.grid.trend_filter.enabled" />
+              <el-tooltip placement="top" effect="dark">
+                <template #content>
+                  做空时遇暴涨/做多时遇暴跌暂停加仓，避免无脑接刀<br/>
+                  后端自动根据币种波动特性选择判断模式（固定阈值/ATR倍数/Z-Score）
+                </template>
+                <el-icon class="section-label__info"><InfoFilled /></el-icon>
+              </el-tooltip>
+            </div>
+          </el-form-item>
+        </div>
       </div>
 
       <!-- ── 6. 网格预览（可折叠） ── -->
@@ -529,6 +545,19 @@ const props = defineProps({
 const isHedgeMode = computed(() => props.hedgeMode)
 
 const emit = defineEmits(['timeframe-change', 'min-capital-change'])
+
+// 确保趋势过滤配置对象存在（使用 watch 监听并初始化）
+watch(
+  () => props.config?.grid,
+  (grid) => {
+    if (grid && !grid.trend_filter) {
+      grid.trend_filter = {
+        enabled: false,
+      }
+    }
+  },
+  { immediate: true, deep: true }
+)
 const minNotionalFromApi = ref(10)
 let pairLimitsRequestId = 0
 const onTimeframeChange = (val) => {
