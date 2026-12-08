@@ -778,21 +778,27 @@
           />
 
           <div v-else class="backtest-result">
-            <div class="bt-result-toolbar">
-              <!-- ★ 新增：回测时间范围展示 -->
-              <div class="bt-range-header" v-if="backtestResult.summary.backtest_start">
-                <el-icon><Calendar /></el-icon>
-                回测范围：{{ backtestResult.summary.backtest_start }} ~ {{ backtestResult.summary.backtest_end }}
+            <div class="bt-result-actions">
+              <div class="bt-result-actions__info">
+                <span class="bt-result-actions__title">回测结果</span>
+                <span
+                  v-if="backtestResult.summary?.backtest_start"
+                  class="bt-result-actions__range"
+                >
+                  <el-icon><Calendar /></el-icon>
+                  {{ backtestResult.summary.backtest_start }} ~ {{ backtestResult.summary.backtest_end }}
+                </span>
               </div>
               <el-button
                 class="bt-report-button"
+                type="primary"
                 size="small"
                 :icon="Download"
                 :loading="downloadingReport"
                 title="下载包含汇总指标与逐笔订单明细的 TXT 报告"
                 @click="handleDownloadBacktestReport"
               >
-                {{ downloadingReport ? '生成中…' : '下载详细报告' }}
+                {{ downloadingReport ? '生成中…' : '下载回测报告' }}
               </el-button>
             </div>
 
@@ -1085,6 +1091,17 @@
                   stroke-width="2"
                 />
               </svg>
+            </div>
+
+            <div class="bt-result-footer">
+              <el-button
+                type="primary"
+                :icon="Download"
+                :loading="downloadingReport"
+                @click="handleDownloadBacktestReport"
+              >
+                {{ downloadingReport ? '生成中…' : '下载回测报告' }}
+              </el-button>
             </div>
           </div>
         </el-card>
@@ -2773,7 +2790,6 @@ const syncConfig = async ({ silent = true } = {}) => {
       if (peer && peerId) {
         await axios.put(`${API}/bots/${peerId}`, peer.data)
       }
-      updateSnapshot()
       return true
     }
 
@@ -4207,20 +4223,55 @@ onUnmounted(() => {
   padding: 4px;
 }
 
-.bt-result-toolbar {
+.bt-result-actions {
+  position: sticky;
+  top: 0;
+  z-index: 2;
   display: flex;
   align-items: center;
+  justify-content: space-between;
   gap: 12px;
   flex-wrap: wrap;
+  padding: 10px 12px;
+  background: var(--el-bg-color);
+  border: 1px solid var(--el-border-color-lighter);
+  border-radius: 8px;
+  box-shadow: 0 2px 8px rgba(0, 0, 0, 0.04);
 }
-.bt-result-toolbar .bt-range-header {
-  flex: 1;
+.bt-result-actions__info {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  flex-wrap: wrap;
   min-width: 0;
-  margin-bottom: 0;
+}
+.bt-result-actions__title {
+  font-size: 15px;
+  font-weight: 600;
+  color: var(--el-text-color-primary);
+}
+.bt-result-actions__range {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  font-size: 12px;
+  color: var(--el-text-color-secondary);
+  background: var(--el-fill-color-light);
+  padding: 3px 8px;
+  border-radius: 4px;
+  font-variant-numeric: tabular-nums;
 }
 .bt-report-button {
-  margin-left: auto;
   flex-shrink: 0;
+}
+.bt-result-footer {
+  display: flex;
+  justify-content: flex-end;
+  padding-top: 4px;
+  border-top: 1px dashed var(--el-border-color-lighter);
+}
+.bt-result-footer .el-button {
+  margin-top: 8px;
 }
 
 .bt-range-header {
