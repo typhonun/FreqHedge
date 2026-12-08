@@ -796,6 +796,43 @@
               </el-button>
             </div>
 
+            <!-- 对冲双腿回测：模式说明 + 两腿摘要 -->
+            <div v-if="backtestResult.hedge" class="bt-section bt-hedge">
+              <div class="bt-section__title">对冲双腿回测</div>
+              <el-alert
+                type="info"
+                :closable="false"
+                show-icon
+                class="bt-hedge__alert"
+              >
+                <template #title>
+                  {{ backtestResult.hedge.joint_switch ? '联合止盈换币模式' : '固定单币回测' }}
+                </template>
+                <div class="bt-hedge__desc">
+                  {{ backtestResult.hedge.joint_switch
+                    ? '两腿共享同一历史选币名单同步回测；未模拟逐 tick 的联合止盈触发与强平换币。'
+                    : '未同时启用「联合止盈换币」与「联合风控」，仅回测固定单币多空持仓，不模拟换币。' }}
+                </div>
+                <div v-if="backtestResult.hedge.group_name || backtestResult.hedge.pair" class="bt-hedge__meta">
+                  <span v-if="backtestResult.hedge.group_name">对冲组：{{ backtestResult.hedge.group_name }}</span>
+                  <span v-if="backtestResult.hedge.pair">固定交易对：{{ backtestResult.hedge.pair }}</span>
+                </div>
+              </el-alert>
+              <div class="bt-hedge__legs">
+                <div
+                  v-for="leg in (backtestResult.hedge.legs || [])"
+                  :key="leg.bot_id || leg.side"
+                  class="bt-hedge__leg"
+                >
+                  <span class="bt-hedge__leg-name">{{ leg.label || leg.side }}</span>
+                  <span>{{ hedgeLegTrades(leg) }} 笔</span>
+                  <span :class="profitClass(hedgeLegProfit(leg))">
+                    {{ hedgeLegProfitText(leg) }} USDT
+                  </span>
+                </div>
+              </div>
+            </div>
+
             <div class="bt-summary">
               <!-- ★ 新增：初始资金 -->
               <div class="bt-metric">
@@ -3047,6 +3084,14 @@ const equityCurvePoints = computed(() => {
     .join(' ')
 })
 
+// 对冲双腿回测：腿级摘要取值（优先顶层字段，回退 leg.summary）
+const hedgeLegTrades = (leg) => leg?.total_trades ?? leg?.summary?.total_trades ?? '-'
+const hedgeLegProfit = (leg) => leg?.absolute_profit ?? leg?.summary?.absolute_profit
+const hedgeLegProfitText = (leg) => {
+  const v = hedgeLegProfit(leg)
+  return typeof v === 'number' ? v.toFixed(2) : '-'
+}
+
 const startPolling = (id, jobId) => {
   clearBacktestTimers()
 
@@ -3172,6 +3217,14 @@ const handleBacktest = async () => {
     const data = res?.data || res
     backtestJobId.value = data.job_id
     backtestExcludedPairs.value = data.excluded_pairs || []
+    if (data.hedge) {
+      ElMessage.info({
+        message: data.hedge.joint_switch
+          ? '对冲双腿回测已启动：联合止盈换币模式（两腿共享历史名单，近似模拟）'
+          : '对冲双腿回测已启动：固定单币模式（未同时启用联合止盈换币与联合风控，不模拟换币）',
+        duration: 6000,
+      })
+    }
     startPolling(botId.value, data.job_id)
   } catch (e) {
     backtesting.value = false
@@ -4182,6 +4235,41 @@ onUnmounted(() => {
 }
 .bt-section__title {
   font-size: 14px;
+  font-weight: 600;
+  color: var(--el-text-color-primary);
+}
+
+/* 对冲双腿回测 */
+.bt-hedge__alert {
+  --el-alert-bg-color: var(--el-color-primary-light-9);
+}
+.bt-hedge__desc {
+  font-size: 12px;
+  line-height: 1.5;
+  margin-top: 2px;
+}
+.bt-hedge__meta {
+  display: flex;
+  gap: 16px;
+  font-size: 12px;
+  color: var(--el-text-color-secondary);
+  margin-top: 4px;
+}
+.bt-hedge__legs {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 8px;
+}
+.bt-hedge__leg {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  padding: 4px 10px;
+  border: 1px solid var(--el-border-color);
+  border-radius: 6px;
+  font-size: 12px;
+}
+.bt-hedge__leg-name {
   font-weight: 600;
   color: var(--el-text-color-primary);
 }

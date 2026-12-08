@@ -2535,6 +2535,14 @@ async def run_backtest(bot_id: int, req: BacktestRequest):
     bot = BotManager.get(bot_id)
     if not bot:
         raise HTTPException(404, "bot not found")
+
+    # 对冲机器人：同步接口与 /backtest/start 行为一致，走双腿关联回测（返回 job 信息）
+    hedge_plan = _hedge_backtest_plan(bot, bot_id)
+    if hedge_plan.get("mode") in ("fixed", "joint"):
+        return _start_hedge_backtest(
+            bot_id, req, hedge_plan, req.timerange or _default_timerange()
+        )
+
     side = _resolve_backtest_side(bot, req.side)
     _require_historic_market_cap_support(bot, side)
 
