@@ -22,6 +22,20 @@ class GridScanner:
     # 市值排名缓存时长（秒）
     MCAP_CACHE_TTL = 3600
 
+    # 做空防逼空硬过滤阈值（仅长周期，极端情况才拦截）
+    _SHORT_MAX_RET_6B = 20.0     # 近 6 根 4h（约 24h）累计涨幅超过此值，禁止做空
+    _SHORT_MAX_RET_12B = 35.0    # 近 12 根 4h（约 48h）累计涨幅超过此值，禁止做空
+    _SHORT_MAX_EMA20_DEV = 12.0  # 价格高出 EMA20 超过此比例，禁止做空
+
+    # 做多防暴跌硬过滤阈值（仅长周期，极端情况才拦截）
+    _LONG_MIN_RET_6B = -20.0     # 近 6 根 4h（约 24h）累计跌幅超过此值，禁止做多
+    _LONG_MIN_RET_12B = -35.0    # 近 12 根 4h（约 48h）累计跌幅超过此值，禁止做多
+    _LONG_MIN_EMA20_DEV = -12.0  # 价格低于 EMA20 超过此比例，禁止做多
+
+    # 软扣分触发阈值（超过此值才开始扣分，避免正常波动也被扣分）
+    _SOFT_SCORE_RET_THRESHOLD = 8.0   # 涨跌幅超过 8% 才开始扣分
+    _SOFT_SCORE_EMA_THRESHOLD = 6.0   # EMA 偏离超过 6% 才开始扣分
+
     def __init__(self):
         self.exchange = ccxt.binance({
             'enableRateLimit': True,
@@ -316,7 +330,7 @@ class GridScanner:
         return penalty
 
     def _candidate_score(self, c, direction):
-        """综合赋分：基础分(波动/震荡适配) + 趋势方向加成 + 区间位置 + 资金费率 - 极端扣分"""
+        """综合赋分：基础分(波动/震荡适配) + 趋势方向加成 + 区间位置 + 资金费率 - 极端扣分 - 动量偏离扣分"""
         score = float(c.get('base_score', 0.0) or 0.0)
 
         # 大趋势方向加成：顺大方向做额外奖励，趋势越强(ADX越高)奖励越高
@@ -341,14 +355,36 @@ class GridScanner:
             return None
         score -= e_penalty
 
+        # 动量偏离软扣分（分段式，仅对接近硬阈值的标的扣分，避免正常波动也被扣）
+        ret_6b = float(c.get('ret_6b_pct', 0.0) or 0.0)
+        ema_dev = float(c.get('ema20_dev_pct', 0.0) or 0.0)
+
+        if direction == 'SHORT':
+            # 做空：涨幅越大扣分越多，但只在超过阈值后才开始扣
+            if ret_6b > self._SOFT_SCORE_RET_THRESHOLD:
+                excess = ret_6b - self._SOFT_SCORE_RET_THRESHOLD
+                score -= min(8.0, excess * 0.8)  # 最大扣 8 分
+            if ema_dev > self._SOFT_SCORE_EMA_THRESHOLD:
+                excess = ema_dev - self._SOFT_SCORE_EMA_THRESHOLD
+                score -= min(6.0, excess * 0.6)  # 最大扣 6 分
+        else:
+            # 做多：跌幅越大扣分越多
+            if ret_6b < -self._SOFT_SCORE_RET_THRESHOLD:
+                excess = abs(ret_6b + self._SOFT_SCORE_RET_THRESHOLD)
+                score -= min(8.0, excess * 0.8)
+            if ema_dev < -self._SOFT_SCORE_EMA_THRESHOLD:
+                excess = abs(ema_dev + self._SOFT_SCORE_EMA_THRESHOLD)
+                score -= min(6.0, excess * 0.6)
+
         return score
 
     def _select_candidates(self, pool, target_count, direction):
         """
         分档挑选器（不再无条件兜底）：
         1) 大趋势档位过滤：上行只多 / 下行只空 / 震荡双向；
-        2) 综合赋分排序，>= STRICT_SCORE 为优选，>= MIN_SCORE 为次优；
-        3) 低于 MIN_SCORE 宁可少选也不塞入劣质标的，等下一轮扫描补位。
+        2) 防逼空/防暴跌硬过滤：做空避开暴涨逼空，做多避开暴跌阴跌（宽松阈值）；
+        3) 综合赋分排序，>= STRICT_SCORE 为优选，>= MIN_SCORE 为次优；
+        4) 低于 MIN_SCORE 宁可少选也不塞入劣质标的，等下一轮扫描补位。
         """
         if target_count <= 0:
             return []
@@ -370,6 +406,25 @@ class GridScanner:
                 continue
             if direction == 'SHORT' and rp < 0.20:
                 continue
+
+            # 防逼空/防暴跌硬过滤（宽松阈值，仅拦截极端情况）
+            ret_6b = float(c.get('ret_6b_pct', 0.0) or 0.0)
+            ret_12b = float(c.get('ret_12b_pct', 0.0) or 0.0)
+            ema_dev = float(c.get('ema20_dev_pct', 0.0) or 0.0)
+
+            if direction == 'SHORT':
+                # 做空：仅拦截极端暴涨/严重超买
+                if ret_6b >= self._SHORT_MAX_RET_6B or ret_12b >= self._SHORT_MAX_RET_12B:
+                    continue
+                if ema_dev >= self._SHORT_MAX_EMA20_DEV:
+                    continue
+            elif direction == 'LONG':
+                # 做多：仅拦截极端暴跌/严重超卖
+                if ret_6b <= self._LONG_MIN_RET_6B or ret_12b <= self._LONG_MIN_RET_12B:
+                    continue
+                if ema_dev <= self._LONG_MIN_EMA20_DEV:
+                    continue
+
             score = self._candidate_score(c, direction)
             if score is None:
                 continue
@@ -441,6 +496,27 @@ class GridScanner:
             if funding_rate is None:
                 funding_rate = funding_map.get(symbol.replace(':USDT', ''))
 
+            # 有向涨跌幅（保留正负号：正为涨，负为跌）
+            ret_6b_pct = (
+                (float(closes[-1]) / float(closes[-7]) - 1.0) * 100.0
+                if len(closes) > 6 and float(closes[-7]) > 0
+                else 0.0
+            )
+            ret_12b_pct = (
+                (float(closes[-1]) / float(closes[-13]) - 1.0) * 100.0
+                if len(closes) > 12 and float(closes[-13]) > 0
+                else ret_6b_pct
+            )
+
+            # 相对 EMA20 的偏离度（%）
+            ema20_series = df['close'].ewm(span=20, adjust=False).mean()
+            ema20_last = float(ema20_series.iloc[-1]) if len(ema20_series) > 0 else float(price)
+            ema20_dev_pct = (
+                (float(price) / ema20_last - 1.0) * 100.0
+                if ema20_last > 0
+                else 0.0
+            )
+
             # 波动/震荡适配基础分（均值回归因子只对震荡市有意义，故 clamp 非负）
             base_score = (min(30, atr_pct * 3)
                           + max(0.0, (0.5 - hurst)) * 80
@@ -463,6 +539,9 @@ class GridScanner:
                 'bar_range_pct': round(bar_range_pct, 2),
                 'bar_ret_pct': round(bar_ret_pct, 2),
                 'cum_ret_pct': round(cum_ret_pct, 2),
+                'ret_6b_pct': round(ret_6b_pct, 2),
+                'ret_12b_pct': round(ret_12b_pct, 2),
+                'ema20_dev_pct': round(ema20_dev_pct, 2),
             }
         except Exception:
             return None
