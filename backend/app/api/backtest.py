@@ -843,21 +843,37 @@ def _hedge_backtest_plan(bot: dict, bot_id: int) -> dict:
     }
 
 
+def _grid_trend_filter_enabled(bot: dict) -> bool:
+    """网格策略的趋势过滤（防逼空/防暴跌）是否开启；开启时回测需要 4h 数据。"""
+    if (bot.get("strategyType") or "dca") != "grid":
+        return False
+    grid = _grid_grid_config(bot)
+    trend_cfg = grid.get("trend_filter")
+    return bool(isinstance(trend_cfg, dict) and trend_cfg.get("enabled", False))
+
+
 def _grid_range_warmup_days(bot: dict, side: str | None = None) -> int:
     scanner_warmup = 15 if _scanner_config(bot, side) else 0
+    # 趋势过滤依赖 4h 指标（EMA50/ATR14/Z-Score 窗口约 30~50 根 ≈ 5~9 天），
+    # 预留 15 天预热保证回测开局指标可用
+    trend_warmup = 15 if _grid_trend_filter_enabled(bot) else 0
     if (bot.get("strategyType") or "dca") != "grid":
-        return scanner_warmup
+        return max(scanner_warmup, trend_warmup)
     grid_config = bot.get("gridConfig") or {}
     if isinstance(grid_config, str):
         try:
             grid_config = json.loads(grid_config)
         except json.JSONDecodeError:
-            return scanner_warmup
+            return max(scanner_warmup, trend_warmup)
     grid = grid_config.get("grid", {}) if isinstance(grid_config, dict) else {}
     if not isinstance(grid, dict):
-        return scanner_warmup
+        return max(scanner_warmup, trend_warmup)
     mode_days = {"aggressive": 7, "moderate": 30, "conservative": 90}
-    return max(scanner_warmup, mode_days.get(str(grid.get("smart_range_mode", "")).lower(), 0))
+    return max(
+        scanner_warmup,
+        trend_warmup,
+        mode_days.get(str(grid.get("smart_range_mode", "")).lower(), 0),
+    )
 
 
 def _extend_timerange_start(timerange: str, days: int) -> str:
@@ -880,6 +896,9 @@ def _download_timeframes(
     if _grid_range_warmup_days(bot, side):
         timeframes.append("1d")
     if (_scanner_config(bot, side) is not None) if scanner_active is None else scanner_active:
+        timeframes.append("4h")
+    # 网格趋势过滤（防逼空/防暴跌）依赖 4h K 线，需随回测周期一并下载
+    if _grid_trend_filter_enabled(bot):
         timeframes.append("4h")
     return list(dict.fromkeys(tf for tf in timeframes if tf))
 

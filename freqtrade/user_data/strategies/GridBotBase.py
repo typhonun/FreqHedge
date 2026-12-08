@@ -70,7 +70,7 @@ class GridBotBase(DcaTpBotBase):
         self._whitelist_entry_block_logged = set()
         
         # 趋势过滤状态
-        self._trend_filter_4h_cache = {}  # {pair: {'ts': float, 'ret_6b': float}}
+        self._trend_filter_4h_cache = {}  # {pair: {'bucket': int, 'atr'/'ret_6b'/'ret_6b_zscore': float}}
 
     def bot_start(self, **kwargs) -> None:
         ft_cfg = self.config or {}
@@ -266,24 +266,17 @@ class GridBotBase(DcaTpBotBase):
         if self._is_backtesting() and self._smart_range_days():
             whitelist = (self.config.get("exchange", {}) or {}).get("pair_whitelist", [])
             pairs.extend((pair, "1d") for pair in whitelist)
-        # ★ 趋势过滤：添加 4h 数据支持（仅在实盘或明确启用时）
-        if not self._is_backtesting():
-            whitelist = (self.config.get("exchange", {}) or {}).get("pair_whitelist", [])
-            # 检查是否有交易对启用了趋势过滤
-            has_trend_filter = False
-            for pair in whitelist:
-                try:
-                    # 尝试从配置中读取趋势过滤开关
-                    cfg = self.get_runtime_config() or {}
-                    grid_cfg = cfg.get("grid", cfg)
-                    trend_cfg = grid_cfg.get("trend_filter", {})
-                    if trend_cfg.get("enabled", False):
-                        has_trend_filter = True
-                        break
-                except Exception:
-                    pass
-            if has_trend_filter:
+        # ★ 趋势过滤：启用时加载 4h 数据。实盘与回测必须一致，
+        #   回测同样依赖 4h 指标做暂停/恢复判定，不能跳过。
+        try:
+            cfg = self.get_runtime_config() or {}
+            grid_cfg = cfg.get("grid", cfg) if isinstance(cfg, dict) else {}
+            trend_cfg = grid_cfg.get("trend_filter", {}) if isinstance(grid_cfg, dict) else {}
+            if trend_cfg.get("enabled", False):
+                whitelist = (self.config.get("exchange", {}) or {}).get("pair_whitelist", [])
                 pairs.extend((pair, "4h") for pair in whitelist)
+        except Exception:
+            pass
         return list(dict.fromkeys(pairs))
 
     def _historical_bounds_at(self, pair: str, current_time) -> tuple[float, float] | None:
@@ -929,10 +922,58 @@ class GridBotBase(DcaTpBotBase):
         """获取趋势过滤配置"""
         return {}  # 无需配置参数
 
-    def _auto_select_trend_mode(self, pair) -> str:
-        """自动选择趋势判断模式（基于币种波动特性）"""
+    def _get_4h_frame(self, pair, current_time=None):
+        """返回 4h analyzed dataframe。
+        回测时 freqtrade 返回的是全量历史（含未来 K 线），必须按 current_time
+        截断到已收盘的 4h K 线，避免未来函数；实盘保持原样（末根为最新/形成中 K 线）。
+        """
+        df, _ = self.dp.get_analyzed_dataframe(pair, "4h")
+        if df is None or df.empty:
+            return None
+        if not self._is_backtesting() or current_time is None or "date" not in df:
+            return df
         try:
-            df, _ = self.dp.get_analyzed_dataframe(pair, "4h")
+            ts = pd.Timestamp(current_time)
+            ts = ts.tz_localize("UTC") if ts.tzinfo is None else ts.tz_convert("UTC")
+            dates = df["date"]
+            if not isinstance(dates.dtype, pd.DatetimeTZDtype):
+                dates = pd.to_datetime(dates, utc=True, errors="coerce")
+            # 4h K 线 open + 4h <= 当前时间 才算已收盘
+            closed = df.loc[dates + pd.Timedelta(hours=4) <= ts]
+            return closed if not closed.empty else None
+        except Exception:
+            return None
+
+    def _trend_cache_bucket(self, current_time=None) -> int:
+        """指标缓存桶：实盘按 15 分钟真实时间；回测按当前 4h K 线分桶，
+        避免回测在同一真实时间内跨越多个模拟时点复用旧指标。"""
+        if self._is_backtesting():
+            try:
+                ts = pd.Timestamp(current_time)
+                return int(ts.timestamp() // 14400)
+            except Exception:
+                return -1
+        return int(time.time() // 900)
+
+    def _auto_select_trend_mode(self, pair, current_time=None) -> str:
+        """自动选择趋势判断模式（基于币种波动特性）"""
+        bucket = self._trend_cache_bucket(current_time)
+        cache = self._trend_filter_4h_cache.get(pair, {})
+        if bucket >= 0 and cache.get("bucket") == bucket and "mode" in cache:
+            return cache.get("mode", "fixed")
+        mode = self._compute_trend_mode(pair, current_time)
+        if bucket >= 0:
+            existing_cache = self._trend_filter_4h_cache.get(pair, {})
+            self._trend_filter_4h_cache[pair] = {
+                **existing_cache,
+                "bucket": bucket,
+                "mode": mode,
+            }
+        return mode
+
+    def _compute_trend_mode(self, pair, current_time=None) -> str:
+        try:
+            df = self._get_4h_frame(pair, current_time)
             if df is None or len(df) < 30:
                 return "fixed"  # 数据不足，回退到固定阈值
             
@@ -965,17 +1006,17 @@ class GridBotBase(DcaTpBotBase):
         except Exception:
             return "fixed"  # 异常时回退到固定阈值
 
-    def _get_4h_atr(self, pair) -> float:
-        """获取 4h 周期 ATR（平均真实波幅），带缓存（15分钟）"""
-        now = time.time()
+    def _get_4h_atr(self, pair, current_time=None) -> float:
+        """获取 4h 周期 ATR（平均真实波幅），实盘缓存 15 分钟 / 回测按 4h K 线缓存"""
+        bucket = self._trend_cache_bucket(current_time)
         cache = self._trend_filter_4h_cache.get(pair, {})
-        
-        # 缓存 15 分钟
-        if cache and now - cache.get("ts", 0) < 900:
+
+        # 同桶且该指标已算过才命中；缺键时继续计算并合并写回，避免互相覆盖
+        if bucket >= 0 and cache.get("bucket") == bucket and "atr" in cache:
             return cache.get("atr", 0.0)
-        
+
         try:
-            df, _ = self.dp.get_analyzed_dataframe(pair, "4h")
+            df = self._get_4h_frame(pair, current_time)
             if df is None or len(df) < 15:
                 return 0.0
             
@@ -996,53 +1037,53 @@ class GridBotBase(DcaTpBotBase):
             # ATR 转换为百分比
             atr_pct = (float(atr) / last_close * 100.0) if last_close > 0 else 0.0
             
+            existing_cache = self._trend_filter_4h_cache.get(pair, {})
             self._trend_filter_4h_cache[pair] = {
-                "ts": now,
+                **existing_cache,
+                "bucket": bucket,
                 "atr": atr_pct
             }
             return atr_pct
         except Exception:
             return 0.0
 
-    def _get_4h_ret_6b(self, pair) -> float:
-        """获取 4h 周期近 6 根（24h）涨跌幅，带缓存（15分钟）"""
-        now = time.time()
+    def _get_4h_ret_6b(self, pair, current_time=None) -> float:
+        """获取 4h 周期近 6 根（24h）涨跌幅，实盘缓存 15 分钟 / 回测按 4h K 线缓存"""
+        bucket = self._trend_cache_bucket(current_time)
         cache = self._trend_filter_4h_cache.get(pair, {})
-        
-        # 缓存 15 分钟
-        if cache and now - cache.get("ts", 0) < 900:
+
+        if bucket >= 0 and cache.get("bucket") == bucket and "ret_6b" in cache:
             return cache.get("ret_6b", 0.0)
-        
+
         try:
-            df, _ = self.dp.get_analyzed_dataframe(pair, "4h")
+            df = self._get_4h_frame(pair, current_time)
             if df is None or len(df) < 7:
                 return 0.0
-            
+
             closes = df['close'].astype(float)
             ret_6b = (float(closes[-1]) / float(closes[-7]) - 1.0) * 100.0
-            
-            # 同时更新缓存（与 ATR 共享缓存时间戳）
+
+            # 同时更新缓存（与 ATR 共享缓存桶）
             existing_cache = self._trend_filter_4h_cache.get(pair, {})
             self._trend_filter_4h_cache[pair] = {
-                "ts": now,
+                **existing_cache,
+                "bucket": bucket,
                 "ret_6b": ret_6b,
-                "atr": existing_cache.get("atr", 0.0)
             }
             return ret_6b
         except Exception:
             return 0.0
 
-    def _get_4h_ret_6b_zscore(self, pair) -> float:
-        """获取 4h 涨跌幅的 Z-Score（标准化值），带缓存（15分钟）"""
-        now = time.time()
+    def _get_4h_ret_6b_zscore(self, pair, current_time=None) -> float:
+        """获取 4h 涨跌幅的 Z-Score（标准化值），实盘缓存 15 分钟 / 回测按 4h K 线缓存"""
+        bucket = self._trend_cache_bucket(current_time)
         cache = self._trend_filter_4h_cache.get(pair, {})
-        
-        # 缓存 15 分钟
-        if cache and now - cache.get("ts", 0) < 900:
+
+        if bucket >= 0 and cache.get("bucket") == bucket and "ret_6b_zscore" in cache:
             return cache.get("ret_6b_zscore", 0.0)
-        
+
         try:
-            df, _ = self.dp.get_analyzed_dataframe(pair, "4h")
+            df = self._get_4h_frame(pair, current_time)
             if df is None or len(df) < 30:
                 return 0.0
             
@@ -1071,26 +1112,25 @@ class GridBotBase(DcaTpBotBase):
             # 更新缓存
             existing_cache = self._trend_filter_4h_cache.get(pair, {})
             self._trend_filter_4h_cache[pair] = {
-                "ts": now,
+                **existing_cache,
+                "bucket": bucket,
                 "ret_6b_zscore": zscore,
-                "ret_6b": existing_cache.get("ret_6b", 0.0),
-                "atr": existing_cache.get("atr", 0.0)
             }
             return zscore
         except Exception:
             return 0.0
 
-    def _get_dynamic_threshold(self, trade, current_rate) -> tuple[float, float, str]:
+    def _get_dynamic_threshold(self, trade, current_rate, current_time=None) -> tuple[float, float, str]:
         """根据模式计算动态阈值（暂停阈值，复位阈值，模式名称）"""
-        mode = self._auto_select_trend_mode(trade.pair)
-        
+        mode = self._auto_select_trend_mode(trade.pair, current_time)
+
         if mode == "fixed":
             # 固定阈值模式（主流币，波动稳定）
             pause_thresh = 15.0  # 15%
             resume_thresh = 8.0   # 8%
         elif mode == "atr":
             # ATR 倍数模式（中等波动币种）
-            atr = self._get_4h_atr(trade.pair)
+            atr = self._get_4h_atr(trade.pair, current_time)
             multiplier = 3.0
             pause_thresh = atr * multiplier
             resume_thresh = atr * (multiplier * 0.5)  # 复位阈值为暂停阈值的 50%
@@ -1105,16 +1145,16 @@ class GridBotBase(DcaTpBotBase):
         
         return pause_thresh, resume_thresh, mode
 
-    def _check_trend_pause(self, trade, current_rate) -> tuple[bool, str]:
+    def _check_trend_pause(self, trade, current_rate, current_time=None) -> tuple[bool, str]:
         """检查是否应暂停加仓（做空遇暴涨/做多遇暴跌）"""
         if not self._is_trend_filter_enabled(trade):
             return False, ""
-        
-        pause_thresh, resume_thresh, mode = self._get_dynamic_threshold(trade, current_rate)
-        
+
+        pause_thresh, resume_thresh, mode = self._get_dynamic_threshold(trade, current_rate, current_time)
+
         if mode == "zscore":
             # Z-Score 模式（高波动币种）
-            zscore = self._get_4h_ret_6b_zscore(trade.pair)
+            zscore = self._get_4h_ret_6b_zscore(trade.pair, current_time)
             
             if self._is_short and zscore >= pause_thresh:
                 return True, f"4h涨跌幅Z-Score{zscore:.2f}超阈值{pause_thresh:.2f}（模式：{mode}），暂停加空"
@@ -1122,39 +1162,39 @@ class GridBotBase(DcaTpBotBase):
                 return True, f"4h涨跌幅Z-Score{zscore:.2f}超阈值-{pause_thresh:.2f}（模式：{mode}），暂停加多"
         else:
             # 固定阈值或 ATR 模式
-            ret_6b = self._get_4h_ret_6b(trade.pair)
-            
+            ret_6b = self._get_4h_ret_6b(trade.pair, current_time)
+
             if self._is_short and ret_6b >= pause_thresh:
                 return True, f"4h涨幅{ret_6b:.1f}%超阈值{pause_thresh:.1f}%（模式：{mode}），暂停加空"
             if not self._is_short and ret_6b <= -pause_thresh:
                 return True, f"4h跌幅{ret_6b:.1f}%超阈值{pause_thresh:.1f}%（模式：{mode}），暂停加多"
-        
+
         return False, ""
 
-    def _is_trend_settled(self, trade, current_rate) -> bool:
+    def _is_trend_settled(self, trade, current_rate, current_time=None) -> bool:
         """检查趋势是否和缓（涨幅回落到安全范围）"""
-        pause_thresh, resume_thresh, mode = self._get_dynamic_threshold(trade, current_rate)
-        
+        pause_thresh, resume_thresh, mode = self._get_dynamic_threshold(trade, current_rate, current_time)
+
         if mode == "zscore":
             # Z-Score 模式
-            zscore = self._get_4h_ret_6b_zscore(trade.pair)
-            
+            zscore = self._get_4h_ret_6b_zscore(trade.pair, current_time)
+
             if self._is_short:
                 return zscore < resume_thresh
             else:
                 return zscore > -resume_thresh
         else:
             # 固定阈值或 ATR 模式
-            ret_6b = self._get_4h_ret_6b(trade.pair)
-            
+            ret_6b = self._get_4h_ret_6b(trade.pair, current_time)
+
             if self._is_short:
                 return ret_6b < resume_thresh
             else:
                 return ret_6b > -resume_thresh
 
-    def _check_trend_resume_and_recalc(self, trade, current_rate) -> bool:
+    def _check_trend_resume_and_recalc(self, trade, current_rate, current_time=None) -> bool:
         """检查趋势是否和缓，如果是则智能重算网格"""
-        if not self._is_trend_settled(trade, current_rate):
+        if not self._is_trend_settled(trade, current_rate, current_time):
             return False
         
         # 检查价格是否明显偏离原区间
@@ -1179,15 +1219,15 @@ class GridBotBase(DcaTpBotBase):
         self._recalc_grid_from_price(trade, current_rate)
         return True
 
-    def _check_trend_resume(self, trade, current_rate) -> tuple[bool, str]:
+    def _check_trend_resume(self, trade, current_rate, current_time=None) -> tuple[bool, str]:
         """检查是否应恢复加仓（减仓优先 + 趋势和缓兜底）"""
         # 1. 减仓触发复位（最高优先级）
         if self._get_bool(trade, "reduced_since_pause", False):
             self._clear_trend_pause(trade)
             return True, "减仓触发复位"
-        
+
         # 2. 趋势和缓复位（需同时重算网格）
-        if self._check_trend_resume_and_recalc(trade, current_rate):
+        if self._check_trend_resume_and_recalc(trade, current_rate, current_time):
             self._clear_trend_pause(trade)
             return True, "趋势和缓复位并重算网格"
         
@@ -1853,12 +1893,12 @@ class GridBotBase(DcaTpBotBase):
 
             # ★ 趋势过滤：检查是否应恢复加仓（减仓优先 + 趋势和缓兜底）
             if self._is_trend_filter_enabled(trade):
-                should_resume, reason = self._check_trend_resume(trade, action_price)
+                should_resume, reason = self._check_trend_resume(trade, action_price, current_time)
                 if should_resume:
                     logger.info(f"{GRID_TAG} 趋势过滤已恢复 | {reason} | Pair={trade.pair}")
 
             # ★ 趋势过滤：检查是否需要暂停加仓（做空遇暴涨/做多遇暴跌）
-            paused, reason = self._check_trend_pause(trade, action_price)
+            paused, reason = self._check_trend_pause(trade, action_price, current_time)
             if paused:
                 if not self._get_bool(trade, "trend_paused", False):
                     self._set(trade, "trend_paused", True)

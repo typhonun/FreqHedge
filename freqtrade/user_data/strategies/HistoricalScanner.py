@@ -190,6 +190,20 @@ def _analyze(frame: pd.DataFrame) -> dict | None:
     rsi = 100 - 100 / (1 + gain / loss) if loss and pd.notna(loss) else 50.0
     regime, slope = _regime(data, adx)
 
+    # 有向涨跌幅与 EMA20 偏离（与实盘 grid_scanner 的防逼空/防暴跌指标一致）
+    ret_6b = (
+        (float(close.iloc[-1]) / float(close.iloc[-7]) - 1.0) * 100.0
+        if len(close) > 6 and float(close.iloc[-7]) > 0
+        else 0.0
+    )
+    ret_12b = (
+        (float(close.iloc[-1]) / float(close.iloc[-13]) - 1.0) * 100.0
+        if len(close) > 12 and float(close.iloc[-13]) > 0
+        else ret_6b
+    )
+    ema20 = float(close.ewm(span=20, adjust=False).mean().iloc[-1])
+    ema20_dev = (price / ema20 - 1.0) * 100.0 if ema20 > 0 else 0.0
+
     recent = data.tail(24)
     high_range = float(recent["high"].max())
     low_range = float(recent["low"].min())
@@ -211,6 +225,9 @@ def _analyze(frame: pd.DataFrame) -> dict | None:
         "bar_range_pct": float(bar_range or 0),
         "bar_ret_pct": float(bar_return or 0),
         "cum_ret_pct": float(cumulative or 0),
+        "ret_6b_pct": float(ret_6b),
+        "ret_12b_pct": float(ret_12b),
+        "ema20_dev_pct": float(ema20_dev),
         "base_score": float(base_score),
     }
 
@@ -243,7 +260,25 @@ def _factor_score(candidate: dict, direction: str) -> float | None:
         if adverse > 0.0002:
             score -= min(30, (adverse - 0.0002) / 0.0008 * 30)
     penalty = _extreme_penalty(candidate)
-    return None if penalty is None else score - penalty
+    if penalty is None:
+        return None
+    score -= penalty
+
+    # 动量偏离软扣分（与实盘 grid_scanner._candidate_score 一致：
+    # 仅超过阈值后才开始扣分，做多防暴跌 / 做空防暴涨）
+    ret_6b = float(candidate.get("ret_6b_pct", 0.0) or 0.0)
+    ema_dev = float(candidate.get("ema20_dev_pct", 0.0) or 0.0)
+    if direction == "SHORT":
+        if ret_6b > 8.0:
+            score -= min(8.0, (ret_6b - 8.0) * 0.8)
+        if ema_dev > 6.0:
+            score -= min(6.0, (ema_dev - 6.0) * 0.6)
+    else:
+        if ret_6b < -8.0:
+            score -= min(8.0, abs(ret_6b + 8.0) * 0.8)
+        if ema_dev < -6.0:
+            score -= min(6.0, abs(ema_dev + 6.0) * 0.6)
+    return score
 
 
 def _select_factor_candidates(pool: list[dict], count: int, direction: str) -> list[str]:
@@ -260,6 +295,17 @@ def _select_factor_candidates(pool: list[dict], count: int, direction: str) -> l
             continue
         if direction == "SHORT" and item["range_pos"] < 0.20:
             continue
+        # 防逼空/防暴跌硬过滤（与实盘 grid_scanner._select_candidates 一致，
+        # 宽松阈值，仅拦截极端情况）
+        ret_6b = float(item.get("ret_6b_pct", 0.0) or 0.0)
+        ret_12b = float(item.get("ret_12b_pct", 0.0) or 0.0)
+        ema_dev = float(item.get("ema20_dev_pct", 0.0) or 0.0)
+        if direction == "SHORT":
+            if ret_6b >= 20.0 or ret_12b >= 35.0 or ema_dev >= 12.0:
+                continue
+        else:
+            if ret_6b <= -20.0 or ret_12b <= -35.0 or ema_dev <= -12.0:
+                continue
         score = _factor_score(item, direction)
         if score is not None and score >= 35:
             ranked.append((item["symbol"], score))
