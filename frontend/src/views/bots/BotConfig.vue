@@ -3310,6 +3310,71 @@ const startPolling = (id, jobId) => {
   pollTimer = setTimeout(poll, 0)
 }
 
+const enabledBotRiskLabels = () => {
+  const risk = botRisk.value || {}
+  const labels = []
+  if (risk.tp_enabled) labels.push('止盈')
+  if (risk.sl_enabled) labels.push('止损')
+  if (risk.trail_enabled) labels.push('追踪止损')
+  if (
+    (risk.tp_enabled && risk.auto_stop_on_tp)
+    || (risk.sl_enabled && risk.auto_stop_on_sl)
+    || (risk.trail_enabled && risk.auto_stop_on_trail)
+  ) {
+    labels.push('自动停止')
+  }
+  return labels
+}
+
+const isBotInComboGroup = async () => {
+  const id = Number(botId.value)
+  if (!id) return false
+  try {
+    const { data } = await axios.get(`${API}/combo`)
+    const groups = Array.isArray(data?.groups) ? data.groups : []
+    return groups.some(group =>
+      group?.enabled !== false
+      && Number(group?.target_profit) > 0
+      && (group?.bot_ids || []).map(Number).includes(id)
+    )
+  } catch (e) {
+    console.warn('[backtest] 读取联合止盈分组失败，跳过该提示', e)
+    return false
+  }
+}
+
+const warnBacktestRiskUnsupported = async () => {
+  const labels = enabledBotRiskLabels()
+  const inCombo = await isBotInComboGroup()
+  const hedgeJointSimulated = inCombo && isHedgeMode.value
+    && !!strategyConfig.grid?.hedge_joint_switch
+  const comboUnsupported = inCombo && !hedgeJointSimulated
+
+  if (!labels.length && !comboUnsupported) return
+
+  const unsupported = []
+  if (labels.length) unsupported.push(`bot 级${labels.join('、')}`)
+  if (comboUnsupported) unsupported.push('跨 bot 联合止盈')
+  const note = hedgeJointSimulated
+    ? '两腿均启用联合止盈换币时，该联合止盈会由 HedgeGridBacktest 按策略内仿真回放。'
+    : ''
+
+  try {
+    await ElMessageBox.alert(
+      `回测暂不支持 ${unsupported.join('、')}，本次结果仅包含策略自身的网格止盈/止损逻辑。` +
+      `${note}点击「继续回测」仍会正常执行回测。`,
+      '回测提示',
+      {
+        type: 'warning',
+        confirmButtonText: '继续回测',
+        showClose: true,
+      }
+    )
+  } catch {
+    // 用户直接关闭弹窗时也继续发起回测
+  }
+}
+
 const handleBacktest = async () => {
   if (backtesting.value) return
 
@@ -3339,6 +3404,8 @@ const handleBacktest = async () => {
     ElMessage.warning('配置尚未同步成功，请检查资金与参数后再试')
     return
   }
+
+  await warnBacktestRiskUnsupported()
 
   const [startStr, endStr] = backtestRange.value
   const timerange = `${startStr}-${endStr}`
