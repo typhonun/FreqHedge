@@ -440,7 +440,22 @@ class RiskService:
             logger.error(f"[Combo] 写入对冲换币挂起标记失败 group={hedge_group}: {e}")
 
     @classmethod
-    def _trigger_hedge_combo_switch(cls, hedge_group: str, switch: dict):
+    def _clear_hedge_switch_pending(cls, hedge_group: str, reason: str = ""):
+        """显式释放挂起锁：combo 换币失败时不能把两侧冻结到 expire_at。"""
+        if not hedge_group:
+            return
+        try:
+            from app.core.config_manager import ConfigManager
+            ConfigManager.set_bot_kv(
+                f"hedge_pending_switch_{hedge_group}",
+                {"pending": False, "cleared_at": time.time(), "reason": reason},
+            )
+            logger.warning(f"[Combo] 已释放对冲换币挂起锁 group={hedge_group} reason={reason}")
+        except Exception as e:
+            logger.error(f"[Combo] 释放对冲换币挂起锁失败 group={hedge_group}: {e}")
+
+    @classmethod
+    def _trigger_hedge_combo_switch(cls, hedge_group: str, switch: dict) -> bool:
         import asyncio
         from app.api.bots import DynamicWhitelistRequest, dynamic_whitelist_scan
 
@@ -451,17 +466,36 @@ class RiskService:
             direction=switch["side"].upper(),
             closed_pair=switch["closed_pair"],
         )
-        result = asyncio.run(dynamic_whitelist_scan(bot_id, payload))
-        if not result.get("success"):
+        last_error = ""
+        for attempt in (1, 2):
+            if attempt > 1:
+                cls._set_hedge_switch_pending(hedge_group)
+                time.sleep(1)
+            try:
+                result = asyncio.run(dynamic_whitelist_scan(bot_id, payload))
+            except Exception as e:
+                last_error = str(e)
+                logger.exception(
+                    f"[Combo] combo_tp 对冲换币异常 group={hedge_group} attempt={attempt}"
+                )
+                continue
+            if result.get("success"):
+                logger.info(
+                    f"[Combo] combo_tp 对冲换币完成 group={hedge_group} "
+                    f"pair={result.get('new_pair')} restarted={result.get('restarted')} attempt={attempt}"
+                )
+                return True
+            last_error = str(result.get("error", result.get("message", "unknown error")))
             logger.error(
-                f"[Combo] combo_tp 对冲换币失败 group={hedge_group} bot={bot_id}: "
-                f"{result.get('error', result.get('message', 'unknown error'))}"
+                f"[Combo] combo_tp 对冲换币失败 group={hedge_group} bot={bot_id} "
+                f"attempt={attempt}: {last_error}"
             )
-            return
-        logger.info(
-            f"[Combo] combo_tp 对冲换币完成 group={hedge_group} "
-            f"pair={result.get('new_pair')} restarted={result.get('restarted')}"
-        )
+            if result.get("deferred"):
+                # 对侧仍有持仓，保留挂起锁等待联合止盈流程，不在这里释放。
+                return False
+
+        cls._clear_hedge_switch_pending(hedge_group, f"switch_failed:{last_error}")
+        return False
 
     @classmethod
     def _run_hedge_combo_switch(cls, hedge_group: str, switch: dict):
@@ -469,6 +503,7 @@ class RiskService:
             cls._trigger_hedge_combo_switch(hedge_group, switch)
         except Exception:
             logger.exception(f"[Combo] combo_tp 对冲换币异常 group={hedge_group}")
+            cls._clear_hedge_switch_pending(hedge_group, "switch_exception")
 
     @classmethod
     def check_combo_profit(cls):
@@ -532,6 +567,7 @@ class RiskService:
                             logger.exception(
                                 f"[Combo] 启动 combo_tp 对冲换币任务失败 group={hedge_group}"
                             )
+                            cls._clear_hedge_switch_pending(hedge_group, "thread_start_failed")
                 else:
                     logger.error(
                         f"[Combo] 组合【{group.get('name')}】未能确认全部仓位平仓，"
@@ -539,11 +575,7 @@ class RiskService:
                     )
                     # 超时未平仓：清除 pending 标记避免长时间锁仓
                     for hedge_group in hedge_switches:
-                        try:
-                            from core.config_manager import ConfigManager
-                            ConfigManager.set_bot_kv(f"hedge_pending_switch_{hedge_group}", {"pending": False})
-                        except Exception:
-                            pass
+                        cls._clear_hedge_switch_pending(hedge_group, "positions_not_closed")
 
                 if group.get("auto_stop"):
                     from app.services.bot_manager import BotManager
