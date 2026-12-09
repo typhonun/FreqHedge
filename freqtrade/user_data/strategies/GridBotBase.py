@@ -536,60 +536,6 @@ class GridBotBase(DcaTpBotBase):
             return ""
         return str(g.get("hedge_group") or "")
 
-    def _hedge_flat_wait_key(self) -> str:
-        return self._grid_kv_key("hedge_flat_wait")
-
-    def _set_hedge_flat_wait(self, pair: str) -> None:
-        """记录对冲腿因普通止盈/止损变空仓，禁止单腿自行重启（等 combo_tp 换币）。"""
-        if self._is_backtesting() or not self._hedge_group() or not pair:
-            return
-        try:
-            from core.config_manager import ConfigManager
-            ConfigManager.set_bot_kv(
-                self._hedge_flat_wait_key(),
-                {"pair": pair, "set_at": time.time()},
-            )
-            logger.info(f"{GRID_TAG} 对冲腿普通平仓，标记等待联合换币 | pair={pair}")
-        except Exception:
-            logger.exception(f"{GRID_TAG} 写入对冲腿等待标记失败")
-
-    def _get_hedge_flat_wait_pair(self):
-        if self._is_backtesting() or not self._hedge_group():
-            return None
-        try:
-            from core.config_manager import ConfigManager
-            raw = ConfigManager.get_bot_kv(self._hedge_flat_wait_key())
-            if not isinstance(raw, dict):
-                return None
-            pair = str(raw.get("pair") or "")
-            set_at = float(raw.get("set_at") or 0)
-            if not pair:
-                return None
-            if set_at > 0 and time.time() - set_at > 7 * 86400:
-                self._clear_hedge_flat_wait()
-                return None
-            return pair
-        except Exception:
-            return None
-
-    def _clear_hedge_flat_wait(self) -> None:
-        if self._is_backtesting() or not self._hedge_group():
-            return
-        try:
-            from core.config_manager import ConfigManager
-            ConfigManager.set_bot_kv(self._hedge_flat_wait_key(), None)
-        except Exception:
-            pass
-
-    def _mark_hedge_flat_wait(self, trade) -> None:
-        g = self._grid_cfg()
-        if not bool(g.get("hedge_mode")):
-            return
-        if trade is not None and self._is_backtesting():
-            return
-        pair = getattr(trade, "pair", "") if trade is not None else ""
-        self._set_hedge_flat_wait(pair)
-
     def _dynamic_whitelist_interval_hours(self) -> float:
         """网格策略：定时间隔读 grid.dynamic_whitelist_interval_hours（DCA 走 pair_switch 配置）"""
         try:
@@ -1986,33 +1932,6 @@ class GridBotBase(DcaTpBotBase):
                 return False
             self._whitelist_entry_block_logged.discard(pair)
 
-            # 对冲腿普通平仓后禁止单腿自行重开，等待 combo_tp 同步换币。
-            if bool(g.get("hedge_mode")) and not self._is_hedge_switch_pending():
-                wait_pair = self._get_hedge_flat_wait_pair()
-                if wait_pair:
-                    is_force_entry = str(entry_tag or "").lower().startswith(
-                        ("force_entry", "forceenter")
-                    )
-                    if wait_pair == pair and not is_force_entry:
-                        if pair not in self._whitelist_entry_block_logged:
-                            logger.info(
-                                f"{GRID_TAG} [{pair}] 对冲腿已在普通止盈后等待联合换币，拒绝单腿重开"
-                            )
-                            self._whitelist_entry_block_logged.add(pair)
-                        return False
-                    self._clear_hedge_flat_wait()
-            if self._is_backtesting() and bool(g.get("hedge_mode")) and not str(entry_tag or "").startswith("force"):
-                # HedgeGridBacktest 的腿引擎由联合状态机统一换币/解禁，不能再按
-                # pair 历史拦截，否则回测在二次换币后会永久停开。
-                strategy_name = str((self.config or {}).get("strategy") or "")
-                custom_cfg = (self.config or {}).get("custom_params") or {}
-                if strategy_name != "HedgeGridBacktest" and not custom_cfg.get("_hedge_joint_leg"):
-                    try:
-                        if list(Trade.get_trades_proxy(pair=pair, is_open=False)):
-                            return False
-                    except Exception:
-                        pass
-
             # 杠杆设置：dry_run 尝试设置，实盘以交易所真实限制为准
             try:
                 if not self._is_backtesting() and hasattr(self, 'dp') and self.dp and hasattr(self.dp, 'exchange') and self.dp.exchange:
@@ -2332,12 +2251,6 @@ class GridBotBase(DcaTpBotBase):
 
                 restart = bool(g.get("restart_after_all_tp", False)) and not paused
                 if restart:
-                    if g.get("hedge_mode") and not self._is_hedge_switch_pending():
-                        logger.info(
-                            f"{GRID_TAG} 对冲模式：单腿普通平仓后不独立重启，等待 combo_tp 统一换币 | "
-                            f"{trade.pair}"
-                        )
-                        return None
                     if self._get_bool(trade, "grid_stopped", False):
                         return None
 
@@ -3083,7 +2996,6 @@ class GridBotBase(DcaTpBotBase):
                     ),
                     **self._runtime_action_levels(trade, runtime_lower, runtime_upper),
                 )
-                self._clear_hedge_flat_wait()
 
                 self._record_chart_marker(
                     event_type="manual_entry" if is_manual_entry else "grid_entry",
@@ -3236,7 +3148,6 @@ class GridBotBase(DcaTpBotBase):
                 self._set(trade, "grid_cleanup_pending", not is_flat)
 
                 if is_flat:
-                    self._mark_hedge_flat_wait(trade)
                     _g = self._grid_cfg()
                     if self._whitelist_refresh_on_close_enabled():
                         logger.info(
@@ -3377,7 +3288,6 @@ class GridBotBase(DcaTpBotBase):
                     is_order_closed = order_status in ("closed", "filled") and remaining_after <= 1e-8
 
                     if actual_amount <= 1e-12 or remaining_after <= 1e-8 or is_trade_closed or is_order_closed:
-                        self._mark_hedge_flat_wait(trade)
                         logger.info(f"{GRID_TAG} 🏁 当前所有网格已平仓，等待后续 K 线继续操作。")
                         self._set(trade, "grid_allow_restart", True)
                         self._set(trade, "grid_cleanup_pending", False)
@@ -3479,7 +3389,6 @@ class GridBotBase(DcaTpBotBase):
                 self._set(trade, "grid_cleanup_pending", not is_flat)
                 # ★ 新增：清理残余仓位后若已 flat，触发扫描
                 if is_flat:
-                    self._mark_hedge_flat_wait(trade)
                     _g = self._grid_cfg()
                     if self._whitelist_refresh_on_close_enabled():
                         logger.info(
@@ -3526,7 +3435,6 @@ class GridBotBase(DcaTpBotBase):
                     self._set(trade, "grid_add_streak", 0)
                     self._set(trade, "grid_allow_restart", True)
                     self._set(trade, "grid_cleanup_pending", False)
-                    self._mark_hedge_flat_wait(trade)
                 else:
                     # 仅部分成交/未完全 flat 时：保留清理标记，不提前丢掉已实现利润统计
                     self._set(trade, "grid_allow_restart", False)
@@ -3572,7 +3480,7 @@ class GridBotBase(DcaTpBotBase):
                 self._set(trade, "grid_allow_restart", False)
                 self._pending_add.pop(trade.id, None)
                 self._pending_reduce.pop(trade.id, None)
-                self._mark_hedge_flat_wait(trade)
+
             elif is_manual_entry and order.ft_order_side == self._entry_order_side:
                 self._record_chart_marker(
                     event_type="manual_add", pair=pair, trade_id=trade.id,
@@ -3622,8 +3530,6 @@ class GridBotBase(DcaTpBotBase):
                     self._set(trade, "grid_allow_restart", True)
                     self._set(trade, "grid_cleanup_pending", False)
                     self._set_grid_positions(trade, {})
-                    if not combo_exit_reason:
-                        self._mark_hedge_flat_wait(trade)
                     # ★ 动态加仓步长：手动全平后完全复位
                     self._set(trade, "grid_add_streak", 0)
                     self._set(trade, "grid_pending_reduce", [])
@@ -3634,7 +3540,6 @@ class GridBotBase(DcaTpBotBase):
                     self._clear_full_reduce_retry(trade)
                     if combo_exit_reason:
                         self._clear_combo_exit_reason(trade.id)
-                        self._clear_hedge_flat_wait()
 
                     if not combo_exit_reason:
                         if self._whitelist_refresh_on_close_enabled():
@@ -3789,31 +3694,6 @@ class GridBotBase(DcaTpBotBase):
     # ============================================================
     # 自定义止损
     # ============================================================
-    def confirm_trade_exit(self, pair, trade, order_type, amount, rate, time_in_force,
-                           exit_reason, current_time, **kwargs):
-        """任何整笔离场（网格止盈/止损/手动）都标记对冲腿等待联合换币。
-
-        combo_tp / 换币挂起造成的离场不标记，由后端统一重启双腿。
-        """
-        try:
-            if self._is_backtesting():
-                return True
-            g = self._grid_cfg()
-            if bool(g.get("hedge_mode")) and trade is not None:
-                combo_reason = self._combo_exit_reason(getattr(trade, "id", None))
-                pending = self._is_hedge_switch_pending()
-                trade_amount = abs(float(getattr(trade, "amount", 0) or 0))
-                exit_amount = abs(float(amount or 0))
-                is_full = (
-                    trade_amount > 0
-                    and exit_amount >= trade_amount - max(1e-12, trade_amount * 1e-9)
-                )
-                if is_full and not combo_reason and not pending:
-                    self._set_hedge_flat_wait(pair)
-        except Exception:
-            logger.exception(f"{GRID_TAG} 标记对冲腿离场状态失败")
-        return True
-
     def custom_exit(self, pair, trade, current_time, current_rate, current_profit, **kwargs):
         try:
             g = self._grid_cfg()
