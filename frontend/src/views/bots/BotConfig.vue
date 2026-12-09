@@ -1906,6 +1906,10 @@ const downloadLogPanel = ref(null)
 let downloadLogFetchInFlight = false
 let downloadPollTimer = null
 let downloadElapsedTimer = null
+let downloadPollToken = 0
+let downloadPollAbort = null
+const DOWNLOAD_POLL_INTERVAL = 1200
+const DOWNLOAD_POLL_MAX_INTERVAL = 8000
 
 const backtestLogsVisible = ref(false)
 const backtestLogText = ref('')
@@ -1973,23 +1977,35 @@ const toggleBacktestLogs = async () => {
 }
 
 const clearDownloadTimers = () => {
+  downloadPollToken += 1
   if (downloadPollTimer) {
-    clearInterval(downloadPollTimer)
+    clearTimeout(downloadPollTimer)
     downloadPollTimer = null
   }
   if (downloadElapsedTimer) {
     clearInterval(downloadElapsedTimer)
     downloadElapsedTimer = null
   }
+  if (downloadPollAbort) {
+    downloadPollAbort.abort()
+    downloadPollAbort = null
+  }
 }
 
 const startDownloadPolling = (id, jobId) => {
   clearDownloadTimers()
+  const token = downloadPollToken
+  let delay = DOWNLOAD_POLL_INTERVAL
 
-  downloadPollTimer = setInterval(async () => {
+  const poll = async () => {
+    if (token !== downloadPollToken) return
+    const controller = new AbortController()
+    downloadPollAbort = controller
     try {
-      const res = await getDownloadProgress(id, jobId)
+      const res = await getDownloadProgress(id, jobId, { signal: controller.signal })
+      if (token !== downloadPollToken) return
       const data = res?.data || res
+      delay = DOWNLOAD_POLL_INTERVAL
 
       downloadStage.value = data.stage || ''
       if (typeof data.percent === 'number') {
@@ -2052,11 +2068,21 @@ const startDownloadPolling = (id, jobId) => {
         } else if (data.status === 'cancelled') {
           ElMessage.info('下载已取消')
         }
+        return
       }
     } catch (e) {
+      if (token !== downloadPollToken || axios.isCancel(e)) return
       console.error('[download polling] failed', e)
+      delay = Math.min(Math.round(delay * 1.5), DOWNLOAD_POLL_MAX_INTERVAL)
+    } finally {
+      if (downloadPollAbort === controller) downloadPollAbort = null
     }
-  }, 800)
+
+    if (token !== downloadPollToken) return
+    downloadPollTimer = setTimeout(poll, delay)
+  }
+
+  downloadPollTimer = setTimeout(poll, 0)
 }
 
 const loaded = ref(false)
@@ -2221,6 +2247,10 @@ const buildPayload = () => {
     // ★ 手动网格模式下，清掉 smart_range_mode，避免误判
     strategyConfig.grid.scanner_enabled = false
     delete strategyConfig.grid.smart_range_mode
+    // ★ 手动模式必须彻底关闭动态白名单：否则从多因子/对冲切过来后，
+    //   旧的 grid_whitelist_state/扫描锁会让手动币被拦在门外，定时器还会自动换币。
+    strategyConfig.grid.dynamic_whitelist = false
+    strategyConfig.grid.dynamic_whitelist_interval_hours = 0
     // ★ 手动模式不支持单币止盈（与机器人风控止盈重复），强制关闭；
     //   手动模式单币运行，也不需要全部持仓占用率限制
     if (strategyConfig.grid.pair_tp_enabled) {
@@ -3128,15 +3158,24 @@ const backtestExcludedSummary = computed(() => {
 })
 let pollTimer = null
 let elapsedTimer = null
+let backtestPollToken = 0
+let backtestPollAbort = null
+const BACKTEST_POLL_INTERVAL = 1200
+const BACKTEST_POLL_MAX_INTERVAL = 8000
 
 const clearBacktestTimers = () => {
+  backtestPollToken += 1
   if (pollTimer) {
-    clearInterval(pollTimer)
+    clearTimeout(pollTimer)
     pollTimer = null
   }
   if (elapsedTimer) {
     clearInterval(elapsedTimer)
     elapsedTimer = null
+  }
+  if (backtestPollAbort) {
+    backtestPollAbort.abort()
+    backtestPollAbort = null
   }
 }
 
@@ -3185,15 +3224,22 @@ const hedgeLegProfitText = (leg) => {
 
 const startPolling = (id, jobId) => {
   clearBacktestTimers()
+  const token = backtestPollToken
+  let delay = BACKTEST_POLL_INTERVAL
 
   elapsedTimer = setInterval(() => {
     backtestElapsed.value += 0.8
   }, 800)
 
-  pollTimer = setInterval(async () => {
+  const poll = async () => {
+    if (token !== backtestPollToken) return
+    const controller = new AbortController()
+    backtestPollAbort = controller
     try {
-      const res = await getBacktestProgress(id, jobId)
+      const res = await getBacktestProgress(id, jobId, { signal: controller.signal })
+      if (token !== backtestPollToken) return
       const data = res?.data || res
+      delay = BACKTEST_POLL_INTERVAL
 
       backtestStage.value = data.stage || ''
       backtestPercent.value = data.percent || 0
@@ -3247,11 +3293,21 @@ const startPolling = (id, jobId) => {
             ElMessage.error(err)
           }
         }
+        return
       }
     } catch (e) {
+      if (token !== backtestPollToken || axios.isCancel(e)) return
       console.error('[backtest polling] failed', e)
+      delay = Math.min(Math.round(delay * 1.5), BACKTEST_POLL_MAX_INTERVAL)
+    } finally {
+      if (backtestPollAbort === controller) backtestPollAbort = null
     }
-  }, 800)
+
+    if (token !== backtestPollToken) return
+    pollTimer = setTimeout(poll, delay)
+  }
+
+  pollTimer = setTimeout(poll, 0)
 }
 
 const handleBacktest = async () => {

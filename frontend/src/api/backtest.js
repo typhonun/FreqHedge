@@ -22,9 +22,10 @@ export async function startBacktest(botId, payload) {
 }
 
 /** ★ 查询回测进度；完成时返回体里会带 result */
-export async function getBacktestProgress(botId, jobId) {
+export async function getBacktestProgress(botId, jobId, config = {}) {
   const { data } = await axios.get(
-    `${API}/bots/${botId}/backtest/progress/${jobId}`
+    `${API}/bots/${botId}/backtest/progress/${jobId}`,
+    { timeout: 10000, ...config }
   )
   return data
 }
@@ -65,18 +66,19 @@ export async function startDownload(botId, payload) {
 }
 
 /** ★ 查询下载进度 */
-export async function getDownloadProgress(botId, jobId) {
+export async function getDownloadProgress(botId, jobId, config = {}) {
   const { data } = await axios.get(
-    `${API}/bots/${botId}/download-data/progress/${jobId}`
+    `${API}/bots/${botId}/download-data/progress/${jobId}`,
+    { timeout: 10000, ...config }
   )
   return data
 }
 
 /** Fetch new task log lines from the current cursor. */
-export async function getJobLogs(botId, jobId, cursor = 0) {
+export async function getJobLogs(botId, jobId, cursor = 0, config = {}) {
   const { data } = await axios.get(
     `${API}/bots/${botId}/jobs/${jobId}/logs`,
-    { params: { cursor } }
+    { params: { cursor }, timeout: 10000, ...config }
   )
   return data
 }

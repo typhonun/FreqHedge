@@ -242,6 +242,87 @@ def _initialize_empty_scanner_whitelist(bot_id: int, data: dict):
                     ConfigManager.set_bot_kv(key, None)
 
 
+def _is_manual_grid_payload(data: dict) -> bool:
+    """判断本次保存是否手动网格：显式 manual，或没有 scanner/hedge 标记的普通网格。"""
+    base = data.get("base") or {}
+    if base.get("strategyType") != "grid":
+        return False
+    grid = ((data.get("gridConfig") or {}).get("grid") or {})
+    mode = str(base.get("pairSelectionMode") or "").lower()
+    if mode == "manual":
+        return True
+    if mode in ("scanner", "hedge"):
+        return False
+    return not (
+        bool(grid.get("smart_range_mode"))
+        or bool(grid.get("hedge_mode"))
+        or bool(grid.get("scanner_enabled"))
+    )
+
+
+def _normalize_manual_grid_config(data: dict) -> dict:
+    """手动网格落库前强制清理动态白名单/扫描/对冲标记。
+
+    这一步同时保证实盘与回测一致：
+    - 实盘：GridBotBase 不再触发定时扫描、平仓换币或白名单门禁；
+    - 回测：_historical_scanner_enabled()/_smart_range_days() 都返回关闭，
+      使用配置里的 lower_price/upper_price，而不是历史滚动区间。
+    """
+    if not _is_manual_grid_payload(data):
+        return data
+    grid_config = data.get("gridConfig")
+    if not isinstance(grid_config, dict):
+        grid_config = {}
+        data["gridConfig"] = grid_config
+    grid = grid_config.get("grid")
+    if not isinstance(grid, dict):
+        # 兼容旧版扁平 grid 配置：保留原字段并镜像到 grid 子对象，避免 normalize 时丢参数。
+        grid = dict(grid_config) if grid_config else {}
+        grid_config["grid"] = grid
+    grid["dynamic_whitelist"] = False
+    grid["dynamic_whitelist_interval_hours"] = 0
+    grid["scanner_enabled"] = False
+    grid["pair_tp_enabled"] = False
+    grid["total_margin_limit_enable"] = False
+    grid["hedge_mode"] = False
+    grid.pop("smart_range_mode", None)
+    for key in ("hedge_side", "hedge_group", "hedge_peer_id", "hedge_joint_switch"):
+        grid.pop(key, None)
+    return data
+
+
+def _clear_manual_grid_kv(bot_id: int, data: dict, previous_bot: dict | None = None):
+    """清理该 bot/side 残留的动态白名单、扫描锁、换币挂起标记和旧网格运行态。"""
+    if not _is_manual_grid_payload(data):
+        return
+    old_grid = ((previous_bot or {}).get("gridConfig") or {}).get("grid") or {}
+    new_grid = ((data.get("gridConfig") or {}).get("grid") or {})
+    group = str(old_grid.get("hedge_group") or new_grid.get("hedge_group") or "").strip()
+
+    cleared = []
+    for side in ("long", "short"):
+        for key in (
+            f"grid_whitelist_state_{bot_id}_{side}",
+            f"grid_whitelist_scan_lock_{bot_id}_{side}",
+            f"grid_whitelist_pending_{bot_id}_{side}",
+            f"grid_prefetch_range_{bot_id}_{side}",
+        ):
+            ConfigManager.set_bot_kv(key, None)
+            cleared.append(key)
+        # 清理全局与逐币的历史运行区间，避免手动区间被旧 scanner 区间覆盖。
+        cleared.append(
+            f"grid_runtime_*_{bot_id}_{side}("
+            f"{ConfigManager.delete_bot_kv_like(f'grid_runtime_%_{bot_id}_{side}')})"
+        )
+
+    if group:
+        key = f"hedge_pending_switch_{group}"
+        ConfigManager.set_bot_kv(key, None)
+        cleared.append(key)
+
+    print(f"[manual-grid] 已清理动态白名单/换币运行态 bot={bot_id}: {cleared}")
+
+
 # =========================================================
 # ★ 新增：网格资金校验工具函数
 # =========================================================
@@ -380,7 +461,7 @@ async def get_bot(bot_id: int):
 
 @router.post("")
 async def create_bot(payload: BotPayload):
-    data = payload.model_dump()
+    data = _normalize_manual_grid_config(payload.model_dump())
 
     # ★ 调用网格资金校验
     _validate_grid_capital(data)
@@ -388,12 +469,14 @@ async def create_bot(payload: BotPayload):
     bot = BotManager.create(data)
     ConfigService.generate_configs(bot["id"], data)
     _initialize_empty_scanner_whitelist(bot["id"], data)
+    _clear_manual_grid_kv(bot["id"], data)
     return _attach_profit(bot)
 
 
 @router.put("/{bot_id}")
 async def update_bot(bot_id: int, payload: BotPayload):
-    data = payload.model_dump()
+    data = _normalize_manual_grid_config(payload.model_dump())
+    previous_bot = BotManager.get(bot_id)
 
     # ★ 调用网格资金校验
     _validate_grid_capital(data)
@@ -403,6 +486,7 @@ async def update_bot(bot_id: int, payload: BotPayload):
         raise HTTPException(404, "bot not found")
     ConfigService.generate_configs(bot_id, data)
     _initialize_empty_scanner_whitelist(bot_id, data)
+    _clear_manual_grid_kv(bot_id, data, previous_bot)
     return _attach_profit(bot)
 
 

@@ -774,12 +774,35 @@ class GridBotBase(DcaTpBotBase):
             logger.exception(f"{GRID_TAG} 保存动态网格状态失败")
 
     def _grid_anchor_price(self, trade, positions=None) -> float:
-        """锚点 = 最近一次成交价；缺失时兜底取最新建仓格（idx 为时间戳，越大越新）的 entry"""
+        """锚点 = 最近一次成交价；缺失时兜底取最新建仓格（idx 为时间戳，越大越新）的 entry。
+
+        兼容旧版本：修复前"仅更新加仓线"会顺手把 grid_last_fill_price 改成当前价，
+        却没有对应成交。若旧持仓还没有独立的 grid_add_anchor_price，且 last_fill
+        与任何实际持仓格的建仓价都对不上，则回退到最新格建仓价并补齐锚点字段，
+        避免减仓线被虚高/虚低的假锚点带偏。
+        """
         last_fill = self._get_float(trade, "grid_last_fill_price", 0.0)
-        if last_fill > 0 and np.isfinite(last_fill):
-            return float(last_fill)
         if positions is None:
             positions = self._get_grid_positions(trade)
+        entries = []
+        for k, v in (positions or {}).items():
+            try:
+                entry = float((v or {}).get("entry", 0.0) or 0.0)
+            except (TypeError, ValueError):
+                continue
+            if entry > 0 and np.isfinite(entry):
+                entries.append(entry)
+        if last_fill > 0 and np.isfinite(last_fill):
+            legacy_add_anchor = self._get_float(trade, "grid_add_anchor_price", 0.0)
+            if not entries or legacy_add_anchor > 0:
+                return float(last_fill)
+            for entry in entries:
+                if abs(entry - last_fill) <= max(1e-8, abs(entry) * 1e-9):
+                    return float(last_fill)
+            logger.warning(
+                f"{GRID_TAG} 检测到旧版虚构成交锚点 | {trade.pair} | "
+                f"last_fill={last_fill:.4f} 与持仓建仓价不匹配，回退到最新持仓格"
+            )
         best_idx = None
         best_entry = 0.0
         for k, v in (positions or {}).items():
@@ -792,6 +815,8 @@ class GridBotBase(DcaTpBotBase):
                 best_idx = idx
                 best_entry = entry
         if best_entry > 0:
+            self._set(trade, "grid_last_fill_price", best_entry)
+            self._set(trade, "grid_add_anchor_price", best_entry)
             return best_entry
         try:
             return float(getattr(trade, "open_rate", 0.0) or 0.0)
@@ -799,7 +824,12 @@ class GridBotBase(DcaTpBotBase):
             return 0.0
 
     def _grid_anchor_levels(self, trade, lower=None, upper=None):
-        """Return the active add/reduce levels around the latest filled grid."""
+        """Return the active add/reduce levels around the latest filled grid.
+
+        减仓线始终以"真实成交价"为锚点，避免趋势过滤的加仓线平移把止盈线
+        一起推走，导致价格到达减仓线却不触发；加仓线使用独立的加仓锚点
+        （grid_add_anchor_price），仅在没有该字段时才回退到成交锚点。
+        """
         g = self._grid_cfg()
         if lower is None or upper is None:
             lower = self._get_float(trade, "grid_dyn_lower", self._cfg_float(g, "lower_price", 0.0))
@@ -808,24 +838,20 @@ class GridBotBase(DcaTpBotBase):
         anchor = self._grid_anchor_price(trade, positions)
         if anchor <= 0 or not np.isfinite(anchor):
             return None
+        add_anchor = self._get_float(trade, "grid_add_anchor_price", 0.0)
+        if add_anchor <= 0 or not np.isfinite(add_anchor):
+            add_anchor = anchor
         step = self._grid_step_at_price(lower, upper, anchor)
         if step <= 0:
             return None
-        # 仅加仓侧使用动态步长；减仓侧保持原始步长
+        # 仅加仓侧使用动态步长；减仓侧统一走 _grid_next_reduce_price
         add_step = step * self._grid_add_step_mult(trade)
-        tp_pct = self._cfg_float(g, "tp_per_grid_pct", 0.0)
-        if tp_pct > 0:
-            tp_distance = anchor * tp_pct / 100.0
-            next_reduce = anchor - tp_distance if self._is_short else anchor + tp_distance
-        elif self._is_short:
-            next_reduce = anchor - step
-        else:
-            next_reduce = anchor + step
+        next_reduce = self._grid_next_reduce_price(trade, anchor, step)
 
         if self._is_short:
-            next_add = anchor + add_step
+            next_add = add_anchor + add_step
         else:
-            next_add = anchor - add_step
+            next_add = add_anchor - add_step
         return anchor, step, next_add, next_reduce
 
     def _grid_add_step_mult(self, trade) -> float:
@@ -1234,18 +1260,23 @@ class GridBotBase(DcaTpBotBase):
         return False, ""
 
     def _update_add_price_only(self, trade, current_rate):
-        """仅更新加仓线，保持减仓线不变"""
+        """仅平移加仓线，保持减仓线/成交锚点不变。
+
+        这里不能写 grid_last_fill_price：它同时是减仓线的锚点，若在未成交时
+        把它改成当前价，止盈线会跟着价格一起移动，价格到线也永远不触发。
+        """
         step = self._trade_grid_step(trade)
         if step <= 0:
             return
-        
+
+        add_anchor = float(current_rate)
         if self._is_short:
-            next_add = current_rate + step
+            next_add = add_anchor + step
         else:
-            next_add = current_rate - step
-        
+            next_add = add_anchor - step
+
+        self._set(trade, "grid_add_anchor_price", add_anchor)
         self._set(trade, "grid_next_add_price", next_add)
-        self._set(trade, "grid_last_fill_price", current_rate)
         logger.info(f"{GRID_TAG} 仅更新加仓线 | NextAdd={next_add:.4f}")
 
     def _recalc_grid_from_price(self, trade, current_rate):
@@ -1267,14 +1298,14 @@ class GridBotBase(DcaTpBotBase):
         # 更新加仓线和减仓线
         if self._is_short:
             next_add = current_rate + step
-            next_reduce = current_rate - step
         else:
             next_add = current_rate - step
-            next_reduce = current_rate + step
+        next_reduce = self._grid_next_reduce_price(trade, current_rate, step)
         
         self._set(trade, "grid_next_add_price", next_add)
         self._set(trade, "grid_next_reduce_price", next_reduce)
         self._set(trade, "grid_last_fill_price", current_rate)
+        self._set(trade, "grid_add_anchor_price", current_rate)
         
         logger.info(
             f"{GRID_TAG} 网格重算完成 | NewRange=[{new_lower:.4f}, {new_upper:.4f}] | "
@@ -1287,11 +1318,19 @@ class GridBotBase(DcaTpBotBase):
         self._set(trade, "trend_paused_since", 0.0)
         self._set(trade, "reduced_since_pause", False)
 
-    def _anchor_level_chains(self, anchor, step, lower, upper, add_step=None):
+    def _anchor_level_chains(self, anchor, step, lower, upper, add_step=None, reduce_anchor=None, reduce_pct=0.0):
         """从锚点向两侧生成预期加/减仓价位链（限制在动态区间内，最多 count+2 条）。
-        add_step 为加仓侧动态步长，缺省回退 step。"""
+        add_step 为加仓侧动态步长，缺省回退 step。
+        reduce_anchor 为减仓侧独立锚点；缺省与加仓锚点相同。
+        reduce_pct > 0 时减仓链按锚点百分比复利展开，否则按 step 展开。"""
         if add_step is None or add_step <= 0 or not np.isfinite(add_step):
             add_step = step
+        if reduce_anchor is None or reduce_anchor <= 0 or not np.isfinite(reduce_anchor):
+            reduce_anchor = anchor
+        try:
+            reduce_pct = float(reduce_pct or 0.0)
+        except (TypeError, ValueError):
+            reduce_pct = 0.0
         count = self._cfg_int(self._grid_cfg(), "grid_count", 20)
         lo = lower if lower and lower > 0 else 0.0
         hi = upper if upper and upper > 0 else float("inf")
@@ -1301,16 +1340,31 @@ class GridBotBase(DcaTpBotBase):
             while p <= hi and len(add_levels) < count + 2:
                 add_levels.append(p)
                 p += add_step
-            p = anchor - step
-            while p >= lo and len(reduce_levels) < count + 2:
-                reduce_levels.append(p)
-                p -= step
         else:
             p = anchor - add_step
             while p >= lo and len(add_levels) < count + 2:
                 add_levels.append(p)
                 p -= add_step
-            p = anchor + step
+
+        if reduce_pct > 0:
+            p = reduce_anchor
+            while len(reduce_levels) < count + 2:
+                distance = p * reduce_pct / 100.0
+                if distance <= 0 or not np.isfinite(distance):
+                    break
+                p = p - distance if self._is_short else p + distance
+                if self._is_short and p < lo:
+                    break
+                if not self._is_short and p > hi:
+                    break
+                reduce_levels.append(p)
+        elif self._is_short:
+            p = reduce_anchor - step
+            while p >= lo and len(reduce_levels) < count + 2:
+                reduce_levels.append(p)
+                p -= step
+        else:
+            p = reduce_anchor + step
             while p <= hi and len(reduce_levels) < count + 2:
                 reduce_levels.append(p)
                 p += step
@@ -1347,9 +1401,14 @@ class GridBotBase(DcaTpBotBase):
         if not levels:
             return {"add_levels": [], "reduce_levels": []}
         anchor, step, _, _ = levels
+        add_anchor = self._get_float(trade, "grid_add_anchor_price", 0.0)
+        if add_anchor <= 0 or not np.isfinite(add_anchor):
+            add_anchor = anchor
         add_step = step * self._grid_add_step_mult(trade)
+        reduce_pct = self._cfg_float(self._grid_cfg(), "tp_per_grid_pct", 0.0)
         add_levels, reduce_levels = self._anchor_level_chains(
-            anchor, step, lower, upper, add_step=add_step
+            add_anchor, step, lower, upper,
+            add_step=add_step, reduce_anchor=anchor, reduce_pct=reduce_pct,
         )
         return {
             "add_levels": add_levels,
@@ -1514,19 +1573,45 @@ class GridBotBase(DcaTpBotBase):
                 )
         return dataframe
 
-    # ★ 重写：基于动态开仓价计算止盈价
-    def _grid_tp_price(self, entry_price: float, trade=None) -> float:
-        tp_pct = self._cfg_float(self._grid_cfg(), "tp_per_grid_pct", 0.0)
-        if tp_pct > 0 and entry_price > 0:
-            distance = entry_price * tp_pct / 100.0
-            return entry_price - distance if self._is_short else entry_price + distance
-        step = self._trade_grid_step(trade) if trade is not None else self._get_grid_step()
-        if step <= 0 or entry_price <= 0:
+    # ★ 统一止盈口径：tp_per_grid_pct > 0 用锚点百分比，否则用网格步长
+    def _grid_reduce_distance(self, trade, anchor_price: float, step: float | None = None) -> float:
+        """返回下一次减仓距离（价格差）。
+
+        唯一口径：tp_per_grid_pct > 0 时 = 锚点 × 百分比；否则 = 网格步长。
+        策略触发、order_filled 回写、日志、KV 运行态都必须调用这里。
+        """
+        try:
+            anchor = float(anchor_price)
+        except (TypeError, ValueError):
             return 0.0
-        if self._is_short:
-            return entry_price - step
-        else:
-            return entry_price + step
+        if anchor <= 0 or not np.isfinite(anchor):
+            return 0.0
+        tp_pct = self._cfg_float(self._grid_cfg(), "tp_per_grid_pct", 0.0)
+        if tp_pct > 0:
+            distance = anchor * tp_pct / 100.0
+            return float(distance) if np.isfinite(distance) and distance > 0 else 0.0
+        if step is None or step <= 0 or not np.isfinite(step):
+            step = self._trade_grid_step(trade) if trade is not None else self._get_grid_step()
+        try:
+            step = float(step)
+        except (TypeError, ValueError):
+            return 0.0
+        return step if step > 0 and np.isfinite(step) else 0.0
+
+    def _grid_next_reduce_price(self, trade, anchor_price: float, step: float | None = None) -> float:
+        """减仓触发价 = 锚点 ∓ 统一止盈距离（空头向下、多头向上）。"""
+        distance = self._grid_reduce_distance(trade, anchor_price, step)
+        if distance <= 0:
+            return 0.0
+        try:
+            anchor = float(anchor_price)
+        except (TypeError, ValueError):
+            return 0.0
+        return anchor - distance if self._is_short else anchor + distance
+
+    # ★ 兼容旧调用：基于动态开仓价计算止盈价
+    def _grid_tp_price(self, entry_price: float, trade=None) -> float:
+        return self._grid_next_reduce_price(trade, entry_price)
 
     @property
     def _is_short(self) -> bool:
@@ -1891,8 +1976,8 @@ class GridBotBase(DcaTpBotBase):
             positions = self._get_grid_positions(trade)
             self._check_and_apply_trailing(trade, close_price)
 
-            # ★ 趋势过滤：检查是否应恢复加仓（减仓优先 + 趋势和缓兜底）
-            if self._is_trend_filter_enabled(trade):
+            # ★ 趋势过滤：仅在确实处于暂停状态时检查恢复，避免每轮都重算网格
+            if self._is_trend_filter_enabled(trade) and self._get_bool(trade, "trend_paused", False):
                 should_resume, reason = self._check_trend_resume(trade, action_price, current_time)
                 if should_resume:
                     logger.info(f"{GRID_TAG} 趋势过滤已恢复 | {reason} | Pair={trade.pair}")
@@ -1904,9 +1989,9 @@ class GridBotBase(DcaTpBotBase):
                     self._set(trade, "trend_paused", True)
                     self._set(trade, "trend_paused_since", time.time())
                     self._set(trade, "reduced_since_pause", False)
-                
+
                 logger.warning(f"{GRID_TAG} {reason} | Pair={trade.pair}")
-                return None  # 跳过加仓，但仍允许减仓逻辑继续
+                # 暂停只限制加仓，不能 return，否则止盈减仓也会被一起冻结。
 
             g = self._grid_cfg()
 
@@ -2014,7 +2099,7 @@ class GridBotBase(DcaTpBotBase):
                     self._set(trade, "grid_cleanup_pending", True)
                     return -trade_stake, "grid_reduce_cleanup"
 
-                restart = bool(g.get("restart_after_all_tp", False))
+                restart = bool(g.get("restart_after_all_tp", False)) and not paused
                 if restart:
                     if self._get_bool(trade, "grid_stopped", False):
                         return None
@@ -2133,15 +2218,11 @@ class GridBotBase(DcaTpBotBase):
                 self._pending_reduce.pop(trade.id, None)
                 self._set(trade, "grid_pending_reduce", [])
 
-            # 减仓触发要求"已完成K线收盘"与"当前可成交价"同时越过减仓线：
-            # 多头取两者较低值、空头取两者较高值，任一未越线即不触发。
-            # 防止上一根K线的陈旧收盘价在价格已反向后仍锁存触发条件，
-            # 导致按当时高/低市价连环减仓（与加仓的激进极值判定镜像）。
-            check_price = (
-                max(close_price, executable_price)
-                if self._is_short
-                else min(close_price, executable_price)
-            )
+            # 加减仓统一用"已完成K线收盘价"判定方向：多空两条腿在同一根K线上
+            # 看到同一价格，价格下跌时多头加仓、空头减仓；上涨时反之。
+            # 不能再对多空分别取 min/max 当前价，否则会同时触发两侧加仓
+            # （多头用陈旧低点、空头用瞬时高点），对冲腿变成同向加仓。
+            check_price = close_price
 
             # 锚定跟踪网格：减仓触发价 = 最近成交价 ± 一个步长（多头向上、空头向下）
             anchor_levels = self._grid_anchor_levels(trade, dyn_lower, dyn_upper)
@@ -2490,7 +2571,11 @@ class GridBotBase(DcaTpBotBase):
             if len(positions) >= max_grids:
                 return None
 
-            # 锚定跟踪网格：加仓触发价 = 最近成交价 ∓ 一个步长（与减仓共用同一锚点）
+            # 趋势暂停期间禁止新增仓位/重启首仓，但上面的减仓分支已经执行完毕。
+            if paused:
+                return None
+
+            # 锚定跟踪网格：加仓触发价 = 加仓锚点 ∓ 一个步长；减仓线仍以真实成交锚点计算
             anchor_levels = self._grid_anchor_levels(trade, dyn_lower, dyn_upper)
             if not anchor_levels:
                 return None
@@ -2500,13 +2585,9 @@ class GridBotBase(DcaTpBotBase):
             all_entries = [float(v.get("entry", 0)) for v in positions.values() if "entry" in v]
             if not all_entries: return None
 
-            # Use the completed candle as the stable signal, but also accept
-            # the current executable price. Otherwise a price can touch the
-            # displayed grid and rebound before the candle closes, leaving
-            # the existing position without an add order.
-            add_price = min(close_price, executable_price) if not self._is_short else max(
-                close_price, executable_price
-            )
+            # 与减仓共用同一个已收盘价信号，避免多空两侧分别用当前价/收盘价
+            # 的极值判断而在同一根K线同时加仓。
+            add_price = close_price
             should_add = (
                 (not self._is_short and add_price <= next_add_price)
                 or (self._is_short and add_price >= next_add_price)
@@ -2728,6 +2809,7 @@ class GridBotBase(DcaTpBotBase):
                 step = self._get_grid_step_for_bounds(runtime_lower, runtime_upper)
                 next_add = self._grid_next_add_price(trade, entry_price, step)
                 self._set(trade, "grid_last_fill_price", entry_price)
+                self._set(trade, "grid_add_anchor_price", entry_price)
                 self._set(trade, "grid_next_add_price", next_add)
                 self._set(
                     trade,
@@ -2802,6 +2884,7 @@ class GridBotBase(DcaTpBotBase):
                 else:
                     next_add = entry_price
                 self._set(trade, "grid_last_fill_price", entry_price)
+                self._set(trade, "grid_add_anchor_price", entry_price)
                 self._set(trade, "grid_next_add_price", next_add)
                 self._set(
                     trade,
@@ -3082,6 +3165,8 @@ class GridBotBase(DcaTpBotBase):
                         f"{GRID_TAG} 减仓成交价={filled_price:.4f} 位于旧锚点={prev_anchor:.4f} 的"
                         f"{'上方' if self._is_short else '下方'}，保留旧锚点防止减仓条件自激"
                     )
+                if anchor_price > 0 and np.isfinite(anchor_price):
+                    self._set(trade, "grid_add_anchor_price", anchor_price)
 
                 step_rt = self._get_grid_step_for_bounds(runtime_lower, runtime_upper)
                 if step_rt > 0 and anchor_price > 0:
@@ -3091,7 +3176,7 @@ class GridBotBase(DcaTpBotBase):
                     )
                     self._set(
                         trade, "grid_next_reduce_price",
-                        anchor_price - step_rt if self._is_short else anchor_price + step_rt,
+                        self._grid_next_reduce_price(trade, anchor_price, step_rt),
                     )
                 self._set_bot_grid_runtime(
                     runtime_lower,
@@ -3371,6 +3456,7 @@ class GridBotBase(DcaTpBotBase):
                             self._cfg_float(self._grid_cfg(), "upper_price", 0.0),
                         )
                         self._set(trade, "grid_last_fill_price", entry_price)
+                        self._set(trade, "grid_add_anchor_price", entry_price)
                         step_rt = self._get_grid_step_for_bounds(runtime_lower, runtime_upper)
                         if step_rt > 0:
                             self._set(

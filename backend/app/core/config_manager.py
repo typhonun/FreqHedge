@@ -107,3 +107,26 @@ class ConfigManager:
         finally:
             conn.close()
         cls._bot_kv_cache[key] = value
+
+    @classmethod
+    def delete_bot_kv_like(cls, pattern: str) -> int:
+        """按 SQL LIKE 模式删除 bot_kv，并同步清理内存缓存。
+
+        仅用于清理某个 bot/side 的运行态键，pattern 必须由固定前缀 +
+        数字 bot_id + long/short 后缀组成，禁止拼接用户输入。
+        """
+        cls._ensure_kv_table()
+        conn = get_conn()
+        try:
+            rows = conn.execute(
+                "SELECT key FROM bot_kv WHERE key LIKE ?", (pattern,)
+            ).fetchall()
+            deleted = len(rows)
+            if deleted:
+                conn.execute("DELETE FROM bot_kv WHERE key LIKE ?", (pattern,))
+                conn.commit()
+            for row in rows:
+                cls._bot_kv_cache.pop(row["key"], None)
+            return deleted
+        finally:
+            conn.close()
