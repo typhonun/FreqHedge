@@ -526,6 +526,7 @@ import { computed, ref, onMounted, onBeforeUnmount, watch } from 'vue'
 import axios from 'axios'
 import { ElMessage } from 'element-plus'
 import { InfoFilled, WarningFilled, ArrowDown } from '@element-plus/icons-vue'
+import { gridReduceDistance } from '@/config/gridMath.js'
 
 const API = 'http://localhost:9000'
 const FEE_RATE = 0.001 // 双边预计手续费 0.1% (Taker)
@@ -601,6 +602,9 @@ const perGrid = computed(() => {
   const c = props.config?.grid || {}
   const count = Math.max(1, Number(c.grid_count || 0))
   const cap = Number(props.capital || 0)
+  // 与策略 _grid_pair_allocated_capital 一致：显式单格金额优先
+  const amountPerGrid = Number(c.amount_per_grid || 0)
+  if (Number.isFinite(amountPerGrid) && amountPerGrid > 0) return amountPerGrid
   return cap / count
 })
 
@@ -1023,8 +1027,13 @@ const gridPreview = computed(() => {
   const stepPct = (step0 / levels[0]) * 100
   const stepText = `${step0.toFixed(pd)} (${stepPct.toFixed(2)}%)`
 
-  const profitMinPct = (step0 / levels[1]) * 100
-  const profitMaxPct = (step0 / levels[0]) * 100
+  // ★ 止盈口径与策略/后端完全一致：tp_per_grid_pct > 0 用百分比，否则用网格步长
+  const profitMinPct = levels[1] > 0
+    ? (gridReduceDistance(levels[1], step0, c.tp_per_grid_pct) / levels[1]) * 100
+    : 0
+  const profitMaxPct = levels[0] > 0
+    ? (gridReduceDistance(levels[0], step0, c.tp_per_grid_pct) / levels[0]) * 100
+    : 0
 
   // 假设杠杆（从外部传入或默认，这里为了让组件独立，通过 props 获取，如果没有就用 1）
   const leverage = Number(props.leverage || 1)
@@ -1187,7 +1196,13 @@ const isPairTpTooLow = computed(() => {
 const pairTpHintText = computed(() => {
   const g = props.config?.grid
   if (!g?.pair_tp_enabled) return ''
-  const cap = Number(props.capital || 0)
+  // 与策略 _grid_pair_allocated_capital 同口径：显式单格金额 × 网格数，
+  // 否则使用传入的单币分配资金；不使用实时可用余额。
+  const amountPerGrid = Number(g.amount_per_grid || 0)
+  const count = Math.max(1, Number(g.grid_count || 1))
+  const cap = Number.isFinite(amountPerGrid) && amountPerGrid > 0
+    ? amountPerGrid * count
+    : Number(props.capital || 0)
   const suffix = props.isScanner && g.dynamic_whitelist
     ? (g.hedge_mode ? '，联合止盈后自动扫描换币' : '，平仓或定时自动扫描换币')
     : ''

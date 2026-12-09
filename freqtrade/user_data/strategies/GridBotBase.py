@@ -1419,6 +1419,45 @@ class GridBotBase(DcaTpBotBase):
     # 保证金占用风控（单交易对 / 全部持仓）
     # ============================================================
 
+    def _grid_pair_allocated_capital(self, trade=None) -> float:
+        """单交易对固定分配资金（不受当前可用余额影响）。
+
+        用途：单币比例止盈的分母。必须与实盘/回测、多空两侧保持一致，
+        因此只读取静态配置，不调用 _calc_grid_amount（该函数会被可用余额压缩）。
+        优先级：
+        1) amount_per_grid > 0 且按金额模式：amount_per_grid × grid_count
+        2) 配置中的固定每格 stake_amount × grid_count（scanner 已在上游按
+           capital / max_open_trades 拆分）
+        3) dry_run_wallet / max_open_trades（同一份配置，实盘回测一致）
+        """
+        g = self._grid_cfg()
+        grid_count = max(1, self._cfg_int(g, "grid_count", 20))
+        try:
+            amount_per_grid = float(g.get("amount_per_grid", 0.0) or 0.0)
+        except (TypeError, ValueError):
+            amount_per_grid = 0.0
+        if amount_per_grid > 0 and self._amount_mode() == "amount":
+            return amount_per_grid * grid_count
+
+        try:
+            stake = float((self.config or {}).get("stake_amount", 0.0) or 0.0)
+        except (TypeError, ValueError):
+            stake = 0.0
+        if stake > 0 and np.isfinite(stake):
+            return stake * grid_count
+
+        try:
+            wallet = float((self.config or {}).get("dry_run_wallet", 0.0) or 0.0)
+        except (TypeError, ValueError):
+            wallet = 0.0
+        try:
+            max_open = int((self.config or {}).get("max_open_trades", 1) or 1)
+        except (TypeError, ValueError):
+            max_open = 1
+        if wallet > 0 and np.isfinite(wallet):
+            return wallet / max(1, max_open)
+        return 0.0
+
     def _grid_allocated_funds(self) -> float:
         """分配给本机器人的可用资金：优先取配置的 dry_run_wallet（=机器人分配资金），
         缺失时回退钱包总额。"""
@@ -3573,10 +3612,9 @@ class GridBotBase(DcaTpBotBase):
                     else:
                         target_pct = self._cfg_float(g, "pair_tp_ratio", 0.0)
                         if target_pct > 0:
-                            # 资金基准：取该交易对分配的网格总资金（单格保证金 * 网格数），兜底用当前保证金
-                            grid_count = max(1, self._cfg_int(g, "grid_count", 20))
-                            per_grid_stake = self._calc_grid_amount(trade, rate)
-                            allocated_capital = per_grid_stake * grid_count
+                            # ★ 固定分配资金口径：只读静态配置，不使用受可用余额
+                            #   压缩的 _calc_grid_amount，保证多空/实盘/回测一致。
+                            allocated_capital = self._grid_pair_allocated_capital(trade)
                             if allocated_capital <= 0:
                                 allocated_capital = float(getattr(trade, "stake_amount", 0) or 0)
 
