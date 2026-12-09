@@ -417,6 +417,15 @@ def _scanner_filter_settings(bot: dict, side: str | None = None) -> dict | None:
     return {"volume_top_n": volume_top_n, "mcap_top_n": mcap_top_n}
 
 
+def _require_futures_backtest(bot: dict) -> None:
+    """回测与历史数据下载目前仅支持合约模式。"""
+    if str(bot.get("tradingMode") or "futures").lower() == "spot":
+        raise HTTPException(
+            400,
+            "暂不支持 spot 回测，请将机器人切换为合约模式后再回测。",
+        )
+
+
 def _require_historic_market_cap_support(bot: dict, side: str) -> None:
     settings = _scanner_filter_settings(bot, side)
     if settings and settings["mcap_top_n"] > 0:
@@ -1246,6 +1255,7 @@ def _prepare_backtest_config(
     disable_scanner: bool = False,
 ) -> Path:
     """Create an isolated scanner backtest config without widening the live whitelist."""
+    _require_futures_backtest(bot)
     ConfigService.generate_configs(bot_id, _build_config_for_backtest(bot))
     live_config_path = _require_config_path(bot, bot_id, side)
 

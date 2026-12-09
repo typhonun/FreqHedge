@@ -3313,6 +3313,10 @@ const startPolling = (id, jobId) => {
 const handleBacktest = async () => {
   if (backtesting.value) return
 
+  if (botBaseInfo.value.tradingMode === 'spot') {
+    ElMessage.warning('暂不支持 spot 回测，请切换为合约模式后再试')
+    return
+  }
   if (!botBaseInfo.value.pair?.length) {
     ElMessage.warning('请先选择交易对')
     return
@@ -3445,6 +3449,10 @@ const handleDownloadBacktestReport = async () => {
 const handleDownloadData = async () => {
   if (downloading.value) return
 
+  if (botBaseInfo.value.tradingMode === 'spot') {
+    ElMessage.warning('暂不支持 spot 回测，请切换为合约模式后再试')
+    return
+  }
   if (!botBaseInfo.value.pair?.length) {
     ElMessage.warning('请先选择交易对')
     return
