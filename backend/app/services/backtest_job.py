@@ -1,5 +1,6 @@
 # backend/app/services/backtest_job.py
 import json
+import math
 import os
 import subprocess
 import threading
@@ -12,6 +13,19 @@ from typing import Callable, Dict, Optional
 BASE_DIR = Path(__file__).resolve().parents[2]
 
 FREQTRADE_DIR = BASE_DIR / "freqtrade"
+
+MAX_LOG_LINES = 20000
+
+
+def _json_safe(value):
+    """Recursively replace NaN/Inf so FastAPI can serialize the result."""
+    if isinstance(value, float):
+        return value if math.isfinite(value) else 0.0
+    if isinstance(value, dict):
+        return {key: _json_safe(item) for key, item in value.items()}
+    if isinstance(value, (list, tuple)):
+        return [_json_safe(item) for item in value]
+    return value
 
 
 @dataclass
@@ -29,6 +43,7 @@ class BacktestJob:
     error: Optional[str] = None
     log_tail: str = ""
     log_lines: list[str] = field(default_factory=list)
+    log_base: int = 0
     progress_current: int = 0
     progress_total: int = 0
     progress_range: tuple[float, float] = (0.0, 100.0)
@@ -40,6 +55,10 @@ class BacktestJob:
     def append_log(self, line: str) -> None:
         with self._lock:
             self.log_lines.append(line)
+            overflow = len(self.log_lines) - MAX_LOG_LINES
+            if overflow > 0:
+                del self.log_lines[:overflow]
+                self.log_base += overflow
             self.log_tail = "".join(self.log_lines[-30:])
 
     def set_progress(
@@ -98,10 +117,10 @@ class BacktestJob:
             "log_tail": self.log_tail[-2000:] if self.log_tail else "",
             "progress_current": self.progress_current,
             "progress_total": self.progress_total,
-            "log_cursor": len(self.log_lines),
+            "log_cursor": self.log_base + len(self.log_lines),
         }
         if include_result:
-            data["result"] = self.result
+            data["result"] = _json_safe(self.result)
         return data
 
     def cancel(self):
@@ -271,6 +290,19 @@ def run_job_async(job: BacktestJob, cmd: list, cwd: str, parse_result_fn):
 
             try:
                 result = parse_result_fn("".join(stdout_buf))
+                if not isinstance(result, dict) or not isinstance(
+                    result.get("summary"), dict
+                ):
+                    job.status = "failed"
+                    job.stage = "解析结果失败"
+                    job.percent = 100
+                    job.error = (
+                        "回测已执行完成，但未能解析出有效结果（缺少 summary/trades）。"
+                        "请检查回测报告输出或数据完整性。\n\n"
+                        + full_stdout[-3000:]
+                    )
+                    job.finished_at = time.time()
+                    return
                 job.result = result
                 job.status = "success"
                 job.stage = "完成"
@@ -391,10 +423,10 @@ def run_pipeline_async(job: BacktestJob, pipeline_fn):
 
 def get_job_logs(job: BacktestJob, cursor: int = 0) -> dict:
     job.refresh_progress()
-    start = max(0, min(cursor, len(job.log_lines)))
+    start = max(0, min(cursor - job.log_base, len(job.log_lines)))
     lines = job.log_lines[start:]
     return {
-        "cursor": start + len(lines),
+        "cursor": job.log_base + start + len(lines),
         "lines": "".join(lines),
         "done": job.status in ("success", "failed", "cancelled"),
     }

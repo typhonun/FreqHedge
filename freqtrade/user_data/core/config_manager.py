@@ -103,6 +103,7 @@ class ConfigManager:
         skip_cache = isinstance(key, str) and key.startswith((
             "grid_prefetch_range_",
             "combo_exit_reason_",
+            "grid_hedge_flat_wait_",
         ))
         if not skip_cache and key in cls._bot_kv_cache:
             return cls._bot_kv_cache[key]

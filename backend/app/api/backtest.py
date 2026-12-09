@@ -4,6 +4,7 @@
 import json
 import copy
 import hashlib
+import math
 import os
 import shutil
 import subprocess
@@ -1949,7 +1950,10 @@ def _safe_float(v, default=0.0) -> float:
             return default
         if isinstance(v, str):
             v = v.replace("%", "").strip()
-        return float(v)
+        number = float(v)
+        if not math.isfinite(number):
+            return default
+        return number
     except Exception:
         return default
 

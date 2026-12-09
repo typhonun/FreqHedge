@@ -674,6 +674,35 @@
             @close="backtestExcludedPairs = []"
           />
 
+          <el-alert
+            v-if="backtestError && !isAnyRunning"
+            class="bt-failure-alert"
+            type="error"
+            :closable="true"
+            title="回测失败"
+            @close="backtestError = ''"
+          >
+            <div v-if="backtestErrorStage" class="bt-failure__stage">
+              阶段：{{ backtestErrorStage }}
+            </div>
+            <pre class="bt-failure__text">{{ backtestError }}</pre>
+            <el-button
+              v-if="backtestJobId"
+              size="small"
+              text
+              :icon="View"
+              @click="toggleBacktestLogs"
+            >
+              {{ backtestLogsVisible ? '隐藏回测日志' : '查看回测日志' }}
+            </el-button>
+          </el-alert>
+
+          <pre
+            v-if="!backtesting && backtestLogsVisible"
+            ref="backtestLogPanel"
+            class="bt-log-view"
+          >{{ backtestLogText }}</pre>
+
           <div v-if="downloading" class="bt-progress">
             <el-progress
               :percentage="Math.min(100, Math.round(downloadPercent))"
@@ -772,12 +801,12 @@
           </div>
 
           <el-empty
-            v-else-if="!backtestResult"
+            v-else-if="!backtestResult && !backtestError"
             :image-size="72"
             description="选择时间区间后，点击下方「回测」按钮查看结果"
           />
 
-          <div v-else class="backtest-result">
+          <div v-else-if="backtestResult" class="backtest-result">
             <div class="bt-result-actions">
               <div class="bt-result-actions__info">
                 <span class="bt-result-actions__title">回测结果</span>
@@ -3139,6 +3168,8 @@ const backtestJobId = ref(null)
 const backtestStage = ref('')
 const backtestPercent = ref(0)
 const backtestElapsed = ref(0)
+const backtestError = ref('')
+const backtestErrorStage = ref('')
 const downloadingReport = ref(false)
 // 下载或回测任一运行中，用于隐藏下载相关的预检/日志等区块，避免布局拥挤
 const isAnyRunning = computed(() => downloading.value || backtesting.value)
@@ -3222,10 +3253,29 @@ const hedgeLegProfitText = (leg) => {
   return typeof v === 'number' ? v.toFixed(2) : '-'
 }
 
+const normalizeBacktestResult = (result) => {
+  if (
+    !result
+    || typeof result !== 'object'
+    || !result.summary
+    || typeof result.summary !== 'object'
+  ) {
+    return null
+  }
+  return {
+    ...result,
+    summary: { ...result.summary },
+    pairs: Array.isArray(result.pairs) ? result.pairs : [],
+    exit_reasons: Array.isArray(result.exit_reasons) ? result.exit_reasons : [],
+    trades: Array.isArray(result.trades) ? result.trades : [],
+  }
+}
+
 const startPolling = (id, jobId) => {
   clearBacktestTimers()
   const token = backtestPollToken
   let delay = BACKTEST_POLL_INTERVAL
+  let pollFailures = 0
 
   elapsedTimer = setInterval(() => {
     backtestElapsed.value += 0.8
@@ -3240,6 +3290,7 @@ const startPolling = (id, jobId) => {
       if (token !== backtestPollToken) return
       const data = res?.data || res
       delay = BACKTEST_POLL_INTERVAL
+      pollFailures = 0
 
       backtestStage.value = data.stage || ''
       backtestPercent.value = data.percent || 0
@@ -3273,12 +3324,28 @@ const startPolling = (id, jobId) => {
         }
 
         if (data.status === 'success') {
-          backtestResult.value = data.result
+          const normalized = normalizeBacktestResult(data.result)
+          if (!normalized) {
+            backtestErrorStage.value = data.stage || '解析结果失败'
+            backtestError.value = (
+              '回测已结束，但后端没有返回有效的回测结果（summary/trades 缺失）。'
+              + '请展开回测日志确认 freqtrade 是否正常产出报告。'
+            )
+            ElMessage.error('回测已完成，但结果为空或格式异常')
+            return
+          }
+          backtestError.value = ''
+          backtestErrorStage.value = ''
+          backtestResult.value = normalized
           ElMessage.success(`回测完成，耗时 ${formatElapsed(data.elapsed)}`)
         } else if (data.status === 'cancelled') {
+          backtestError.value = ''
+          backtestErrorStage.value = ''
           ElMessage.info('回测已取消')
         } else {
-          const err = data.error || '回测失败'
+          const err = data.error || '回测失败，freqtrade 未返回详细错误'
+          backtestErrorStage.value = data.stage || '回测失败'
+          backtestError.value = err
           if (
             err.includes('No data') ||
             err.includes('no data') ||
@@ -3298,6 +3365,30 @@ const startPolling = (id, jobId) => {
     } catch (e) {
       if (token !== backtestPollToken || axios.isCancel(e)) return
       console.error('[backtest polling] failed', e)
+      pollFailures += 1
+
+      if (e?.response?.status === 404) {
+        clearBacktestTimers()
+        backtesting.value = false
+        backtestErrorStage.value = '查询回测进度失败'
+        backtestError.value = (
+          '回测任务不存在或已丢失（后端可能已重启）。请重新发起回测。'
+        )
+        return
+      }
+
+      if (pollFailures >= 5) {
+        clearBacktestTimers()
+        backtesting.value = false
+        backtestErrorStage.value = '查询回测进度失败'
+        backtestError.value = (
+          `连续 ${pollFailures} 次无法获取回测进度：`
+          + `${e?.message || e}。请检查后端服务与网络后重试。`
+        )
+        ElMessage.error('无法获取回测进度，请查看页面提示')
+        return
+      }
+
       delay = Math.min(Math.round(delay * 1.5), BACKTEST_POLL_MAX_INTERVAL)
     } finally {
       if (backtestPollAbort === controller) backtestPollAbort = null
@@ -3417,6 +3508,8 @@ const handleBacktest = async () => {
 
   backtesting.value = true
   backtestResult.value = null
+  backtestError.value = ''
+  backtestErrorStage.value = ''
   backtestExcludedPairs.value = []
   backtestStage.value = '提交任务'
   backtestPercent.value = 0
@@ -3433,6 +3526,9 @@ const handleBacktest = async () => {
       auto_download: false,
     })
     const data = res?.data || res
+    if (!data?.job_id) {
+      throw new Error('后端未返回 job_id，回测任务未启动')
+    }
     backtestJobId.value = data.job_id
     backtestExcludedPairs.value = data.excluded_pairs || []
     if (data.hedge) {
@@ -3448,7 +3544,10 @@ const handleBacktest = async () => {
     backtesting.value = false
     clearBacktestTimers()
     console.error(e)
-    ElMessage.error(e?.response?.data?.detail || '回测启动失败')
+    const detail = e?.response?.data?.detail || e?.message || '回测启动失败'
+    backtestErrorStage.value = '启动回测失败'
+    backtestError.value = typeof detail === 'string' ? detail : JSON.stringify(detail)
+    ElMessage.error(backtestError.value)
   }
 }
 
@@ -4336,6 +4435,27 @@ onUnmounted(() => {
   padding: 10px 12px;
   border: 1px solid var(--el-border-color);
   border-radius: 6px;
+  background: var(--el-fill-color-lighter);
+  color: var(--el-text-color-primary);
+  font: 12px/1.5 Consolas, Monaco, monospace;
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
+}
+
+.bt-failure-alert {
+  margin-bottom: 4px;
+}
+.bt-failure__stage {
+  font-size: 13px;
+  font-weight: 600;
+  margin-bottom: 6px;
+}
+.bt-failure__text {
+  max-height: 180px;
+  margin: 0 0 6px;
+  overflow: auto;
+  padding: 8px 10px;
+  border-radius: 4px;
   background: var(--el-fill-color-lighter);
   color: var(--el-text-color-primary);
   font: 12px/1.5 Consolas, Monaco, monospace;

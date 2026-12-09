@@ -455,7 +455,24 @@ class RiskService:
             logger.error(f"[Combo] 释放对冲换币挂起锁失败 group={hedge_group}: {e}")
 
     @classmethod
-    def _trigger_hedge_combo_switch(cls, hedge_group: str, switch: dict) -> bool:
+    def _clear_hedge_flat_wait(cls, bot_ids):
+        """联合换币成功后清除对冲腿“等待联合换币”标记，允许新交易对正常开仓。"""
+        try:
+            from app.core.config_manager import ConfigManager
+            for bid in bot_ids or []:
+                try:
+                    bot_id = int(bid)
+                except (TypeError, ValueError):
+                    continue
+                for side in ("long", "short"):
+                    ConfigManager.set_bot_kv(
+                        f"grid_hedge_flat_wait_{bot_id}_{side}", None
+                    )
+        except Exception as e:
+            logger.warning(f"[Combo] 清理对冲腿等待标记失败: {e}")
+
+    @classmethod
+    def _trigger_hedge_combo_switch(cls, hedge_group: str, switch: dict, bot_ids=None) -> bool:
         import asyncio
         from app.api.bots import DynamicWhitelistRequest, dynamic_whitelist_scan
 
@@ -480,6 +497,7 @@ class RiskService:
                 )
                 continue
             if result.get("success"):
+                cls._clear_hedge_flat_wait(bot_ids)
                 logger.info(
                     f"[Combo] combo_tp 对冲换币完成 group={hedge_group} "
                     f"pair={result.get('new_pair')} restarted={result.get('restarted')} attempt={attempt}"
@@ -498,9 +516,9 @@ class RiskService:
         return False
 
     @classmethod
-    def _run_hedge_combo_switch(cls, hedge_group: str, switch: dict):
+    def _run_hedge_combo_switch(cls, hedge_group: str, switch: dict, bot_ids=None):
         try:
-            cls._trigger_hedge_combo_switch(hedge_group, switch)
+            cls._trigger_hedge_combo_switch(hedge_group, switch, bot_ids)
         except Exception:
             logger.exception(f"[Combo] combo_tp 对冲换币异常 group={hedge_group}")
             cls._clear_hedge_switch_pending(hedge_group, "switch_exception")
@@ -559,7 +577,7 @@ class RiskService:
                         try:
                             threading.Thread(
                                 target=cls._run_hedge_combo_switch,
-                                args=(hedge_group, switch),
+                                args=(hedge_group, switch, group.get("bot_ids")),
                                 daemon=True,
                                 name=f"combo-tp-switch-{hedge_group}",
                             ).start()

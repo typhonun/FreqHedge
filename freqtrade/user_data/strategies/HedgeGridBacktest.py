@@ -87,7 +87,10 @@ class HedgeGridBacktest(GridBotBase):
                 continue
             cls = GridBotShort if side == "short" else GridBotLong
             leg_config = copy.deepcopy(self.config)
-            leg_config["custom_params"] = copy.deepcopy(leg.get("custom_params") or {})
+            leg_config.setdefault("runmode", "backtest")
+            leg_custom = copy.deepcopy(leg.get("custom_params") or {})
+            leg_custom["_hedge_joint_leg"] = True
+            leg_config["custom_params"] = leg_custom
             engine = cls(config=leg_config)
             engine.dp = getattr(self, "dp", None)
             self._hedge_legs[side] = engine

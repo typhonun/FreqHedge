@@ -759,6 +759,18 @@ class PositionService:
         return (upper - lower) / count
 
     @staticmethod
+    def _grid_step_at_price(lower, upper, count, algo, price):
+        """与 GridBotBase._grid_step_at_price 一致：等比网格按该格价格取步长。"""
+        step = PositionService._grid_step(lower, upper, count, algo)
+        if step <= 0 or str(algo).lower() != "geometric" or count <= 0 or price <= 0:
+            return step
+        try:
+            ratio = (upper / lower) ** (1.0 / count)
+            return price * (ratio - 1.0) if ratio > 1 else 0.0
+        except Exception:
+            return step
+
+    @staticmethod
     def _grid_reduce_distance(anchor, step, tp_pct) -> float:
         """统一止盈距离：tp_per_grid_pct > 0 用锚点百分比，否则用网格步长。
         与 GridBotBase._grid_reduce_distance 保持完全一致。"""
@@ -827,6 +839,57 @@ class PositionService:
         return levels
 
     @staticmethod
+    def _grid_slot_reduce_levels(positions, step, tp_pct, is_short: bool, lo: float, hi: float,
+                                 lower=0.0, upper=0.0, count=0, algo="arithmetic"):
+        """每个持仓格自己的止盈价（与 GridBotBase._grid_slot_reduce_targets 同口径）。
+        lo/hi 仅保留参数兼容，不再过滤：策略实际触发不按网格边界裁剪。"""
+        levels = []
+        for val in (positions or {}).values():
+            if not isinstance(val, dict):
+                continue
+            entry = PositionService._f(val.get("entry"))
+            qty = PositionService._f(val.get("qty"))
+            if entry <= 0 or qty <= 0:
+                continue
+            slot_step = PositionService._grid_step_at_price(
+                lower, upper, count, algo, entry
+            ) if lower > 0 and upper > lower else step
+            target = PositionService._grid_next_reduce(
+                entry, slot_step, tp_pct, is_short
+            )
+            if target <= 0:
+                continue
+            levels.append(target)
+        return sorted({round(v, 10) for v in levels})
+
+    @staticmethod
+    def _grid_newest_slot_reduce(positions, step, tp_pct, is_short: bool,
+                                 lower=0.0, upper=0.0, count=0, algo="arithmetic") -> float:
+        """最新剩余格自己的止盈价；无持仓格时返回 0。"""
+        best_idx = None
+        best_entry = 0.0
+        for key, val in (positions or {}).items():
+            if not isinstance(val, dict):
+                continue
+            try:
+                idx = int(key)
+                entry = PositionService._f(val.get("entry"))
+                qty = PositionService._f(val.get("qty"))
+            except (TypeError, ValueError):
+                continue
+            if entry > 0 and qty > 0 and (best_idx is None or idx > best_idx):
+                best_idx = idx
+                best_entry = entry
+        if best_entry <= 0:
+            return 0.0
+        slot_step = PositionService._grid_step_at_price(
+            lower, upper, count, algo, best_entry
+        ) if lower > 0 and upper > lower else step
+        return PositionService._grid_next_reduce(
+            best_entry, slot_step, tp_pct, is_short
+        )
+
+    @staticmethod
     def _grid_tp_roi(trade: dict, custom: dict, bot: dict, side: str):
         """网格持仓的下次减仓价 = 锚点 ∓ 统一止盈距离。
         收益率按 freqtrade profit_pct 口径估算：(减仓价/open_rate - 1) * 杠杆。"""
@@ -852,8 +915,11 @@ class PositionService:
             anchor = PositionService._grid_anchor_price(custom, positions, trade)
             if anchor <= 0:
                 return None
+            anchor_step = PositionService._grid_step_at_price(
+                lower, upper, count, str(g.get("spacing_algo", "arithmetic")), anchor
+            )
             next_reduce = PositionService._grid_next_reduce(
-                anchor, step, PositionService._f(g.get("tp_per_grid_pct")), is_short
+                anchor, anchor_step, PositionService._f(g.get("tp_per_grid_pct")), is_short
             )
             if next_reduce <= 0:
                 return None
@@ -873,11 +939,9 @@ class PositionService:
 
     @staticmethod
     def _grid_anchor_price(custom: dict, positions: dict, trade: dict) -> float:
-        """锚点 = 最近一次成交价 grid_last_fill_price；缺失时取最新建仓格 entry，
-        再兜底 open_rate。与 GridBotBase._grid_anchor_price 保持一致。"""
-        last_fill = PositionService._f(custom.get("grid_last_fill_price"))
-        if last_fill > 0:
-            return last_fill
+        """减仓锚点 = 下一剩余格 entry（LIFO 最新一格）；无持仓格时回退
+        grid_last_fill_price / open_rate。与 GridBotBase._grid_anchor_price 一致。"""
+        reduce_anchor = PositionService._f(custom.get("grid_reduce_anchor_price"))
         best_idx = None
         best_entry = 0.0
         for key, val in (positions or {}).items():
@@ -886,19 +950,27 @@ class PositionService:
             try:
                 idx = int(key)
                 entry = PositionService._f(val.get("entry"))
+                qty = PositionService._f(val.get("qty"))
             except (TypeError, ValueError):
                 continue
-            if entry > 0 and (best_idx is None or idx > best_idx):
+            if entry > 0 and qty > 0 and (best_idx is None or idx > best_idx):
                 best_idx = idx
                 best_entry = entry
         if best_entry > 0:
+            if reduce_anchor > 0 and abs(reduce_anchor - best_entry) <= max(
+                1e-8, best_entry * 1e-9
+            ):
+                return reduce_anchor
             return best_entry
+        last_fill = PositionService._f(custom.get("grid_last_fill_price"))
+        if last_fill > 0:
+            return last_fill
         return PositionService._f(trade.get("open_rate"))
 
     @staticmethod
     def _grid_add_anchor_price(custom: dict, positions: dict, trade: dict) -> float:
-        """加仓链锚点 = grid_add_anchor_price；缺失时回退真实成交锚点。
-        与 GridBotBase 保持一致：加仓线可独立平移，减仓线只看真实成交价。"""
+        """加仓链锚点 = grid_add_anchor_price；缺失时回退减仓锚点（最新剩余格）。
+        与 GridBotBase 保持一致：加仓锚点独立，减仓按每格 entry 独立计算。"""
         add_anchor = PositionService._f(custom.get("grid_add_anchor_price"))
         if add_anchor > 0:
             return add_anchor
@@ -908,8 +980,8 @@ class PositionService:
     def get_grid_levels(bot_id: int, dry_run: bool | None = None):
         """按 GridBotBase 锚定跟踪网格逻辑计算每个持仓交易对的预期加仓/减仓价位链。
 
-        锚点 = 最近一次成交价（grid_last_fill_price）；
-        多头：加仓链 add_anchor-step 向下、减仓链 anchor±统一止盈距离 向上（限动态区间内）；
+        锚点 = 下一剩余格 entry（LIFO 最新一格），不是最近成交价；
+        多头：加仓链 add_anchor-step 向下、减仓链按每格 entry 独立计算止盈价；
         空头镜像。加仓链始终返回：策略加仓不受 trailing_up/trailing_down 控制，
         trailing 仅决定区间是否跟随价格平移。
         """
@@ -963,7 +1035,11 @@ class PositionService:
 
                 # ★ 动态加仓步长：与 GridBotBase._grid_add_step_mult 同口径，
                 #   mult = 1 + factor * streak^1.5，仅加仓链使用，减仓链不变
-                add_step = step
+                add_step = PositionService._grid_step_at_price(
+                    lower, upper, count, algo, add_anchor
+                )
+                if add_step <= 0:
+                    add_step = step
                 if bool(g.get("dynamic_step_enable")):
                     try:
                         streak = int(float(custom.get("grid_add_streak") or 0))
@@ -997,8 +1073,9 @@ class PositionService:
                 add_lines = add_chain
 
                 tp_pct = PositionService._f(g.get("tp_per_grid_pct"))
-                reduce_lines = PositionService._grid_reduce_chain(
-                    anchor, step, tp_pct, is_short, count, lo, hi
+                reduce_lines = PositionService._grid_slot_reduce_levels(
+                    positions, step, tp_pct, is_short, lo, hi,
+                    lower=lower, upper=upper, count=count, algo=algo,
                 )
 
                 # 实际减仓次数 ≈ 有效格位数（每次减仓一格量、LIFO 扣最新格，
@@ -1009,12 +1086,11 @@ class PositionService:
                     and PositionService._f(v.get("entry")) > 0
                     and PositionService._f(v.get("qty")) > 0
                 )
-                # 最近的减仓线与 reduce_lines 链共用同一口径。
-                next_reduce = PositionService._grid_next_reduce(
-                    anchor, step, tp_pct, is_short
+                # 下一次减仓价 = 最新剩余格自己的止盈价。
+                next_reduce = PositionService._grid_newest_slot_reduce(
+                    positions, step, tp_pct, is_short,
+                    lower=lower, upper=upper, count=count, algo=algo,
                 )
-                if not (lo - 1e-12 <= next_reduce <= hi + 1e-12):
-                    next_reduce = 0.0
                 grid_lines = PositionService._grid_levels_list(lower, upper, count, algo)
                 result.append({
                     "pair": pair,

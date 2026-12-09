@@ -25,7 +25,7 @@ export async function startBacktest(botId, payload) {
 export async function getBacktestProgress(botId, jobId, config = {}) {
   const { data } = await axios.get(
     `${API}/bots/${botId}/backtest/progress/${jobId}`,
-    { timeout: 10000, ...config }
+    { timeout: 60000, ...config }
   )
   return data
 }
