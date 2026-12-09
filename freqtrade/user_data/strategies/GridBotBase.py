@@ -2614,7 +2614,9 @@ class GridBotBase(DcaTpBotBase):
             if paused:
                 return None
 
-            # 锚定跟踪网格：加仓触发价 = 加仓锚点 ∓ 一个步长；减仓线仍以真实成交锚点计算
+            # 锚定跟踪网格：加仓触发价 = 加仓锚点 ∓ 一个步长；减仓线仍以真实成交锚点计算。
+            # 加仓始终按加仓线执行，不受 trailing_up/trailing_down 控制；
+            # trailing 只决定价格越界时是否平移整个网格区间。
             anchor_levels = self._grid_anchor_levels(trade, dyn_lower, dyn_upper)
             if not anchor_levels:
                 return None

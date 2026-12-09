@@ -909,8 +909,9 @@ class PositionService:
         """按 GridBotBase 锚定跟踪网格逻辑计算每个持仓交易对的预期加仓/减仓价位链。
 
         锚点 = 最近一次成交价（grid_last_fill_price）；
-        多头：加仓链 anchor-step 向下、减仓链 anchor+step 向上（限动态区间内）；
-        空头镜像。加仓链仅当对应方向开启 trailing 时返回（与策略触发条件一致）。
+        多头：加仓链 add_anchor-step 向下、减仓链 anchor±统一止盈距离 向上（限动态区间内）；
+        空头镜像。加仓链始终返回：策略加仓不受 trailing_up/trailing_down 控制，
+        trailing 仅决定区间是否跟随价格平移。
         """
         bot = BotManager.get(bot_id)
         if not bot or (bot.get("strategyType") or "dca") != "grid":
@@ -932,8 +933,6 @@ class PositionService:
                 cache_key=(bot_id, side),
             )
             is_short = side == "short"
-            # 策略中 long 加仓要求 trailing_down，short 加仓要求 trailing_up
-            add_enabled = bool(g.get("trailing_up" if is_short else "trailing_down", False))
 
             for t in trades:
                 pair = t.get("pair")
@@ -995,7 +994,7 @@ class PositionService:
                             break
                         add_chain.append(p)
                         p -= add_step
-                add_lines = add_chain if add_enabled else []
+                add_lines = add_chain
 
                 tp_pct = PositionService._f(g.get("tp_per_grid_pct"))
                 reduce_lines = PositionService._grid_reduce_chain(
