@@ -443,6 +443,43 @@ _backtest_market_cache: dict[tuple[str, str], tuple[float, dict]] = {}
 _backtest_exchange_data_cache: dict[tuple[str, str], tuple[float, dict, dict]] = {}
 
 
+def _backtest_row_budget() -> int:
+    try:
+        return int(os.getenv("DCATP_BACKTEST_ROW_BUDGET", "5000000") or 0)
+    except (TypeError, ValueError):
+        return 5000000
+
+
+def _estimate_backtest_candles(timeframe: str | None, timerange: str | None) -> int:
+    target = _timerange_to_ts(timerange) if timerange else None
+    tf_seconds = _tf_to_seconds(timeframe or "1m")
+    if target is None or tf_seconds <= 0:
+        return 0
+    start, end = target
+    return max(1, (end - start) // tf_seconds + 1)
+
+
+def _snapshot_pair_counts(snapshot_path) -> dict[str, int]:
+    if not snapshot_path:
+        return {}
+    path = Path(snapshot_path)
+    if not path.is_file():
+        return {}
+    counts: dict[str, int] = {}
+    try:
+        for line in path.read_text(encoding="utf-8").splitlines():
+            try:
+                snapshot = json.loads(line)
+            except json.JSONDecodeError:
+                continue
+            for pair in snapshot.get("pairs") or []:
+                if isinstance(pair, str):
+                    counts[pair] = counts.get(pair, 0) + 1
+    except OSError:
+        return {}
+    return counts
+
+
 def _backtest_market_preflight(
     exchange_name: str, trading_mode: str, pairs: list[str]
 ) -> tuple[set[str], dict[str, str]]:
@@ -572,7 +609,11 @@ def _backtest_market_preflight(
     return valid, excluded
 
 
-def _preflight_backtest_config(config_path: Path) -> tuple[Path, list[dict], list[Path]]:
+def _preflight_backtest_config(
+    config_path: Path,
+    timerange: str | None = None,
+    timeframe: str | None = None,
+) -> tuple[Path, list[dict], list[Path]]:
     """Create an isolated backtest config with unsupported pairs removed."""
     config = ConfigService.read_json(config_path)
     exchange_config = config.get("exchange") or {}
@@ -604,8 +645,49 @@ def _preflight_backtest_config(config_path: Path) -> tuple[Path, list[dict], lis
             details += f"; 另有 {remaining} 个交易对已过滤"
         raise HTTPException(400, f"没有可回测的有效交易对。已过滤：{details}")
 
+    row_budget = _backtest_row_budget()
+    cap_info = None
+    if row_budget > 0 and timerange:
+        candles = _estimate_backtest_candles(
+            timeframe or config.get("timeframe"), timerange
+        )
+        if candles > 0:
+            max_pairs = max(1, row_budget // candles)
+            if len(filtered_whitelist) > max_pairs:
+                snapshot_path = custom_params.get("historical_scanner_snapshots")
+                counts = _snapshot_pair_counts(snapshot_path)
+                order = {pair: index for index, pair in enumerate(filtered_whitelist)}
+                ranked = sorted(
+                    filtered_whitelist,
+                    key=lambda pair: (-counts.get(pair, 0), order[pair]),
+                )
+                kept_set = set(ranked[:max_pairs])
+                kept = [pair for pair in filtered_whitelist if pair in kept_set]
+                for pair in filtered_whitelist:
+                    if pair not in kept_set:
+                        excluded_reasons[pair] = (
+                            f"回测内存保护：预估单次回测超过行数预算 {row_budget}"
+                        )
+                cap_info = {
+                    "original_pairs": len(filtered_whitelist),
+                    "kept_pairs": len(kept),
+                    "dropped_pairs": len(filtered_whitelist) - len(kept),
+                    "candles_per_pair": candles,
+                    "row_budget": row_budget,
+                }
+                print(
+                    "[backtest] 回测内存保护：币种 "
+                    f"{len(filtered_whitelist)} -> {len(kept)}，"
+                    f"单币约 {candles} 根 K 线，行数预算 {row_budget}"
+                )
+                filtered_whitelist = kept
+
     config.setdefault("exchange", {})["pair_whitelist"] = filtered_whitelist
     cleanup_paths = []
+    if cap_info is not None:
+        config["custom_params"] = custom_params
+        custom_params["backtest_pair_cap"] = cap_info
+    allowed_pairs = set(filtered_whitelist)
     if isinstance(scanner_universe, list):
         custom_params["historical_scanner_universe"] = [
             pair for pair in scanner_universe if pair in valid
@@ -622,7 +704,7 @@ def _preflight_backtest_config(config_path: Path) -> tuple[Path, list[dict], lis
                     snapshot = json.loads(line)
                     if isinstance(snapshot.get("pairs"), list):
                         snapshot["pairs"] = [
-                            pair for pair in snapshot["pairs"] if pair in valid
+                            pair for pair in snapshot["pairs"] if pair in allowed_pairs
                         ]
                     filtered_lines.append(json.dumps(snapshot, separators=(",", ":")))
                 filtered_snapshot.write_text(
@@ -2710,7 +2792,9 @@ async def run_backtest(bot_id: int, req: BacktestRequest):
         timeframe=req.timeframe,
         require_scanner_manifest=_scanner_config(bot, side) is not None,
     )
-    config_path, _, cleanup_paths = _preflight_backtest_config(config_path)
+    config_path, _, cleanup_paths = _preflight_backtest_config(
+        config_path, timerange=timerange, timeframe=req.timeframe
+    )
     print(f"[backtest] config_path = {config_path}, exists = {config_path.exists()}")
 
     cfg_dict = ConfigService.read_json(config_path)
@@ -3640,7 +3724,9 @@ def _start_hedge_backtest(bot_id: int, req: BacktestRequest, plan: dict, timeran
             timeframe=timeframe,
             **kwargs,
         )
-        config_path, leg_excluded, leg_cleanup = _preflight_backtest_config(config_path)
+        config_path, leg_excluded, leg_cleanup = _preflight_backtest_config(
+            config_path, timerange=timerange, timeframe=timeframe
+        )
         excluded_pairs.extend(leg_excluded)
         cleanup_paths.extend(leg_cleanup)
         prepared.append({**leg, "config_path": config_path, "excluded_pairs": leg_excluded})
@@ -3838,7 +3924,9 @@ async def start_backtest(bot_id: int, req: BacktestRequest):
         timeframe=req.timeframe,
         require_scanner_manifest=_scanner_config(bot, side) is not None,
     )
-    config_path, excluded_pairs, cleanup_paths = _preflight_backtest_config(config_path)
+    config_path, excluded_pairs, cleanup_paths = _preflight_backtest_config(
+        config_path, timerange=timerange, timeframe=req.timeframe
+    )
 
     strategy_type = bot.get("strategyType") or "dca"
     strategy = strategy_class(strategy_type, side)

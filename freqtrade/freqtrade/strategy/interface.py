@@ -1747,7 +1747,7 @@ class IStrategy(ABC, HyperStrategyMixin):
             validator = StrategyResultValidator(
                 pair_data, warn_only=not self.disable_dataframe_checks
             )
-            res[pair] = self.advise_indicators(pair_data.copy(), {"pair": pair}).copy()
+            res[pair] = self.advise_indicators(pair_data.copy(), {"pair": pair})
             validator.assert_df(res[pair])
         return res
 

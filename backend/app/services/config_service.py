@@ -198,6 +198,7 @@ class ConfigService:
             cfg.pop("hedge_mode", None)
         cfg["max_open_trades"] = int(base.get("maxOpenTrades", BOT_DEFAULTS["maxOpenTrades"]))
         cfg["tradable_balance_ratio"] = 0.99
+        cfg["reduce_df_footprint"] = True
         cfg["bot_name"] = f"{base['name']}-{side}"
 
         meta = get_strategy(strategy_type)

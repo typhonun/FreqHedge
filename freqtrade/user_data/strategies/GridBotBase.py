@@ -72,6 +72,7 @@ class GridBotBase(DcaTpBotBase):
 
         # 趋势过滤状态
         self._trend_filter_4h_cache = {}  # {pair: {'bucket': int, 'atr'/'ret_6b'/'ret_6b_zscore': float}}
+        self._trend_filter_4h_frame_cache = {}  # {pair: {'bucket': int, 'frame': DataFrame}}
 
     def bot_start(self, **kwargs) -> None:
         ft_cfg = self.config or {}
@@ -987,15 +988,24 @@ class GridBotBase(DcaTpBotBase):
             return None
         if not self._is_backtesting() or current_time is None or "date" not in df:
             return df
+        bucket = self._trend_cache_bucket(current_time)
+        cached = self._trend_filter_4h_frame_cache.get(pair)
+        if cached is not None and cached.get("bucket") == bucket:
+            return cached.get("frame")
         try:
             ts = pd.Timestamp(current_time)
             ts = ts.tz_localize("UTC") if ts.tzinfo is None else ts.tz_convert("UTC")
             dates = df["date"]
             if not isinstance(dates.dtype, pd.DatetimeTZDtype):
                 dates = pd.to_datetime(dates, utc=True, errors="coerce")
-            # 4h K 线 open + 4h <= 当前时间 才算已收盘
-            closed = df.loc[dates + pd.Timedelta(hours=4) <= ts]
-            return closed if not closed.empty else None
+            limit = ts - pd.Timedelta(hours=4)
+            idx = int(dates.searchsorted(limit, side="right"))
+            closed = df.iloc[:idx] if idx > 0 else None
+            self._trend_filter_4h_frame_cache[pair] = {
+                "bucket": bucket,
+                "frame": closed,
+            }
+            return closed
         except Exception:
             return None
 
@@ -1639,7 +1649,7 @@ class GridBotBase(DcaTpBotBase):
             daily = self.dp.get_pair_dataframe(pair=pair, timeframe="1d")
             days = self._smart_range_days()
             if daily is not None and not daily.empty:
-                daily = daily.copy()
+                daily = daily[["date", "low", "high"]].copy()
                 daily["grid_lower"] = daily["low"].rolling(
                     window=days, min_periods=days
                 ).min() * 0.99

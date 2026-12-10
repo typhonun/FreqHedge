@@ -358,7 +358,7 @@ class HedgeGridBacktest(GridBotBase):
         df_long = long_engine.populate_entry_trend(dataframe.copy(), metadata)
         df_short = short_engine.populate_entry_trend(dataframe.copy(), metadata)
 
-        result = df_long.copy()
+        result = df_long
         result["enter_short"] = df_short.get("enter_short", 0)
         if "enter_tag" not in result.columns:
             result["enter_tag"] = ""
@@ -374,7 +374,7 @@ class HedgeGridBacktest(GridBotBase):
         short_engine = self._hedge_legs["short"]
         df_long = long_engine.populate_exit_trend(dataframe.copy(), metadata)
         df_short = short_engine.populate_exit_trend(dataframe.copy(), metadata)
-        result = df_long.copy()
+        result = df_long
         result["exit_short"] = df_short.get("exit_short", 0)
         if "exit_tag" not in result.columns:
             result["exit_tag"] = ""

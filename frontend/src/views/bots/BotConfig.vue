@@ -669,7 +669,7 @@
             class="bt-preflight-alert"
             type="warning"
             :closable="true"
-            :title="`预检已过滤 ${backtestExcludedPairs.length} 个不支持的交易对`"
+            :title="`预检已过滤 ${backtestExcludedPairs.length} 个交易对`"
             :description="backtestExcludedSummary"
             @close="backtestExcludedPairs = []"
           />
@@ -3185,7 +3185,13 @@ const backtestExcludedSummary = computed(() => {
   const shown = backtestExcludedPairs.value.slice(0, 12)
   const details = shown.map(item => `${item.pair}（${item.reason}）`).join('、')
   const remaining = backtestExcludedPairs.value.length - shown.length
-  return remaining > 0 ? `${details}，另有 ${remaining} 个` : details
+  const capped = backtestExcludedPairs.value.some(
+    item => typeof item.reason === 'string' && item.reason.includes('内存保护')
+  )
+  const prefix = capped
+    ? '已达到单次回测内存保护上限，优先保留历史入选次数最多的交易对。'
+    : ''
+  return `${prefix}${details}${remaining > 0 ? `，另有 ${remaining} 个` : ''}`
 })
 let pollTimer = null
 let elapsedTimer = null

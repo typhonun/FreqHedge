@@ -1568,17 +1568,16 @@ class DcaTpBotBase(IStrategy):
         dataframe['vol_ratio'] = dataframe['volume'] / vol_sma20
         dataframe['ret_3'] = (dataframe['close'] / dataframe['close'].shift(3) - 1.0)
 
-        df_tf = dataframe.copy()
-        if not df_tf.empty:
+        if not dataframe.empty:
             macd, macdsignal, macdhist = ta.MACD(
-                df_tf['close'],
+                dataframe['close'],
                 fastperiod=self._cfg_int(macd_cfg, "fast", 12),
                 slowperiod=self._cfg_int(macd_cfg, "slow", 26),
                 signalperiod=self._cfg_int(macd_cfg, "signal", 9)
             )
 
             k, d = ta.STOCH(
-                df_tf['high'], df_tf['low'], df_tf['close'],
+                dataframe['high'], dataframe['low'], dataframe['close'],
                 fastk_period=self._cfg_int(kdj_cfg, "fastk", 5),
                 slowk_period=self._cfg_int(kdj_cfg, "slowk", 3),
                 slowd_period=self._cfg_int(kdj_cfg, "slowd", 3)
@@ -1594,12 +1593,12 @@ class DcaTpBotBase(IStrategy):
                 'macdsig_tf': macdsignal,
                 'macdhist_tf': macdhist,
                 'k_tf': k, 'd_tf': d, 'j_tf': j,
-                f'ema{ema_fast}_tf': ta.EMA(df_tf['close'], timeperiod=ema_fast),
-                f'ema{ema_mid}_tf':  ta.EMA(df_tf['close'], timeperiod=ema_mid),
-                f'ema{ema_slow}_tf': ta.EMA(df_tf['close'], timeperiod=ema_slow),
+                f'ema{ema_fast}_tf': ta.EMA(dataframe['close'], timeperiod=ema_fast),
+                f'ema{ema_mid}_tf':  ta.EMA(dataframe['close'], timeperiod=ema_mid),
+                f'ema{ema_slow}_tf': ta.EMA(dataframe['close'], timeperiod=ema_slow),
             }
             for name, series in series_map.items():
-                dataframe[name] = pd.Series(series, index=df_tf.index)
+                dataframe[name] = pd.Series(series, index=dataframe.index)
 
         htf_tf = self._get_htf_timeframe()
         try:
