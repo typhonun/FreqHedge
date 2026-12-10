@@ -87,6 +87,7 @@ class CustomDataWrapper:
 
     use_db = True
     custom_data: list[_CustomData] = []
+    custom_data_index: dict[tuple[int, str], _CustomData] = {}
     unserialized_types = ["bool", "float", "int", "str"]
 
     @staticmethod
@@ -110,6 +111,7 @@ class CustomDataWrapper:
         """
         if not CustomDataWrapper.use_db:
             CustomDataWrapper.custom_data = []
+            CustomDataWrapper.custom_data_index = {}
 
     @staticmethod
     def delete_custom_data(trade_id: int) -> None:
@@ -129,16 +131,16 @@ class CustomDataWrapper:
             ).all()
 
         else:
-            filtered_custom_data = [
-                data_entry
-                for data_entry in CustomDataWrapper.custom_data
-                if (data_entry.ft_trade_id == trade_id)
-            ]
             if key is not None:
+                data_entry = CustomDataWrapper.custom_data_index.get(
+                    (trade_id, key.casefold())
+                )
+                filtered_custom_data = [data_entry] if data_entry is not None else []
+            else:
                 filtered_custom_data = [
                     data_entry
-                    for data_entry in filtered_custom_data
-                    if (data_entry.cd_key.casefold() == key.casefold())
+                    for data_entry in CustomDataWrapper.custom_data
+                    if (data_entry.ft_trade_id == trade_id)
                 ]
         return [CustomDataWrapper._convert_custom_data(d) for d in filtered_custom_data]
 
@@ -179,4 +181,7 @@ class CustomDataWrapper:
         else:
             if not custom_data:
                 CustomDataWrapper.custom_data.append(data_entry)
+                CustomDataWrapper.custom_data_index[
+                    (data_entry.ft_trade_id, key.casefold())
+                ] = data_entry
             # Existing data will have updated interactively.

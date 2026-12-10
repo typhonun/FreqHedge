@@ -179,6 +179,7 @@ class DcaTpBotBase(IStrategy):
         self._historical_universe_pending_at = None
         self._historical_snapshot_cache = {}
         self._historical_snapshot_cache_path = None
+        self._bt_custom_cache = {}
 
     # ============================================================
     # bot_start：日志统一，方向标签用 self._side_str
@@ -1861,6 +1862,24 @@ class DcaTpBotBase(IStrategy):
         return str(v)
 
     def _get(self, trade, key, default=None):
+        if self._is_backtesting():
+            cache = getattr(self, "_bt_custom_cache", None)
+            if cache is None:
+                cache = self._bt_custom_cache = {}
+            trade_cache = cache.get(trade.id)
+            if trade_cache is not None and key in trade_cache:
+                val = trade_cache[key]
+                return default if val is None else val
+            try:
+                raw = trade.get_custom_data(key)
+            except Exception:
+                logger.error(f"_get 失败 key={key}\n{traceback.format_exc()}")
+                raw = None
+            val = self._clean_val(raw)
+            if trade_cache is None:
+                trade_cache = cache[trade.id] = {}
+            trade_cache[key] = val
+            return default if val is None else val
         try:
             raw = trade.get_custom_data(key)
         except Exception:
@@ -1984,6 +2003,11 @@ class DcaTpBotBase(IStrategy):
                 return
         try:
             trade.set_custom_data(key, value)
+            if self._is_backtesting():
+                cache = getattr(self, "_bt_custom_cache", None)
+                if cache is None:
+                    cache = self._bt_custom_cache = {}
+                cache.setdefault(trade.id, {})[key] = self._clean_val(value)
         except Exception:
             logger.error(
                 f"_set 失败 key={key} value={value!r} type={type(value).__name__}\n"
