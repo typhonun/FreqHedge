@@ -97,7 +97,45 @@
           </el-form-item>
         </div>
 
-        <!-- 第三行：动态加仓步长 -->
+        <!-- 第三行：止盈模式（经典网格 / 高频剥头皮） -->
+        <div class="form-row">
+          <el-form-item label="高频剥头皮" class="form-item-full" label-width="120px">
+            <div class="scalp-mode-box">
+              <div class="input-with-icon">
+                <el-switch v-model="scalpingEnabled" />
+                <template v-if="scalpingEnabled">
+                  <span class="smart-label">每格止盈</span>
+                  <el-input-number
+                    v-model="config.grid.tp_per_grid_pct"
+                    :min="0.01" :max="20" :step="0.1" :precision="2"
+                    controls-position="right" class="num-input"
+                  />
+                  <span class="unit-text">%</span>
+                </template>
+                <span v-else class="smart-label">经典网格：减仓距离 = 网格步长</span>
+                <el-tooltip placement="top" effect="dark">
+                  <template #content>
+                    关闭（默认）：经典网格，加仓和减仓都使用同一个网格步长。<br/>
+                    开启：减仓距离 = 该格建仓价 × 百分比，成交更频繁；<br/>
+                    手续费、点差和滑点会明显影响高频模式净收益。<br/>
+                    若关闭时仍启用“动态加仓步长”，加仓间距会随加仓次数放大，<br/>
+                    减仓仍为网格步长，二者不再一致。
+                  </template>
+                  <el-icon class="section-label__info"><InfoFilled /></el-icon>
+                </el-tooltip>
+              </div>
+              <div v-if="scalpingModeHint" class="inline-hint" :class="scalpingHintClass">
+                <el-icon>
+                  <WarningFilled v-if="classicDynamicStepWarning" />
+                  <InfoFilled v-else />
+                </el-icon>
+                {{ scalpingModeHint }}
+              </div>
+            </div>
+          </el-form-item>
+        </div>
+
+        <!-- 第四行：动态加仓步长 -->
         <div class="form-row">
           <el-form-item label="动态加仓步长" class="form-item-half" label-width="120px">
             <div class="input-with-icon">
@@ -1101,6 +1139,65 @@ const gridPreview = computed(() => {
   }
 })
 
+// ==========================================
+// 止盈模式：经典网格 / 高频剥头皮
+// 只用一个生效字段 tp_per_grid_pct：
+//   0  -> 经典网格，减仓距离 = 网格步长
+//   >0 -> 高频剥头皮，减仓距离 = 该格 entry × 百分比
+// 不额外持久化布尔开关，避免“开关状态”和实际生效值不一致。
+// ==========================================
+const DEFAULT_SCALPING_TP_PCT = 0.5
+const lastScalpPct = ref(DEFAULT_SCALPING_TP_PCT)
+
+const scalpingEnabled = computed({
+  get: () => Number(props.config?.grid?.tp_per_grid_pct || 0) > 0,
+  set: (enabled) => {
+    const g = props.config?.grid
+    if (!g) return
+    if (enabled) {
+      const current = Number(g.tp_per_grid_pct || 0)
+      const remembered = Number(lastScalpPct.value || 0)
+      g.tp_per_grid_pct = current > 0
+        ? current
+        : (remembered > 0 ? remembered : DEFAULT_SCALPING_TP_PCT)
+    } else {
+      const current = Number(g.tp_per_grid_pct || 0)
+      if (current > 0) lastScalpPct.value = current
+      g.tp_per_grid_pct = 0
+    }
+  },
+})
+
+watch(
+  () => props.config?.grid?.tp_per_grid_pct,
+  (value) => {
+    const pct = Number(value || 0)
+    if (pct > 0) lastScalpPct.value = pct
+  },
+  { immediate: true }
+)
+
+const classicDynamicStepWarning = computed(
+  () => !scalpingEnabled.value && !!props.config?.grid?.dynamic_step_enable
+)
+
+const scalpingHintClass = computed(
+  () => classicDynamicStepWarning.value ? 'is-warning' : 'is-info'
+)
+
+const scalpingModeHint = computed(() => {
+  const g = props.config?.grid
+  if (!g) return ''
+  if (scalpingEnabled.value) {
+    const pct = Number(g.tp_per_grid_pct || 0)
+    const stepText = gridPreview.value?.stepText || ''
+    return `高频剥头皮：每格止盈 = 建仓价 × ${pct}%${stepText ? `` : ''}`
+  }
+  if (g.dynamic_step_enable) {
+    return '经典网格 + 动态加仓步长：加仓间距会随加仓次数放大，减仓仍按网格步长，二者不再一致。'
+  }
+})
+
 // 计算是否利润过薄，无法覆盖手续费
 const isProfitTooLow = computed(() => {
   if (!gridPreview.value) return false
@@ -1158,6 +1255,8 @@ watch(
     if (!g) return
     if (g.pair_tp_enabled === undefined) g.pair_tp_enabled = false
     if (!g.pair_tp_mode) g.pair_tp_mode = 'ratio'
+    // 止盈模式：0 = 经典网格（减仓=网格步长），>0 = 高频剥头皮
+    if (g.tp_per_grid_pct === undefined) g.tp_per_grid_pct = 0
     if (g.pair_tp_ratio === undefined) g.pair_tp_ratio = 3.0
     if (g.pair_tp_amount === undefined) g.pair_tp_amount = 10
     if (g.dynamic_whitelist_interval_hours == null) g.dynamic_whitelist_interval_hours = 2
@@ -1321,6 +1420,16 @@ const pairTpHintText = computed(() => {
 .inline-hint.is-error {
   color: var(--el-color-danger);
   font-weight: 500;
+}
+.inline-hint.is-warning {
+  color: var(--el-color-warning);
+  font-weight: 500;
+}
+.scalp-mode-box {
+  width: 100%;
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
 }
 
 /* 网格预览（折叠卡片） */

@@ -6,7 +6,8 @@ export const GRID_DEFAULTS = Object.freeze({
   upper_price: 0,
   grid_count: 20,
   spacing_algo: 'arithmetic',
-  tp_per_grid_pct: 0.5,
+  // 止盈模式：0 = 经典网格（减仓距离 = 网格步长）；>0 = 高频剥头皮（建仓价百分比）
+  tp_per_grid_pct: 0,
   stop_below_lower: false,
   stop_above_upper: false,
   start_mode: 'grid',        // 三种模式：'grid' | 'trigger' | 'immediate'

@@ -44,7 +44,8 @@ GRID_DEFAULTS = {
     "upper_price": 0,
     "grid_count": 20,
     "spacing_algo": "arithmetic",
-    "tp_per_grid_pct": 0.5,
+    # 止盈模式：0 = 经典网格（减仓距离 = 网格步长）；>0 = 高频剥头皮（建仓价百分比）
+    "tp_per_grid_pct": 0.0,
     "stop_below_lower": False,
     "stop_above_upper": False,
     "start_mode": "grid",          # 'grid' | 'trigger' | 'immediate'
