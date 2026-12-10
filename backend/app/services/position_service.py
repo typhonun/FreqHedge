@@ -771,6 +771,22 @@ class PositionService:
             return step
 
     @staticmethod
+    def _grid_mode(g: dict) -> str:
+        """classic / scalping / follow；旧配置没有 grid_mode 时按 tp 推导。"""
+        mode = str((g or {}).get("grid_mode") or "").strip().lower()
+        if mode in ("classic", "scalping", "follow"):
+            return mode
+        return "scalping" if PositionService._f((g or {}).get("tp_per_grid_pct")) > 0 else "classic"
+
+    @staticmethod
+    def _effective_tp_pct(g: dict) -> float:
+        """经典网格强制 0；其余模式使用配置的百分比（缺失时默认 0.5）。"""
+        if PositionService._grid_mode(g) == "classic":
+            return 0.0
+        tp_pct = PositionService._f((g or {}).get("tp_per_grid_pct"))
+        return tp_pct if tp_pct > 0 else 0.5
+
+    @staticmethod
     def _grid_reduce_distance(anchor, step, tp_pct) -> float:
         """统一止盈距离：tp_per_grid_pct > 0 用锚点百分比，否则用网格步长。
         与 GridBotBase._grid_reduce_distance 保持完全一致。"""
@@ -919,7 +935,7 @@ class PositionService:
                 lower, upper, count, str(g.get("spacing_algo", "arithmetic")), anchor
             )
             next_reduce = PositionService._grid_next_reduce(
-                anchor, anchor_step, PositionService._f(g.get("tp_per_grid_pct")), is_short
+                anchor, anchor_step, PositionService._effective_tp_pct(g), is_short
             )
             if next_reduce <= 0:
                 return None
@@ -1072,7 +1088,7 @@ class PositionService:
                         p -= add_step
                 add_lines = add_chain
 
-                tp_pct = PositionService._f(g.get("tp_per_grid_pct"))
+                tp_pct = PositionService._effective_tp_pct(g)
                 reduce_lines = PositionService._grid_slot_reduce_levels(
                     positions, step, tp_pct, is_short, lo, hi,
                     lower=lower, upper=upper, count=count, algo=algo,

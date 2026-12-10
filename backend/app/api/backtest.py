@@ -1001,6 +1001,9 @@ def _scanner_manifest_index_identity(
     bot: dict, bot_id: int, side: str, timerange: str, timeframe: str
 ) -> dict:
     scanner = _scanner_config(bot, side) or {}
+    scanner_identity = {
+        key: value for key, value in scanner.items() if key != "grid_mode"
+    }
     return {
         "version": 2,
         "bot_id": bot_id,
@@ -1008,7 +1011,7 @@ def _scanner_manifest_index_identity(
         "timerange": timerange,
         "timeframe": timeframe,
         "trading_mode": str(bot.get("tradingMode") or "futures").lower(),
-        "scanner": scanner,
+        "scanner": scanner_identity,
         "filters": _scanner_filter_settings(bot, side) or {},
     }
 
@@ -1069,6 +1072,9 @@ def _scanner_manifest_context(
     exchange_name = "binance"
     data_dir = _get_data_dir(exchange_name, trading_mode)
     scanner = _scanner_config(bot, side) or {}
+    scanner_identity = {
+        key: value for key, value in scanner.items() if key != "grid_mode"
+    }
     settings = _scanner_filter_settings(bot, side) or {}
     data_signature = []
     candle_specs = [("4h", trading_mode)]
@@ -1090,7 +1096,7 @@ def _scanner_manifest_context(
         "timerange": timerange,
         "timeframe": timeframe,
         "trading_mode": trading_mode,
-        "scanner": scanner,
+        "scanner": scanner_identity,
         "filters": settings,
         "pairs": pairs,
         "data": data_signature,

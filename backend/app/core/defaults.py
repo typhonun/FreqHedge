@@ -44,7 +44,9 @@ GRID_DEFAULTS = {
     "upper_price": 0,
     "grid_count": 20,
     "spacing_algo": "arithmetic",
-    # 止盈模式：0 = 经典网格（减仓距离 = 网格步长）；>0 = 高频剥头皮（建仓价百分比）
+    # 网格成交模式：classic = 经典网格；scalping = 高频剥头皮；follow = 持仓跟随
+    "grid_mode": "classic",
+    # 止盈模式：0 = 经典网格（减仓距离 = 网格步长）；>0 = 高频剥头皮/持仓跟随（建仓价百分比）
     "tp_per_grid_pct": 0.0,
     "stop_below_lower": False,
     "stop_above_upper": False,

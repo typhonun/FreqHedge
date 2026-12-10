@@ -97,13 +97,17 @@
           </el-form-item>
         </div>
 
-        <!-- 第三行：止盈模式（经典网格 / 高频剥头皮） -->
+        <!-- 第三行：网格成交模式 -->
         <div class="form-row">
-          <el-form-item label="高频剥头皮" class="form-item-full" label-width="120px">
+          <el-form-item label="网格成交模式" class="form-item-full" label-width="120px">
             <div class="scalp-mode-box">
               <div class="input-with-icon">
-                <el-switch v-model="scalpingEnabled" />
-                <template v-if="scalpingEnabled">
+                <el-radio-group v-model="gridMode" size="small">
+                  <el-radio-button value="classic">经典网格</el-radio-button>
+                  <el-radio-button value="scalping">高频剥头皮</el-radio-button>
+                  <el-radio-button value="follow">持仓跟随</el-radio-button>
+                </el-radio-group>
+                <template v-if="gridMode !== 'classic'">
                   <span class="smart-label">每格止盈</span>
                   <el-input-number
                     v-model="config.grid.tp_per_grid_pct"
@@ -112,24 +116,26 @@
                   />
                   <span class="unit-text">%</span>
                 </template>
-                <span v-else class="smart-label">经典网格：减仓距离 = 网格步长</span>
                 <el-tooltip placement="top" effect="dark">
                   <template #content>
-                    关闭（默认）：经典网格，加仓和减仓都使用同一个网格步长。<br/>
-                    开启：减仓距离 = 该格建仓价 × 百分比，成交更频繁；<br/>
-                    手续费、点差和滑点会明显影响高频模式净收益。<br/>
-                    若关闭时仍启用“动态加仓步长”，加仓间距会随加仓次数放大，<br/>
-                    减仓仍为网格步长，二者不再一致。
+                    经典网格（默认）：止盈 = 网格步长，加仓与减仓同一格距，<br/>
+                    减仓成交后按成交价回补，接近交易所固定网格。<br/>
+                    高频剥头皮：止盈 = 建仓价 × 百分比，成交更频繁；<br/>
+                    减仓成交后按成交价回补，需注意手续费/点差。<br/>
+                    持仓跟随：减仓成交后加仓锚点跟随下一剩余格，<br/>
+                    真空带更小、利用率更高；跳空时会回退为成交价。<br/>
+                    已有持仓：保存重启后止盈口径生效；加仓锚点在下一次策略调整时迁移，<br/>
+                    若会立即补加则先回退到当前价，避免切换瞬间下单。
                   </template>
                   <el-icon class="section-label__info"><InfoFilled /></el-icon>
                 </el-tooltip>
               </div>
-              <div v-if="scalpingModeHint" class="inline-hint" :class="scalpingHintClass">
+              <div v-if="gridModeHint" class="inline-hint" :class="gridModeHintClass">
                 <el-icon>
                   <WarningFilled v-if="classicDynamicStepWarning" />
                   <InfoFilled v-else />
                 </el-icon>
-                {{ scalpingModeHint }}
+                {{ gridModeHint }}
               </div>
             </div>
           </el-form-item>
@@ -1065,12 +1071,19 @@ const gridPreview = computed(() => {
   const stepPct = (step0 / levels[0]) * 100
   const stepText = `${step0.toFixed(pd)} (${stepPct.toFixed(2)}%)`
 
-  // ★ 止盈口径与策略/后端完全一致：tp_per_grid_pct > 0 用百分比，否则用网格步长
+  // ★ 止盈口径与策略/后端完全一致：
+  //   classic 模式强制用网格步长；scalping/follow 用 tp_per_grid_pct。
+  const mode = String(
+    c.grid_mode || (Number(c.tp_per_grid_pct || 0) > 0 ? 'scalping' : 'classic')
+  ).toLowerCase()
+  const effectiveTpPct = mode === 'classic'
+    ? 0
+    : (Number(c.tp_per_grid_pct || 0) > 0 ? c.tp_per_grid_pct : 0.5)
   const profitMinPct = levels[1] > 0
-    ? (gridReduceDistance(levels[1], step0, c.tp_per_grid_pct) / levels[1]) * 100
+    ? (gridReduceDistance(levels[1], step0, effectiveTpPct) / levels[1]) * 100
     : 0
   const profitMaxPct = levels[0] > 0
-    ? (gridReduceDistance(levels[0], step0, c.tp_per_grid_pct) / levels[0]) * 100
+    ? (gridReduceDistance(levels[0], step0, effectiveTpPct) / levels[0]) * 100
     : 0
 
   // 假设杠杆（从外部传入或默认，这里为了让组件独立，通过 props 获取，如果没有就用 1）
@@ -1140,31 +1153,39 @@ const gridPreview = computed(() => {
 })
 
 // ==========================================
-// 止盈模式：经典网格 / 高频剥头皮
-// 只用一个生效字段 tp_per_grid_pct：
-//   0  -> 经典网格，减仓距离 = 网格步长
-//   >0 -> 高频剥头皮，减仓距离 = 该格 entry × 百分比
-// 不额外持久化布尔开关，避免“开关状态”和实际生效值不一致。
+// 网格成交模式：
+//   classic  经典网格：止盈=网格步长，减仓后按成交价回补
+//   scalping 高频剥头皮：止盈=建仓价百分比，减仓后按成交价回补
+//   follow   持仓跟随：止盈=建仓价百分比，减仓后加仓锚点跟随下一剩余格
+// 只使用 grid_mode + tp_per_grid_pct，避免额外布尔开关与生效值冲突。
 // ==========================================
+const GRID_MODES = ['classic', 'scalping', 'follow']
 const DEFAULT_SCALPING_TP_PCT = 0.5
 const lastScalpPct = ref(DEFAULT_SCALPING_TP_PCT)
 
-const scalpingEnabled = computed({
-  get: () => Number(props.config?.grid?.tp_per_grid_pct || 0) > 0,
-  set: (enabled) => {
+const gridMode = computed({
+  get: () => {
     const g = props.config?.grid
-    if (!g) return
-    if (enabled) {
+    const mode = String(g?.grid_mode || '').toLowerCase()
+    if (GRID_MODES.includes(mode)) return mode
+    // 兼容旧配置：没有 grid_mode 时按 tp_per_grid_pct 推导
+    return Number(g?.tp_per_grid_pct || 0) > 0 ? 'scalping' : 'classic'
+  },
+  set: (mode) => {
+    const g = props.config?.grid
+    if (!g || !GRID_MODES.includes(mode)) return
+    if (mode === 'classic') {
+      const current = Number(g.tp_per_grid_pct || 0)
+      if (current > 0) lastScalpPct.value = current
+      g.tp_per_grid_pct = 0
+    } else {
       const current = Number(g.tp_per_grid_pct || 0)
       const remembered = Number(lastScalpPct.value || 0)
       g.tp_per_grid_pct = current > 0
         ? current
         : (remembered > 0 ? remembered : DEFAULT_SCALPING_TP_PCT)
-    } else {
-      const current = Number(g.tp_per_grid_pct || 0)
-      if (current > 0) lastScalpPct.value = current
-      g.tp_per_grid_pct = 0
     }
+    g.grid_mode = mode
   },
 })
 
@@ -1178,24 +1199,28 @@ watch(
 )
 
 const classicDynamicStepWarning = computed(
-  () => !scalpingEnabled.value && !!props.config?.grid?.dynamic_step_enable
+  () => gridMode.value === 'classic' && !!props.config?.grid?.dynamic_step_enable
 )
 
-const scalpingHintClass = computed(
+const gridModeHintClass = computed(
   () => classicDynamicStepWarning.value ? 'is-warning' : 'is-info'
 )
 
-const scalpingModeHint = computed(() => {
+const gridModeHint = computed(() => {
   const g = props.config?.grid
   if (!g) return ''
-  if (scalpingEnabled.value) {
-    const pct = Number(g.tp_per_grid_pct || 0)
-    const stepText = gridPreview.value?.stepText || ''
-    return `高频剥头皮：每格止盈 = 建仓价 × ${pct}%${stepText ? `` : ''}`
+  if (gridMode.value === 'classic') {
+    if (g.dynamic_step_enable) {
+      return '经典网格 + 动态加仓步长：加仓间距会随加仓次数放大，减仓仍按网格步长，二者不再一致。'
+    }
+    return '经典网格：止盈 = 网格步长；减仓成交后按成交价回补（接近交易所固定网格）。'
   }
-  if (g.dynamic_step_enable) {
-    return '经典网格 + 动态加仓步长：加仓间距会随加仓次数放大，减仓仍按网格步长，二者不再一致。'
+  const pct = Number(g.tp_per_grid_pct || 0)
+  const stepText = gridPreview.value?.stepText || ''
+  if (gridMode.value === 'follow') {
+    return `持仓跟随：止盈 = 建仓价 × ${pct}%${stepText ? `；当前格距约 ${stepText}` : ''}。减仓后加仓锚点跟随下一剩余格，跳空时回退为成交价。`
   }
+  return `高频剥头皮：止盈 = 建仓价 × ${pct}%${stepText ? `；当前格距约 ${stepText}` : ''}。减仓后按成交价回补。`
 })
 
 // 计算是否利润过薄，无法覆盖手续费
@@ -1255,8 +1280,20 @@ watch(
     if (!g) return
     if (g.pair_tp_enabled === undefined) g.pair_tp_enabled = false
     if (!g.pair_tp_mode) g.pair_tp_mode = 'ratio'
-    // 止盈模式：0 = 经典网格（减仓=网格步长），>0 = 高频剥头皮
+    // 止盈模式：0 = 经典网格（减仓=网格步长），>0 = 高频剥头皮/持仓跟随
     if (g.tp_per_grid_pct === undefined) g.tp_per_grid_pct = 0
+    const mode = String(g.grid_mode || '').toLowerCase()
+    if (!['classic', 'scalping', 'follow'].includes(mode)) {
+      g.grid_mode = Number(g.tp_per_grid_pct || 0) > 0 ? 'scalping' : 'classic'
+    }
+    if (g.grid_mode === 'classic') {
+      if (Number(g.tp_per_grid_pct || 0) > 0) {
+        lastScalpPct.value = Number(g.tp_per_grid_pct)
+      }
+      g.tp_per_grid_pct = 0
+    } else if (!(Number(g.tp_per_grid_pct) > 0)) {
+      g.tp_per_grid_pct = lastScalpPct.value || DEFAULT_SCALPING_TP_PCT
+    }
     if (g.pair_tp_ratio === undefined) g.pair_tp_ratio = 3.0
     if (g.pair_tp_amount === undefined) g.pair_tp_amount = 10
     if (g.dynamic_whitelist_interval_hours == null) g.dynamic_whitelist_interval_hours = 2

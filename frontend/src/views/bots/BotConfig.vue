@@ -2255,6 +2255,23 @@ const buildPayload = () => {
     }
   }
 
+  // 网格成交模式归一化：classic 强制 tp=0；scalping/follow 必须有正百分比。
+  // 放在 buildPayload 内可覆盖自动同步、保存、对冲双腿和回测前的配置。
+  if (strategyType.value === 'grid' && strategyConfig.grid) {
+    const g = strategyConfig.grid
+    const modes = ['classic', 'scalping', 'follow']
+    let mode = String(g.grid_mode || '').toLowerCase()
+    if (!modes.includes(mode)) {
+      mode = Number(g.tp_per_grid_pct || 0) > 0 ? 'scalping' : 'classic'
+    }
+    g.grid_mode = mode
+    if (mode === 'classic') {
+      g.tp_per_grid_pct = 0
+    } else if (!(Number(g.tp_per_grid_pct) > 0)) {
+      g.tp_per_grid_pct = 0.5
+    }
+  }
+
   if (isGridScanner) {
     if (strategyConfig.grid) {
       strategyConfig.grid.scanner_enabled = true
