@@ -48,6 +48,14 @@ class HedgeGridBacktest(GridBotBase):
             self._combo_target = 0.0
         self._combo_report_path = combo.get("report_path") or ""
         self._combo_group_name = combo.get("group_name") or ""
+        self._combo_close_enabled = bool(
+            combo.get("combo_close_enabled", self._combo_target > 0)
+        )
+        self._combo_switch_enabled = bool(
+            combo.get("switch_enabled", self._combo_target > 0)
+        )
+        if not self._combo_close_enabled:
+            self._combo_target = 0.0
 
         # 组合权益状态机：IDLE -> FLUSH(强平中) -> 已重置基线
         self._combo_baseline = 0.0
@@ -168,7 +176,7 @@ class HedgeGridBacktest(GridBotBase):
         return list(ranked) if isinstance(ranked, list) else []
 
     def _combo_write_report(self):
-        if not self._combo_report_path:
+        if not self._combo_report_path or self._combo_target <= 0:
             return
         payload = {
             "target_profit": self._combo_target,
@@ -176,6 +184,8 @@ class HedgeGridBacktest(GridBotBase):
             "baseline": round(self._combo_baseline, 4),
             "trigger_count": len(self._combo_events),
             "events": self._combo_events,
+            "combo_close_enabled": self._combo_close_enabled,
+            "switch_enabled": self._combo_switch_enabled,
         }
         try:
             path = Path(self._combo_report_path)
@@ -205,18 +215,23 @@ class HedgeGridBacktest(GridBotBase):
         if self._combo_force_exit:
             open_trades = self._combo_open_trades()
             if not open_trades:
-                # 双腿 flat -> 换币：基线重置 + 封禁刚平仓的交易对
-                ranked = self._combo_ranked_pairs()
-                banned = set(self._combo_pending_pairs)
-                new_pair = next(
-                    (p for p in ranked if p not in banned), None
-                ) or next((p for p in ranked if p), None)
+                # 双腿 flat：换币开启时按历史排名切换，关闭时保持原交易对并重置基线
+                if self._combo_switch_enabled:
+                    ranked = self._combo_ranked_pairs()
+                    banned = set(self._combo_pending_pairs)
+                    new_pair = next(
+                        (p for p in ranked if p not in banned), None
+                    ) or next((p for p in ranked if p), None)
+                else:
+                    banned = set()
+                    new_pair = None
                 event = {
                     **(self._combo_events[-1] if self._combo_events else {}),
                     "flat_at": str(current_time),
                     "flat_equity": round(equity, 4),
                     "both_flat": True,
                     "switch_pair": new_pair,
+                    "switch_enabled": self._combo_switch_enabled,
                     "banned_pairs": sorted(banned),
                     "simulated": True,
                 }
@@ -224,11 +239,16 @@ class HedgeGridBacktest(GridBotBase):
                     self._combo_events[-1] = event
                 self._combo_baseline = equity
                 self._combo_banned_pairs = banned
-                self._combo_ban_snapshot = frozenset(self._combo_current_whitelist())
+                self._combo_ban_snapshot = (
+                    frozenset(self._combo_current_whitelist())
+                    if self._combo_switch_enabled
+                    else None
+                )
                 self._combo_pending_pairs = set()
                 self._combo_force_exit = False
                 logger.info(
-                    f"[HedgeGrid] 联合止盈换币完成 | 组合权益={equity:.2f} "
+                    f"[HedgeGrid] 联合止盈平仓完成 | 组合权益={equity:.2f} "
+                    f"换币={'开启' if self._combo_switch_enabled else '关闭'} "
                     f"新交易对={new_pair} 封禁={sorted(banned)}"
                 )
                 self._combo_write_report()
@@ -281,16 +301,34 @@ class HedgeGridBacktest(GridBotBase):
                     f"强平 {len(open_trades)} 笔"
                 )
             else:
-                # 恰好双腿已空仓：直接完成换币
+                # 恰好双腿已空仓：换币开启时直接切换，关闭时只重置基线
                 self._combo_baseline = equity
-                self._combo_banned_pairs = set(self._combo_pending_pairs)
-                self._combo_ban_snapshot = frozenset(self._combo_current_whitelist())
-                ranked = self._combo_ranked_pairs()
-                new_pair = next((p for p in ranked if p not in self._combo_banned_pairs), None)
+                if self._combo_switch_enabled:
+                    self._combo_banned_pairs = set(self._combo_pending_pairs)
+                    self._combo_ban_snapshot = frozenset(
+                        self._combo_current_whitelist()
+                    )
+                    ranked = self._combo_ranked_pairs()
+                    new_pair = next(
+                        (p for p in ranked if p not in self._combo_banned_pairs), None
+                    )
+                else:
+                    self._combo_banned_pairs = set()
+                    self._combo_ban_snapshot = None
+                    new_pair = None
                 self._combo_events[-1].update(
-                    {"flat_at": str(current_time), "switch_pair": new_pair, "simulated": True}
+                    {
+                        "flat_at": str(current_time),
+                        "switch_pair": new_pair,
+                        "switch_enabled": self._combo_switch_enabled,
+                        "simulated": True,
+                    }
                 )
-                logger.info(f"[HedgeGrid] 联合止盈触发且双腿已空仓，直接换币 -> {new_pair}")
+                logger.info(
+                    f"[HedgeGrid] 联合止盈触发且双腿已空仓，"
+                    f"换币={'开启' if self._combo_switch_enabled else '关闭'} "
+                    f"-> {new_pair}"
+                )
             self._combo_write_report()
 
     # ============================================================
@@ -387,7 +425,9 @@ class HedgeGridBacktest(GridBotBase):
     def confirm_trade_entry(self, pair, order_type, amount, rate, time_in_force,
                             current_time, entry_tag, side, **kwargs):
         self._ensure_legs()
-        if self._combo_force_exit or pair in self._combo_banned_pairs:
+        if self._combo_force_exit or (
+            self._combo_switch_enabled and pair in self._combo_banned_pairs
+        ):
             return False
         return self._leg_for_side(side).confirm_trade_entry(
             pair, order_type, amount, rate, time_in_force, current_time,

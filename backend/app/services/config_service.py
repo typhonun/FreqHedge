@@ -100,11 +100,17 @@ class ConfigService:
         return p if p.exists() else None
 
     @staticmethod
-    def _build_config(bot_id, side, base, strategy_params, strategy_type, template):
+    def _build_config(bot_id, side, base, strategy_params, strategy_type, template,
+                      port=None, db_file=None):
         cfg = ConfigService.read_json(template)
-        port = ConfigService._get_port(bot_id, side)
-        db_file = (Path(FREQTRADE_DIR)
-                   / f"user_data/bots/{bot_id}/tradesv3_bot{bot_id}_{side}.sqlite").as_posix()
+        if port is None:
+            port = ConfigService._get_port(bot_id, side)
+        if db_file is None:
+            db_file = (
+                Path(FREQTRADE_DIR)
+                / f"user_data/bots/{bot_id}/tradesv3_bot{bot_id}_{side}.sqlite"
+            )
+        db_file = Path(db_file).as_posix()
 
         cfg["db_url"] = f"sqlite:///{db_file}"
         cfg["api_server"]["listen_port"] = port

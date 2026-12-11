@@ -841,18 +841,21 @@
                 class="bt-hedge__alert"
               >
                 <template #title>
-                  {{ backtestResult.hedge.joint_switch
-                    ? (backtestResult.hedge.simulated ? '联合止盈换币模式（策略内仿真）' : '联合止盈换币模式')
-                    : '固定单币回测' }}
+                  {{ backtestResult.hedge.switch_enabled
+                    ? '共享钱包双腿 + 联合止盈换币（仿真）'
+                    : (backtestResult.hedge.combo_close_enabled
+                      ? '共享钱包双腿 + 联合止盈平仓（不换币）'
+                      : '共享钱包双腿固定单币') }}
                 </template>
                 <div class="bt-hedge__desc">
-                  {{ backtestResult.hedge.joint_switch
-                    ? (backtestResult.hedge.simulated
-                      ? '单策略同时回测多空两腿；组合利润触达目标时强平全部持仓，双腿空仓后按历史扫描排名换币。'
-                      : '两腿共享同一历史选币名单同步回测；未模拟逐 tick 的联合止盈触发与强平换币。')
-                    : '未同时启用「联合止盈换币」与「联合风控」，仅回测固定单币多空持仓，不模拟换币。' }}
+                  {{ backtestResult.hedge.switch_enabled
+                    ? '单策略同时回测多空两腿，共享同一钱包/时钟/风险敞口；组合利润触达目标时强平全部持仓，双腿空仓后按历史扫描排名换币。'
+                    : (backtestResult.hedge.combo_close_enabled
+                      ? '单策略同时回测多空两腿，共享同一钱包/时钟/风险敞口；组合利润触达目标时强平全部持仓，按配置不换币。'
+                      : '单策略同时回测多空两腿，共享同一钱包/时钟/风险敞口；未启用联合止盈，不模拟平仓换币。') }}
                 </div>
-                <div v-if="backtestResult.hedge.group_name || backtestResult.hedge.pair" class="bt-hedge__meta">
+                <div v-if="backtestResult.hedge.group_name || backtestResult.hedge.pair || backtestResult.hedge.temporary" class="bt-hedge__meta">
+                  <span v-if="backtestResult.hedge.temporary">草稿临时配置（未创建机器人）</span>
                   <span v-if="backtestResult.hedge.group_name">对冲组：{{ backtestResult.hedge.group_name }}</span>
                   <span v-if="backtestResult.hedge.pair">固定交易对：{{ backtestResult.hedge.pair }}</span>
                 </div>
@@ -860,7 +863,7 @@
               <div class="bt-hedge__legs">
                 <div
                   v-for="leg in (backtestResult.hedge.legs || [])"
-                  :key="leg.bot_id || leg.side"
+                  :key="`${leg.bot_id || 'temp'}-${leg.side}`"
                   class="bt-hedge__leg"
                 >
                   <span class="bt-hedge__leg-name">{{ leg.label || leg.side }}</span>
@@ -3443,14 +3446,17 @@ const enabledBotRiskLabels = () => {
 const isBotInComboGroup = async () => {
   const id = Number(botId.value)
   if (!id) return false
+  const ids = [id]
+  const peerId = Number(strategyConfig.grid?.hedge_peer_id) || null
+  if (isHedgeMode.value && peerId) ids.push(peerId)
   try {
     const { data } = await axios.get(`${API}/combo`)
     const groups = Array.isArray(data?.groups) ? data.groups : []
-    return groups.some(group =>
-      group?.enabled !== false
-      && Number(group?.target_profit) > 0
-      && (group?.bot_ids || []).map(Number).includes(id)
-    )
+    return groups.some(group => {
+      if (group?.enabled === false || !(Number(group?.target_profit) > 0)) return false
+      const groupIds = (group?.bot_ids || []).map(Number)
+      return ids.every(item => groupIds.includes(item))
+    })
   } catch (e) {
     console.warn('[backtest] 读取联合止盈分组失败，跳过该提示', e)
     return false
@@ -3460,17 +3466,17 @@ const isBotInComboGroup = async () => {
 const warnBacktestRiskUnsupported = async () => {
   const labels = enabledBotRiskLabels()
   const inCombo = await isBotInComboGroup()
-  const hedgeJointSimulated = inCombo && isHedgeMode.value
-    && !!strategyConfig.grid?.hedge_joint_switch
-  const comboUnsupported = inCombo && !hedgeJointSimulated
+  const peerId = Number(strategyConfig.grid?.hedge_peer_id) || null
+  const hedgeComboSimulated = inCombo && isHedgeMode.value && !isDraft.value && !!peerId
+  const comboUnsupported = inCombo && !hedgeComboSimulated
 
   if (!labels.length && !comboUnsupported) return
 
   const unsupported = []
   if (labels.length) unsupported.push(`bot 级${labels.join('、')}`)
   if (comboUnsupported) unsupported.push('跨 bot 联合止盈')
-  const note = hedgeJointSimulated
-    ? '两腿均启用联合止盈换币时，该联合止盈会由 HedgeGridBacktest 按策略内仿真回放。'
+  const note = hedgeComboSimulated
+    ? '对冲模式下该联合止盈会由 HedgeGridBacktest 按策略内仿真回放；换币是否执行取决于两腿的「联合止盈换币」开关。'
     : ''
 
   try {
@@ -3542,12 +3548,22 @@ const handleBacktest = async () => {
   backtestLogCursor.value = 0
 
   try {
-    const res = await startBacktest(botId.value, {
+    const hedgePayloads = isHedgeMode.value ? buildHedgePayloads() : null
+    const hedgePeerId = Number(strategyConfig.grid?.hedge_peer_id) || null
+    const useTempHedge = !!hedgePayloads && (isDraft.value || !hedgePeerId)
+    const payload = {
       side,
       timeframe: currentStrategy.value.timeframe || '30m',
       timerange,
       auto_download: false,
-    })
+    }
+    if (useTempHedge) {
+      payload.hedge_legs = hedgePayloads.map(item => ({
+        side: item.side,
+        data: item.data,
+      }))
+    }
+    const res = await startBacktest(botId.value, payload)
     const data = res?.data || res
     if (!data?.job_id) {
       throw new Error('后端未返回 job_id，回测任务未启动')
@@ -3555,12 +3571,15 @@ const handleBacktest = async () => {
     backtestJobId.value = data.job_id
     backtestExcludedPairs.value = data.excluded_pairs || []
     if (data.hedge) {
-      ElMessage.info({
-        message: data.hedge.joint_switch
-          ? '对冲联合回测已启动：单策略双向仿真（组合利润触发→强平换币）'
-          : '对冲双腿回测已启动：固定单币模式（未同时启用联合止盈换币与联合风控，不模拟换币）',
-        duration: 6000,
-      })
+      const hedge = data.hedge
+      const tempLabel = hedge.temporary ? '（草稿临时配置，不创建机器人）' : ''
+      let message = `对冲回测已启动：共享钱包双腿固定单币${tempLabel}`
+      if (hedge.switch_enabled) {
+        message = `对冲回测已启动：共享钱包双腿 + 联合止盈平仓 + 换币仿真${tempLabel}`
+      } else if (hedge.combo_close_enabled) {
+        message = `对冲回测已启动：共享钱包双腿 + 联合止盈平仓（不换币）${tempLabel}`
+      }
+      ElMessage.info({ message, duration: 6000 })
     }
     startPolling(botId.value, data.job_id)
   } catch (e) {

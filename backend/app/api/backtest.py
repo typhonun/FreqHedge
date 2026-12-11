@@ -19,7 +19,7 @@ from typing import Optional
 from datetime import datetime, timedelta, timezone
 from fastapi import APIRouter, HTTPException, Response
 from pydantic import BaseModel
-from app.services.config_service import ConfigService
+from app.services.config_service import ConfigService, BASE_TEMPLATE
 from app.services import backtest_job
 from app.services.backtest_job import (
     create_job,
@@ -29,9 +29,9 @@ from app.services.backtest_job import (
     run_pipeline_async,
 )
 from app.services.bot_manager import BotManager
-from app.services.config_service import ConfigService
 from app.core.strategy_registry import strategy_class
-from config.settings import FREQTRADE_DIR
+from app.core.strategy_registry import get_strategy
+from config.settings import FREQTRADE_DIR, BASE_DIR
 
 router = APIRouter()
 
@@ -839,7 +839,7 @@ def _bot_pairs(bot: dict) -> list[str]:
 
 
 def _combo_profit_groups() -> list[dict]:
-    path = Path("config") / "combo_profit.json"
+    path = BASE_DIR / "backend" / "config" / "combo_profit.json"
     try:
         data = json.loads(path.read_text(encoding="utf-8"))
     except (OSError, json.JSONDecodeError):
@@ -909,7 +909,15 @@ def _hedge_backtest_plan(bot: dict, bot_id: int) -> dict:
         return {"mode": "single"}
     peer_id, peer = _hedge_peer_bot(bot, bot_id)
     if peer is None:
-        return {"mode": "single", "hedge": {"bot_id": bot_id, "side": grid.get("hedge_side") or "long", "joint_switch": bool(grid.get("hedge_joint_switch", False))}}
+        return {
+            "mode": "single",
+            "hedge": {
+                "bot_id": bot_id,
+                "side": grid.get("hedge_side") or "long",
+                "joint_switch": bool(grid.get("hedge_joint_switch", False)),
+                "missing_peer": True,
+            },
+        }
 
     my_side = str(grid.get("hedge_side") or "long").lower()
     peer_side = "short" if my_side == "long" else "long"
@@ -917,21 +925,35 @@ def _hedge_backtest_plan(bot: dict, bot_id: int) -> dict:
         {"bot_id": bot_id, "bot": bot, "side": my_side, "label": f"{bot.get('name') or bot_id}-{my_side}"},
         {"bot_id": peer_id, "bot": peer, "side": peer_side, "label": f"{peer.get('name') or peer_id}-{peer_side}"},
     ]
-    joint_switch = all(
+    both_switch = all(
         bool((_grid_grid_config(leg["bot"]).get("hedge_joint_switch", False)))
         for leg in legs
     )
-    combo_group = _combo_group_for_bot_ids({leg["bot_id"] for leg in legs}) if joint_switch else None
-    mode = "joint" if combo_group is not None else "fixed"
+    combo_group = _combo_group_for_bot_ids({leg["bot_id"] for leg in legs})
+    target_profit = _safe_float((combo_group or {}).get("target_profit"), 0.0)
+    combo_close_enabled = combo_group is not None and target_profit > 0
+    switch_enabled = bool(combo_close_enabled and both_switch)
+    if switch_enabled:
+        mode_label = "joint_switch"
+    elif combo_close_enabled:
+        mode_label = "combo_close_only"
+    else:
+        mode_label = "fixed_shared"
+    mode = "joint" if switch_enabled else "fixed"
     pair = _bot_pairs(bot) or _bot_pairs(peer) or []
     return {
         "mode": mode,
         "hedge": {
             "group_id": (combo_group or {}).get("id"),
             "group_name": (combo_group or {}).get("name"),
-            "target_profit": (combo_group or {}).get("target_profit"),
+            "target_profit": target_profit if combo_close_enabled else 0.0,
             "pair": pair[0] if pair else None,
-            "joint_switch": bool(joint_switch and combo_group),
+            "joint_switch": switch_enabled,
+            "both_switch": both_switch,
+            "combo_close_enabled": combo_close_enabled,
+            "switch_enabled": switch_enabled,
+            "mode_label": mode_label,
+            "shared_wallet": True,
             "legs": legs,
         },
     }
@@ -1430,6 +1452,7 @@ class BacktestRequest(BaseModel):
     timerange: Optional[str] = None
     dry_run_wallet: float = 100.0
     auto_download: bool = True
+    hedge_legs: Optional[list[dict]] = None
 
 
 def _default_timerange() -> str:
@@ -2955,17 +2978,28 @@ def _build_backtest_report_text(job) -> str:
 
     hedge_meta = parsed.get("hedge") if isinstance(parsed.get("hedge"), dict) else {}
     if hedge_meta:
-        mode_text = (
-            "联合止盈换币已启用"
-            if hedge_meta.get("joint_switch")
-            else "固定单币回测（未启用联合止盈换币）"
+        switch_enabled = bool(
+            hedge_meta.get("switch_enabled", hedge_meta.get("joint_switch"))
         )
+        combo_close_enabled = bool(hedge_meta.get("combo_close_enabled"))
+        if switch_enabled:
+            mode_text = "共享钱包双腿 + 联合止盈平仓 + 换币仿真"
+            switch_text = "已启用"
+        elif combo_close_enabled:
+            mode_text = "共享钱包双腿 + 联合止盈平仓（不换币）"
+            switch_text = "未启用"
+        else:
+            mode_text = "共享钱包双腿固定单币（不模拟联合止盈/换币）"
+            switch_text = "未启用"
         lines.extend([
             "",
-            "【对冲双腿回测】",
+            "【对冲回测】",
             "-" * 72,
-            "- 模式: 双腿独立撮合 + 事后合并；联合止盈触发点为已平仓盈亏口径回放标注，未改变交易路径",
-            f"- 联合止盈换币: {mode_text}",
+            "- 模式: 单策略共享钱包双腿（同一钱包/时钟/风险敞口，非两次回测合并）",
+            f"- 执行模式: {mode_text}",
+            f"- 联合止盈换币: {switch_text}",
+            f"- 联合止盈平仓: {'已启用' if combo_close_enabled else '未启用'}",
+            f"- 临时配置回测: {'是（草稿配置，未创建机器人）' if hedge_meta.get('temporary') else '否'}",
             f"- 对冲组: {hedge_meta.get('group_name') or hedge_meta.get('group_id') or '-'}",
             f"- 固定交易对: {hedge_meta.get('pair') or '-'}",
         ])
@@ -2981,9 +3015,8 @@ def _build_backtest_report_text(job) -> str:
         replay = hedge_meta.get("combo_replay")
         if isinstance(replay, dict):
             lines.append(
-                f"- 联合止盈回放: 目标 {_report_number(replay.get('target_profit'), 2)} USDT，"
+                f"- 联合止盈仿真: 目标 {_report_number(replay.get('target_profit'), 2)} USDT，"
                 f"触发 {_report_number(replay.get('trigger_count'), 0)} 次"
-                f"（已实现盈亏口径，未计浮盈）"
             )
             for event in (replay.get("events") or [])[:20]:
                 if not isinstance(event, dict):
@@ -2991,6 +3024,12 @@ def _build_backtest_report_text(job) -> str:
                 legs_state = event.get("legs") or {}
                 long_state = legs_state.get("long") or {}
                 short_state = legs_state.get("short") or {}
+                switch_pair = event.get("switch_pair")
+                switch_note = (
+                    f"换币至 {switch_pair}"
+                    if switch_pair
+                    else ("换币关闭，保持原币" if event.get("switch_enabled") is False else "未换币")
+                )
                 lines.append(
                     f"  · #{_report_number(event.get('index'), 0)} "
                     f"{_report_timestamp_ms(event.get('timestamp'))} "
@@ -2999,7 +3038,7 @@ def _build_backtest_report_text(job) -> str:
                     f"({long_state.get('current_pair') or '-'}) | "
                     f"空腿 {'空仓' if short_state.get('flat') else '持仓'} "
                     f"({short_state.get('current_pair') or '-'}) | "
-                    f"{'双腿均空仓可换币' if event.get('both_flat') else '有持仓将先强平'}"
+                    f"{switch_note}"
                 )
 
     _append_overview(lines, parsed, strategy)
@@ -3047,10 +3086,16 @@ async def run_backtest(bot_id: int, req: BacktestRequest):
         raise HTTPException(404, "bot not found")
 
     # 对冲机器人：同步接口与 /backtest/start 行为一致，走双腿关联回测（返回 job 信息）
+    timerange = req.timerange or _default_timerange()
+    if req.hedge_legs:
+        return _start_temp_hedge_backtest(bot_id, req, req.hedge_legs, timerange)
     hedge_plan = _hedge_backtest_plan(bot, bot_id)
     if hedge_plan.get("mode") in ("fixed", "joint"):
-        return _start_hedge_backtest(
-            bot_id, req, hedge_plan, req.timerange or _default_timerange()
+        return _start_hedge_backtest(bot_id, req, hedge_plan, timerange)
+    if (hedge_plan.get("hedge") or {}).get("missing_peer"):
+        raise HTTPException(
+            400,
+            "未找到对冲对侧机器人。请先保存对冲组生成多空两个机器人，或重新打开页面后重试。",
         )
 
     side = _resolve_backtest_side(bot, req.side)
@@ -3060,7 +3105,6 @@ async def run_backtest(bot_id: int, req: BacktestRequest):
     print(
         f"[debug] exchange-related = { {k: bot[k] for k in bot if 'xchange' in k or 'api' in k.lower() or 'key' in k.lower() or 'secret' in k.lower()} }")
 
-    timerange = req.timerange or _default_timerange()
     config_path = _prepare_backtest_config(
         bot,
         bot_id,
@@ -3824,10 +3868,15 @@ def _prepare_hedge_joint_config(
         target_profit = float(hedge.get("target_profit") or 0.0)
     except (TypeError, ValueError):
         target_profit = 0.0
+    if not hedge.get("combo_close_enabled", target_profit > 0):
+        target_profit = 0.0
     custom["hedge_combo"] = {
         "target_profit": target_profit,
         "group_name": hedge.get("group_name"),
         "report_path": str(report_path),
+        "combo_close_enabled": bool(hedge.get("combo_close_enabled", target_profit > 0)),
+        "switch_enabled": bool(hedge.get("switch_enabled", False)),
+        "mode_label": hedge.get("mode_label") or "fixed_shared",
     }
     try:
         config["max_open_trades"] = int(config.get("max_open_trades") or 1) + int(
@@ -3889,16 +3938,29 @@ def _load_hedge_combo_report(report_path) -> dict | None:
         if ts:
             item["time"] = _report_timestamp_ms(ts)
         events.append(item)
+    switch_enabled = bool(data.get("switch_enabled", True))
+    combo_close_enabled = bool(data.get("combo_close_enabled", True))
+    if switch_enabled:
+        note = (
+            "策略内联合止盈仿真：组合权益（两腿浮盈+已实现）触达目标时 combo_tp 强平，"
+            "双腿空仓后按历史扫描排名换币；强平以市价单近似。"
+        )
+    elif combo_close_enabled:
+        note = (
+            "策略内联合止盈仿真：组合权益触达目标时 combo_tp 强平双腿；"
+            "按配置不换币，平仓后继续在原交易对等待重新开仓。"
+        )
+    else:
+        note = "联合止盈未启用，未触发平仓换币。"
     return {
         "target_profit": _safe_float(data.get("target_profit"), 0.0),
         "group_name": data.get("group_name"),
         "trigger_count": _safe_int(data.get("trigger_count"), len(events)),
+        "switch_enabled": switch_enabled,
+        "combo_close_enabled": combo_close_enabled,
         "events": events,
         "simulated": True,
-        "note": (
-            "策略内联合止盈仿真：组合权益（两腿浮盈+已实现）触达目标时 combo_tp 强平，"
-            "双腿空仓后按历史扫描排名换币；强平以市价单近似。"
-        ),
+        "note": note,
     }
 
 
@@ -3926,12 +3988,36 @@ def _finish_hedge_joint_result(
         trade["hedge_bot_id"] = leg_meta.get("bot_id")
         trade["hedge_label"] = leg_meta.get("label")
 
+    switch_enabled = bool(hedge.get("switch_enabled"))
+    combo_close_enabled = bool(hedge.get("combo_close_enabled"))
+    mode_label = hedge.get("mode_label") or ("joint_switch" if switch_enabled else "fixed_shared")
+    if switch_enabled:
+        note = (
+            "单策略双向回测：多空两腿共享同一钱包/时钟/历史名单；"
+            "联合止盈为策略内仿真（权益触发→combo_tp 强平→空仓后换币）。"
+        )
+    elif combo_close_enabled:
+        note = (
+            "单策略双向回测：多空两腿共享同一钱包/时钟/固定交易对；"
+            "联合止盈为策略内仿真（权益触发→combo_tp 强平），按配置不换币。"
+        )
+    else:
+        note = (
+            "单策略双向回测：多空两腿共享同一钱包/时钟/固定交易对；"
+            "未启用联合止盈，不模拟平仓换币。"
+        )
     merge_meta = {
-        "mode": "joint",
+        "mode": mode_label,
+        "execution_mode": "hedge_shared_wallet",
         "pair": hedge.get("pair"),
         "timeframe": timeframe,
         "timerange": timerange,
-        "joint_switch": True,
+        "joint_switch": switch_enabled,
+        "switch_enabled": switch_enabled,
+        "combo_close_enabled": combo_close_enabled,
+        "target_profit": hedge.get("target_profit") if combo_close_enabled else 0.0,
+        "shared_wallet": True,
+        "temporary": bool(hedge.get("temporary")),
         "simulated": True,
         "group_id": hedge.get("group_id"),
         "group_name": hedge.get("group_name"),
@@ -3941,18 +4027,19 @@ def _finish_hedge_joint_result(
             _hedge_leg_public(leg, leg_results.get(leg["side"]))
             for leg in legs
         ],
-        "combo_replay": _load_hedge_combo_report(report_path)
-        or _replay_hedge_combo_triggers(
-            leg_results["long"], leg_results["short"], hedge.get("target_profit")
+        "combo_replay": (
+            _load_hedge_combo_report(report_path)
+            or _replay_hedge_combo_triggers(
+                leg_results["long"], leg_results["short"], hedge.get("target_profit")
+            )
+            if combo_close_enabled
+            else None
         ),
-        "note": (
-            "单策略双向回测：多空两腿共享同一钱包/时钟/历史名单；"
-            "联合止盈为策略内仿真（权益触发→combo_tp 强平→空仓后换币）。"
-        ),
+        "note": note,
     }
     result = dict(combined)
     result["hedge"] = merge_meta
-    result.setdefault("config", {})["hedge"] = "joint_simulated"
+    result.setdefault("config", {})["hedge"] = mode_label
     return {"success": True, **result}
 
 
@@ -3961,10 +4048,15 @@ def _start_hedge_backtest(bot_id: int, req: BacktestRequest, plan: dict, timeran
     legs = hedge.get("legs") or []
     if len(legs) != 2:
         raise HTTPException(400, "对冲回测需要同时存在多、空两条腿机器人。")
-    mode = plan.get("mode") or "fixed"
+    switch_enabled = bool(hedge.get("switch_enabled"))
+    combo_close_enabled = bool(hedge.get("combo_close_enabled"))
+    mode_label = hedge.get("mode_label") or (
+        "joint_switch" if switch_enabled else "fixed_shared"
+    )
+    mode = "joint" if switch_enabled else "fixed"
     timeframe = req.timeframe or "30m"
     manifest = None
-    if mode == "joint":
+    if switch_enabled:
         for leg in legs:
             manifest = _load_scanner_manifest(
                 leg["bot"], leg["bot_id"], leg["side"], timerange, timeframe
@@ -3981,17 +4073,29 @@ def _start_hedge_backtest(bot_id: int, req: BacktestRequest, plan: dict, timeran
     cleanup_paths = []
     excluded_pairs = []
     for leg in legs:
-        kwargs = {}
-        if mode == "fixed":
+        leg_excluded = leg.get("excluded_pairs") or []
+        existing_config = leg.get("config_path")
+        if existing_config:
+            cleanup_paths.extend(
+                Path(item) for item in (leg.get("cleanup_paths") or [])
+            )
+            if leg.get("cleanup_config"):
+                cleanup_paths.append(Path(existing_config))
+            prepared.append(
+                {**leg, "config_path": Path(existing_config), "excluded_pairs": leg_excluded}
+            )
+            excluded_pairs.extend(leg_excluded)
+            continue
+        if switch_enabled:
+            kwargs = {
+                "scanner_manifest": manifest,
+                "require_scanner_manifest": True,
+            }
+        else:
             pair = hedge.get("pair")
             kwargs = {
                 "force_fixed_pairs": [pair] if pair else [],
                 "disable_scanner": True,
-            }
-        else:
-            kwargs = {
-                "scanner_manifest": manifest,
-                "require_scanner_manifest": True,
             }
         config_path = _prepare_backtest_config(
             leg["bot"],
@@ -4008,148 +4112,76 @@ def _start_hedge_backtest(bot_id: int, req: BacktestRequest, plan: dict, timeran
         cleanup_paths.extend(leg_cleanup)
         prepared.append({**leg, "config_path": config_path, "excluded_pairs": leg_excluded})
 
-    joint_config_path = None
-    combo_report_path = None
-    if mode == "joint":
-        by_side = {leg["side"]: leg for leg in prepared}
-        long_leg = by_side.get("long")
-        short_leg = by_side.get("short")
-        if long_leg is None or short_leg is None:
-            raise HTTPException(400, "联合止盈回测需要同时存在多、空两条腿机器人。")
-        combo_report_path = (
-            FREQTRADE_DIR / "user_data" / "backtest_results"
-            / f"hedge_combo_{bot_id}_{int(time.time() * 1000)}.json"
-        )
-        joint_config_path = _prepare_hedge_joint_config(
-            long_leg["config_path"], short_leg["config_path"], hedge, combo_report_path
-        )
-        cleanup_paths.append(joint_config_path)
+    by_side = {leg["side"]: leg for leg in prepared}
+    long_leg = by_side.get("long")
+    short_leg = by_side.get("short")
+    if long_leg is None or short_leg is None:
+        for path in cleanup_paths:
+            path.unlink(missing_ok=True)
+        raise HTTPException(400, "联合回测需要同时存在多、空两条腿配置。")
+
+    combo_report_path = (
+        FREQTRADE_DIR / "user_data" / "backtest_results"
+        / f"hedge_combo_{bot_id}_{int(time.time() * 1000)}.json"
+    )
+    hedge_meta = {
+        **hedge,
+        "switch_enabled": switch_enabled,
+        "combo_close_enabled": combo_close_enabled,
+        "target_profit": (
+            _safe_float(hedge.get("target_profit"), 0.0) if combo_close_enabled else 0.0
+        ),
+        "mode_label": mode_label,
+    }
+    joint_config_path = _prepare_hedge_joint_config(
+        long_leg["config_path"], short_leg["config_path"], hedge_meta, combo_report_path
+    )
+    cleanup_paths.append(joint_config_path)
 
     job = create_job(bot_id)
     job.cleanup_paths.extend(cleanup_paths)
     started_at = time.time()
 
     def _pipeline(run_command):
-        if mode == "joint":
-            job.set_progress(
-                "对冲联合回测 HedgeGridBacktest（多空双腿单策略仿真）",
-                0, 1, (0.0, 100.0),
-            )
-            cmd = [
-                FREQTRADE_EXE,
-                "backtesting",
-                "--config", str(joint_config_path),
-                "--strategy", "HedgeGridBacktest",
-                "-i", timeframe,
-                "--timerange", timerange,
-                "--cache", "day",
-                "--export", "trades",
-            ]
-            response = run_command(
-                cmd,
-                str(FREQTRADE_DIR),
-                "对冲联合回测 HedgeGridBacktest",
-            )
-            if not response.get("success"):
-                return {
-                    "success": False,
-                    "error": response.get("error") or response.get("stdout", "")[-3000:],
-                }
-            parse_fn = _make_parse_fn(
-                started_at,
-                config={
-                    "side": "hedge",
-                    "timeframe": timeframe,
-                    "timerange": timerange,
-                    "strategy": "HedgeGridBacktest",
-                    "hedge_joint": True,
-                },
-            )
-            combined = parse_fn(response.get("stdout") or "")
-            return _finish_hedge_joint_result(
-                combined, prepared, hedge, timeframe, timerange, combo_report_path
-            )
-
-        leg_results = {}
-        total = len(prepared)
-        for index, leg in enumerate(prepared):
-            strategy_type = leg["bot"].get("strategyType") or "dca"
-            strategy = strategy_class(strategy_type, leg["side"])
-            if not strategy:
-                return {"success": False, "error": f"未知策略类型: {strategy_type}/{leg['side']}"}
-            cmd = [
-                FREQTRADE_EXE,
-                "backtesting",
-                "--config", str(leg["config_path"]),
-                "--strategy", strategy,
-                "-i", timeframe,
-                "--timerange", timerange,
-                "--cache", "day",
-                "--export", "trades",
-            ]
-            job.set_progress(
-                f"对冲回测 {leg.get('label') or leg['side']}（{index + 1}/{total}）",
-                index,
-                total,
-                (index * (100.0 / total), (index + 1) * (100.0 / total)),
-            )
-            response = run_command(
-                cmd,
-                str(FREQTRADE_DIR),
-                f"对冲回测 {leg.get('label') or leg['side']}",
-            )
-            if not response.get("success"):
-                return {
-                    "success": False,
-                    "error": response.get("error") or response.get("stdout", "")[-3000:],
-                }
-            parse_fn = _make_parse_fn(
-                started_at,
-                config={
-                    "side": leg["side"],
-                    "timeframe": timeframe,
-                    "timerange": timerange,
-                    "strategy": strategy,
-                    "hedge_leg": leg.get("label"),
-                },
-            )
-            leg_results[leg["side"]] = parse_fn(response.get("stdout") or "")
-        by_side = {leg["side"]: leg for leg in prepared}
-        long_leg = by_side.get("long") or prepared[0]
-        short_leg = by_side.get("short") or prepared[-1]
-        merge_meta = {
-            "mode": mode,
-            "pair": hedge.get("pair"),
-            "timeframe": timeframe,
-            "timerange": timerange,
-            "joint_switch": bool(hedge.get("joint_switch")),
-            "group_id": hedge.get("group_id"),
-            "group_name": hedge.get("group_name"),
-            "long": _hedge_leg_public(long_leg, leg_results.get("long")),
-            "short": _hedge_leg_public(short_leg, leg_results.get("short")),
-            "legs": [
-                _hedge_leg_public(leg, leg_results.get(leg["side"]))
-                for leg in prepared
-            ],
-            "combo_replay": (
-                _replay_hedge_combo_triggers(
-                    leg_results.get("long"),
-                    leg_results.get("short"),
-                    hedge.get("target_profit"),
-                )
-                if hedge.get("joint_switch")
-                else None
-            ),
-            "note": "双腿独立撮合 + 事后合并；联合止盈触发点为已平仓盈亏口径的事后回放标注，未改变交易路径。",
-        }
-        return {
-            "success": True,
-            **_merge_hedge_results(
-                leg_results.get("long") or {},
-                leg_results.get("short") or {},
-                merge_meta,
-            ),
-        }
+        job.set_progress(
+            f"对冲回测 HedgeGridBacktest（共享钱包双腿，{mode_label}）",
+            0, 1, (0.0, 100.0),
+        )
+        cmd = [
+            FREQTRADE_EXE,
+            "backtesting",
+            "--config", str(joint_config_path),
+            "--strategy", "HedgeGridBacktest",
+            "-i", timeframe,
+            "--timerange", timerange,
+            "--cache", "day",
+            "--export", "trades",
+        ]
+        response = run_command(
+            cmd,
+            str(FREQTRADE_DIR),
+            "对冲回测 HedgeGridBacktest（共享钱包双腿）",
+        )
+        if not response.get("success"):
+            return {
+                "success": False,
+                "error": response.get("error") or response.get("stdout", "")[-3000:],
+            }
+        parse_fn = _make_parse_fn(
+            started_at,
+            config={
+                "side": "hedge",
+                "timeframe": timeframe,
+                "timerange": timerange,
+                "strategy": "HedgeGridBacktest",
+                "hedge_mode": mode_label,
+                "shared_wallet": True,
+            },
+        )
+        combined = parse_fn(response.get("stdout") or "")
+        return _finish_hedge_joint_result(
+            combined, prepared, hedge_meta, timeframe, timerange, combo_report_path
+        )
 
     run_pipeline_async(job, _pipeline)
     return {
@@ -4157,13 +4189,175 @@ def _start_hedge_backtest(bot_id: int, req: BacktestRequest, plan: dict, timeran
         "status": job.status,
         "bot_id": bot_id,
         "hedge": {
-            "mode": mode,
+            "mode": mode_label,
+            "execution_mode": "hedge_shared_wallet",
             "pair": hedge.get("pair"),
-            "joint_switch": bool(hedge.get("joint_switch")),
+            "joint_switch": switch_enabled,
+            "switch_enabled": switch_enabled,
+            "combo_close_enabled": combo_close_enabled,
+            "target_profit": hedge_meta["target_profit"],
+            "shared_wallet": True,
+            "temporary": bool(hedge.get("temporary")),
             "legs": [_hedge_leg_public(leg) for leg in prepared],
         },
         "excluded_pairs": excluded_pairs,
     }
+
+
+def _normalize_temp_hedge_legs(raw_legs) -> list[dict]:
+    if not isinstance(raw_legs, list) or len(raw_legs) != 2:
+        raise HTTPException(400, "对冲临时回测需要同时提供多、空两条腿配置。")
+    legs = []
+    seen = set()
+    for item in raw_legs:
+        if not isinstance(item, dict):
+            continue
+        data = item.get("data") if isinstance(item.get("data"), dict) else item
+        base = data.get("base") if isinstance(data, dict) else None
+        if not isinstance(base, dict):
+            raise HTTPException(400, "对冲临时回测腿配置缺少 base。")
+        side = str(item.get("side") or base.get("hedge_side") or "").lower()
+        if side not in ("long", "short"):
+            side = (
+                "short"
+                if bool(base.get("enableShort")) and not bool(base.get("enableLong"))
+                else "long"
+            )
+        if side in seen:
+            raise HTTPException(400, "对冲临时回测必须包含 long 和 short 两条腿。")
+        seen.add(side)
+        legs.append({"side": side, "data": data})
+    if seen != {"long", "short"}:
+        raise HTTPException(400, "对冲临时回测必须包含 long 和 short 两条腿。")
+    legs.sort(key=lambda item: 0 if item["side"] == "long" else 1)
+    return legs
+
+
+def _harden_temp_hedge_config(cfg: dict, pair: str) -> dict:
+    exchange = cfg.setdefault("exchange", {})
+    exchange["pair_whitelist"] = [pair]
+    exchange["key"] = ""
+    exchange["secret"] = ""
+    exchange.pop("password", None)
+    custom = cfg.setdefault("custom_params", {})
+    custom.pop("historical_scanner_universe", None)
+    custom.pop("historical_scanner_snapshots", None)
+    inner = custom.get("config") if isinstance(custom.get("config"), dict) else {}
+    candidates = [inner.get("grid"), custom.get("grid")]
+    for grid_cfg in candidates:
+        if isinstance(grid_cfg, dict):
+            grid_cfg["scanner_enabled"] = False
+            grid_cfg["dynamic_whitelist"] = False
+            grid_cfg["hedge_mode"] = False
+            grid_cfg["pair_tp_enabled"] = False
+    for pairlist in cfg.get("pairlists", []):
+        if isinstance(pairlist, dict) and pairlist.get("method") == "StaticPairList":
+            pairlist["allow_inactive"] = True
+    return cfg
+
+
+def _build_temp_hedge_leg(leg: dict, bot_id: int, timeframe: str, out_dir: Path) -> dict:
+    data = leg["data"]
+    side = leg["side"]
+    base = copy.deepcopy(data.get("base") or {})
+    pairs = [
+        item.get("name") if isinstance(item, dict) else item
+        for item in (base.get("pair") or [])
+    ]
+    pairs = [pair for pair in pairs if isinstance(pair, str) and pair]
+    if not pairs:
+        raise HTTPException(400, "对冲临时回测缺少交易对，请先选择对冲币种。")
+    pair = pairs[0]
+    base["pair"] = [pair]
+    base["strategyType"] = "grid"
+    base["pairSelectionMode"] = "hedge"
+    base["enableLong"] = side == "long"
+    base["enableShort"] = side == "short"
+    base["maxOpenTrades"] = 1
+    base["hedgeMode"] = True
+    base["tradingMode"] = "futures"
+
+    grid_payload = copy.deepcopy(data.get("gridConfig") or {})
+    grid = grid_payload.get("grid") if isinstance(grid_payload.get("grid"), dict) else grid_payload
+    if not isinstance(grid, dict):
+        raise HTTPException(400, "对冲临时回测缺少网格配置。")
+    grid["hedge_mode"] = True
+    grid["hedge_side"] = side
+    grid["dynamic_whitelist"] = True
+    grid["pair_tp_enabled"] = False
+    grid_payload["grid"] = grid
+
+    out_path = out_dir / f"config_temp_{side}.json"
+    cfg = ConfigService._build_config(
+        bot_id=bot_id,
+        side=side,
+        base=base,
+        strategy_params=grid_payload,
+        strategy_type="grid",
+        template=BASE_TEMPLATE,
+        port=8000,
+        db_file=out_dir / f"temp_{side}.sqlite",
+    )
+    cfg["timeframe"] = timeframe
+    _harden_temp_hedge_config(cfg, pair)
+    ConfigService.write_json(out_path, cfg)
+    return {
+        "bot_id": bot_id,
+        "side": side,
+        "pair": pair,
+        "label": f"{base.get('name') or 'hedge-temp'}-{side}",
+        "bot": {
+            "name": base.get("name") or f"hedge-temp-{side}",
+            "strategyType": "grid",
+        },
+        "config_path": out_path,
+        "cleanup_config": True,
+        "cleanup_paths": [out_path, out_dir / f"temp_{side}.sqlite"],
+        "excluded_pairs": [],
+        "temporary": True,
+    }
+
+
+def _start_temp_hedge_backtest(bot_id: int, req: BacktestRequest, raw_legs, timerange: str):
+    legs = _normalize_temp_hedge_legs(raw_legs)
+    timeframe = req.timeframe or "30m"
+    out_dir = Path(
+        tempfile.mkdtemp(
+            prefix=f"hedge_bt_{bot_id}_",
+            dir=str(FREQTRADE_DIR / "user_data" / "backtest_results"),
+        )
+    )
+    prepared = []
+    for leg in legs:
+        prepared_leg = _build_temp_hedge_leg(leg, bot_id, timeframe, out_dir)
+        config_path, leg_excluded, leg_cleanup = _preflight_backtest_config(
+            prepared_leg["config_path"], timerange=timerange, timeframe=timeframe
+        )
+        prepared_leg["config_path"] = config_path
+        prepared_leg["excluded_pairs"] = leg_excluded
+        prepared_leg["cleanup_paths"] = list(
+            dict.fromkeys(
+                [*(prepared_leg.get("cleanup_paths") or []), *leg_cleanup, config_path]
+            )
+        )
+        prepared.append(prepared_leg)
+    if prepared[0].get("pair") != prepared[1].get("pair"):
+        shutil.rmtree(out_dir, ignore_errors=True)
+        raise HTTPException(400, "对冲临时回测的两条腿必须使用同一交易对")
+    hedge_meta = {
+        "pair": prepared[0].get("pair"),
+        "mode_label": "fixed_shared",
+        "switch_enabled": False,
+        "combo_close_enabled": False,
+        "target_profit": 0.0,
+        "shared_wallet": True,
+        "temporary": True,
+        "legs": prepared,
+    }
+    return _start_hedge_backtest(
+        bot_id, req, {"mode": "fixed", "hedge": hedge_meta}, timerange
+    )
+
 
 
 @router.post("/{bot_id}/backtest/start")
@@ -4174,10 +4368,17 @@ async def start_backtest(bot_id: int, req: BacktestRequest):
     bot = BotManager.get(bot_id)
     if not bot:
         raise HTTPException(404, "bot not found")
+    timerange = req.timerange or _default_timerange()
+    if req.hedge_legs:
+        return _start_temp_hedge_backtest(bot_id, req, req.hedge_legs, timerange)
     hedge_plan = _hedge_backtest_plan(bot, bot_id)
     if hedge_plan.get("mode") in ("fixed", "joint"):
-        timerange = req.timerange or _default_timerange()
         return _start_hedge_backtest(bot_id, req, hedge_plan, timerange)
+    if (hedge_plan.get("hedge") or {}).get("missing_peer"):
+        raise HTTPException(
+            400,
+            "未找到对冲对侧机器人。请先保存对冲组生成多空两个机器人，或重新打开页面后重试。",
+        )
     side = _resolve_backtest_side(bot, req.side)
     _require_historic_market_cap_support(bot, side)
 
