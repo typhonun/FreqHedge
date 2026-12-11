@@ -11,14 +11,16 @@ backtest 中真实模拟：
   - 触发事件写入 custom_params.hedge_combo.report_path 供后端合并展示
 
 已知近似：
-  - 同一根K线 enter_long/enter_short 同时为1时，freqtrade 只取一个方向
-    （多头优先），另一方向顺延到下一根K线。
+  - freqtrade 在同一根K线 enter_long/enter_short 同时为1时返回 None（两个方向都不开），
+    因此本策略在信号重叠时按 K 线序号奇偶拆分方向，另一方向顺延到下一根K线。
   - 强平以 custom_exit 市价单模拟，成交价为下一可成交K线。
 """
 
 import copy
 import json
 from pathlib import Path
+
+import pandas as pd
 
 from freqtrade.persistence import Trade
 from freqtrade.persistence.trade_model import LocalTrade
@@ -397,13 +399,40 @@ class HedgeGridBacktest(GridBotBase):
         df_short = short_engine.populate_entry_trend(dataframe.copy(), metadata)
 
         result = df_long
-        result["enter_short"] = df_short.get("enter_short", 0)
+        result["enter_short"] = df_short.get(
+            "enter_short", pd.Series(0, index=result.index)
+        )
         if "enter_tag" not in result.columns:
             result["enter_tag"] = ""
         if "enter_tag" in df_short.columns:
-            long_sig = df_long.get("enter_long", 0) == 1
-            short_only = (~long_sig) & (df_short.get("enter_short", 0) == 1)
+            long_sig = result.get(
+                "enter_long", pd.Series(0, index=result.index)
+            ) == 1
+            short_only = (~long_sig) & (
+                result.get("enter_short", pd.Series(0, index=result.index)) == 1
+            )
             result.loc[short_only, "enter_tag"] = df_short.loc[short_only, "enter_tag"]
+
+        long_sig = result.get(
+            "enter_long", pd.Series(0, index=result.index)
+        ) == 1
+        short_sig = result.get(
+            "enter_short", pd.Series(0, index=result.index)
+        ) == 1
+        both = long_sig & short_sig
+        if both.any():
+            keep_long = pd.Series(
+                range(len(result)), index=result.index
+            ) % 2 == 0
+            result.loc[both & keep_long, "enter_short"] = 0
+            result.loc[both & ~keep_long, "enter_long"] = 0
+            if "enter_tag" in df_short.columns:
+                short_rows = (result["enter_short"] == 1) & (
+                    result["enter_long"] == 0
+                )
+                result.loc[short_rows, "enter_tag"] = df_short.loc[
+                    short_rows, "enter_tag"
+                ]
         return result
 
     def populate_exit_trend(self, dataframe, metadata):
