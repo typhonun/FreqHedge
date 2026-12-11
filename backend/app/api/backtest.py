@@ -1465,6 +1465,7 @@ def _parse_stdout_report(stdout: str) -> dict:
             "profit_factor": 0.0,
             "cagr": 0.0,
             "sortino": 0.0,
+            "calmar": 0.0,
             "backtest_start": None,
             "backtest_end": None,
         },
@@ -1565,8 +1566,16 @@ def _parse_stdout_report(stdout: str) -> dict:
                     result["summary"]["final_balance"] = float(v.split()[0])
                 elif "Sharpe (closed trades)" in k:
                     result["summary"]["sharpe"] = float(v)
+                elif "Sharpe (daily wallet balance)" in k:
+                    result["summary"]["sharpe"] = float(v)
                 elif "Sortino (closed trades)" in k:
                     result["summary"]["sortino"] = float(v)
+                elif "Sortino (daily wallet balance)" in k:
+                    result["summary"]["sortino"] = float(v)
+                elif "Calmar (closed trades)" in k:
+                    result["summary"]["calmar"] = float(v)
+                elif "Calmar (daily wallet balance)" in k:
+                    result["summary"]["calmar"] = float(v)
                 elif "Profit factor" in k:
                     result["summary"]["profit_factor"] = float(v)
                 elif k.strip() == "CAGR %":
@@ -1577,6 +1586,11 @@ def _parse_stdout_report(stdout: str) -> dict:
                     result["summary"]["backtest_end"] = v
             except Exception:
                 pass
+
+    # Standard Calmar = annualized return / max drawdown (override trade/wallet variants).
+    cagr_value = _safe_float(result["summary"].get("cagr"), 0.0)
+    dd_value = _safe_float(result["summary"].get("max_drawdown"), 0.0)
+    result["summary"]["calmar"] = round(cagr_value / dd_value, 2) if dd_value > 0 else 0.0
 
     return result
 
@@ -1674,6 +1688,82 @@ def _merge_hedge_results(long_result: dict, short_result: dict, meta: dict) -> d
             / total_trades,
             2,
         )
+
+    # Combined CAGR must be recomputed from the merged balance and the union of both
+    # legs' date ranges. Taking max() of per-leg CAGR is not a valid combination.
+    def _parse_dt(value):
+        try:
+            return datetime.fromisoformat(str(value))
+        except (TypeError, ValueError):
+            return None
+
+    leg_start = [
+        dt for dt in (
+            _parse_dt(long_summary.get("backtest_start")),
+            _parse_dt(short_summary.get("backtest_start")),
+        )
+        if dt is not None
+    ]
+    leg_end = [
+        dt for dt in (
+            _parse_dt(long_summary.get("backtest_end")),
+            _parse_dt(short_summary.get("backtest_end")),
+        )
+        if dt is not None
+    ]
+    if leg_start and leg_end:
+        combined_days = max(1, (max(leg_end) - min(leg_start)).days)
+    else:
+        combined_days = max(
+            1,
+            _safe_int(long_summary.get("backtest_days"), 0),
+            _safe_int(short_summary.get("backtest_days"), 0),
+        )
+    if starting > 0 and final >= 0:
+        combined_cagr = ((final / starting) ** (365.0 / combined_days) - 1.0) * 100.0
+    else:
+        combined_cagr = 0.0
+
+    # Combined drawdown from the merged, close-time realized equity curve.
+    merged_closed = []
+    for leg_result in (long_result, short_result):
+        for trade in leg_result.get("trades") or []:
+            if isinstance(trade, dict) and not trade.get("is_open"):
+                merged_closed.append(trade)
+    merged_closed.sort(key=lambda t: _safe_float(t.get("close_timestamp"), 0.0))
+    combined_peak = starting
+    combined_equity = starting
+    combined_max_dd = 0.0
+    combined_gross_profit = 0.0
+    combined_gross_loss = 0.0
+    for trade in merged_closed:
+        trade_profit = _safe_float(trade.get("profit_abs"), 0.0)
+        combined_equity += trade_profit
+        if trade_profit > 0:
+            combined_gross_profit += trade_profit
+        elif trade_profit < 0:
+            combined_gross_loss += -trade_profit
+        combined_peak = max(combined_peak, combined_equity)
+        if combined_peak > 0:
+            combined_max_dd = max(
+                combined_max_dd, (combined_peak - combined_equity) / combined_peak
+            )
+
+    combined_profit_factor = (
+        combined_gross_profit / combined_gross_loss
+        if combined_gross_loss > 0
+        else 0.0
+    )
+    combined_profit_factor_infinite = bool(
+        combined_gross_loss == 0 and combined_gross_profit > 0
+    )
+    combined_sharpe, combined_sortino = _daily_trade_ratios(
+        merged_closed,
+        starting,
+        long_summary.get("backtest_start") or short_summary.get("backtest_start"),
+        long_summary.get("backtest_end") or short_summary.get("backtest_end"),
+    )
+
     summary = {
         "backtest_start": long_summary.get("backtest_start") or short_summary.get("backtest_start"),
         "backtest_end": long_summary.get("backtest_end") or short_summary.get("backtest_end"),
@@ -1685,26 +1775,29 @@ def _merge_hedge_results(long_result: dict, short_result: dict, meta: dict) -> d
         "max_open_trades": _safe_int(long_summary.get("max_open_trades"), 0)
         + _safe_int(short_summary.get("max_open_trades"), 0),
         "win_rate": win_rate,
-        "profit_factor": max(
-            _safe_float(long_summary.get("profit_factor"), 0.0),
-            _safe_float(short_summary.get("profit_factor"), 0.0),
+        "profit_factor": combined_profit_factor,
+        "profit_factor_infinite": combined_profit_factor_infinite,
+        "sharpe": (
+            combined_sharpe
+            if combined_sharpe is not None
+            else max(
+                _safe_float(long_summary.get("sharpe"), 0.0),
+                _safe_float(short_summary.get("sharpe"), 0.0),
+            )
         ),
-        "sharpe": max(
-            _safe_float(long_summary.get("sharpe"), 0.0),
-            _safe_float(short_summary.get("sharpe"), 0.0),
+        "sortino": (
+            combined_sortino
+            if combined_sortino is not None
+            else max(
+                _safe_float(long_summary.get("sortino"), 0.0),
+                _safe_float(short_summary.get("sortino"), 0.0),
+            )
         ),
-        "sortino": max(
-            _safe_float(long_summary.get("sortino"), 0.0),
-            _safe_float(short_summary.get("sortino"), 0.0),
-        ),
-        "cagr": max(
-            _safe_float(long_summary.get("cagr"), 0.0),
-            _safe_float(short_summary.get("cagr"), 0.0),
-        ),
-        "max_drawdown": max(
-            _safe_float(long_summary.get("max_drawdown"), 0.0),
-            _safe_float(short_summary.get("max_drawdown"), 0.0),
-        ),
+        "cagr": round(combined_cagr, 2),
+        "max_drawdown": round(combined_max_dd * 100.0, 2),
+        "calmar": round(
+            combined_cagr / (combined_max_dd * 100.0), 2
+        ) if combined_max_dd > 0 else 0.0,
         "best_pair": long_summary.get("best_pair") or short_summary.get("best_pair"),
         "worst_pair": long_summary.get("worst_pair") or short_summary.get("worst_pair"),
         "best_trade_pct": max(
@@ -2087,6 +2180,63 @@ def _extract_strategy_payload(data: dict) -> dict:
     return {}
 
 
+def _daily_trade_ratios(trades: list, starting_balance: float,
+                        start_value, end_value) -> tuple[float | None, float | None]:
+    """Daily realized-equity Sharpe/Sortino from the trade list.
+
+    The trade list is the same source used for final_balance and max drawdown, so the
+    resulting ratios reconcile with the official result instead of relying on the
+    (sometimes stale) wallet snapshots.
+    """
+    if not isinstance(trades, list) or not trades or starting_balance <= 0:
+        return None, None
+    try:
+        start_day = datetime.fromisoformat(str(start_value)).replace(tzinfo=timezone.utc).date()
+        end_day = datetime.fromisoformat(str(end_value)).replace(tzinfo=timezone.utc).date()
+    except (TypeError, ValueError):
+        return None, None
+    if end_day < start_day:
+        return None, None
+
+    pnl_by_day: dict = {}
+    for trade in trades:
+        if not isinstance(trade, dict) or trade.get("is_open"):
+            continue
+        close_ts = _safe_float(trade.get("close_timestamp"), None)
+        if close_ts:
+            day = datetime.fromtimestamp(close_ts / 1000, tz=timezone.utc).date()
+        else:
+            try:
+                day = datetime.fromisoformat(
+                    str(trade.get("close_date"))
+                ).replace(tzinfo=timezone.utc).date()
+            except (TypeError, ValueError):
+                continue
+        pnl_by_day[day] = pnl_by_day.get(day, 0.0) + _safe_float(trade.get("profit_abs"), 0.0)
+
+    equity = starting_balance
+    returns = []
+    day = start_day
+    while day <= end_day:
+        pnl = pnl_by_day.get(day, 0.0)
+        returns.append(pnl / equity if equity else 0.0)
+        equity += pnl
+        day += timedelta(days=1)
+
+    if len(returns) < 2:
+        return None, None
+    mean = sum(returns) / len(returns)
+    variance = sum((r - mean) ** 2 for r in returns) / len(returns)
+    std = math.sqrt(variance)
+    downside = [r for r in returns if r < 0]
+    down_dev = (
+        math.sqrt(sum(r * r for r in downside) / len(returns)) if downside else 0.0
+    )
+    sharpe = (mean / std * math.sqrt(365)) if std > 0 else 0.0
+    sortino = (mean / down_dev * math.sqrt(365)) if down_dev > 0 else 0.0
+    return float(sharpe), float(sortino)
+
+
 def _parse_summary(data: dict) -> dict:
     """
     把 freqtrade backtest-result-*.json 解析成前端统一结构。
@@ -2157,14 +2307,95 @@ def _parse_summary(data: dict) -> dict:
 
     total_trades = _safe_int(_pick("total_trades", default=data.get("total_trades")), 0)
 
+    wallet = strategy.get("wallet_stats") if isinstance(strategy.get("wallet_stats"), dict) else {}
+
+    def _wallet_value(key):
+        """Return a wallet/equity-curve metric if present, else None."""
+        if key in wallet and wallet.get(key) is not None:
+            return _safe_float(wallet.get(key), 0.0)
+        return None
+
     winrate_raw = _safe_float(_pick("winrate", "win_rate"), 0.0)
-    win_rate = winrate_raw * 100 if winrate_raw <= 1 else winrate_raw
+    # freqtrade stores winrate as a ratio in [0, 1]; tolerate old files that stored percent.
+    win_rate = winrate_raw * 100.0 if winrate_raw <= 1 else winrate_raw
 
+    # Keep freqtrade's official trade-based drawdown. It is consistent with final_balance
+    # and csum_min/max; the wallet snapshots can be stale and miss the final forced exits.
+    # Relative account drawdown is bounded by 1, so this also tolerates old percent values.
     dd_raw = _safe_float(_pick("max_drawdown_account", "max_drawdown"), 0.0)
-    max_drawdown = dd_raw * 100 if dd_raw <= 1 else dd_raw
+    max_drawdown = dd_raw * 100.0 if dd_raw <= 1 else dd_raw
 
-    cagr_raw = _safe_float(_pick("cagr"), 0.0)
-    cagr = cagr_raw * 100 if cagr_raw <= 1 else cagr_raw
+    starting_balance_value = _safe_float(
+        _pick("starting_balance", default=data.get("starting_balance")), 0.0
+    )
+    final_balance_value = _safe_float(
+        _pick("final_balance", default=data.get("final_balance")), 0.0
+    )
+    start_value = _pick("backtest_start", default=data.get("backtest_start"))
+    end_value = _pick("backtest_end", default=data.get("backtest_end"))
+
+    # freqtrade stores cagr as a ratio and it can legitimately exceed 1 (annualized > 100%).
+    # Never use a "<=1 means already percent" heuristic here - always convert to percent.
+    cagr_field = _pick("cagr")
+    if cagr_field is not None:
+        cagr = _safe_float(cagr_field, 0.0) * 100.0
+    else:
+        # Fallback for older result files: recompute from balances and backtest duration.
+        cagr_days = _safe_int(_pick("backtest_days"), 0)
+        if cagr_days <= 0 and start_value and end_value:
+            try:
+                cagr_days = max(1, (
+                    datetime.fromisoformat(str(end_value))
+                    - datetime.fromisoformat(str(start_value))
+                ).days)
+            except (TypeError, ValueError):
+                cagr_days = 0
+        if cagr_days > 0 and starting_balance_value > 0 and final_balance_value >= 0:
+            cagr = (
+                (final_balance_value / starting_balance_value)
+                ** (365.0 / cagr_days) - 1.0
+            ) * 100.0
+        else:
+            cagr = 0.0
+
+    # Standard Calmar ratio = annualized return / max drawdown.
+    calmar = (cagr / max_drawdown) if max_drawdown > 0 else 0.0
+
+    # Use the wallet equity curve for Sharpe/Sortino only when it reconciles with the
+    # official final balance. Otherwise fall back to the realized daily equity curve.
+    wallet_end = _wallet_value("end_balance")
+    wallet_reconciled = bool(
+        wallet_end is not None
+        and starting_balance_value > 0
+        and abs(wallet_end - final_balance_value)
+        <= max(1.0, abs(final_balance_value) * 0.01)
+    )
+    daily_sharpe, daily_sortino = _daily_trade_ratios(
+        trades, starting_balance_value, start_value, end_value
+    )
+
+    sharpe_value = None
+    sortino_value = None
+    if wallet_reconciled:
+        ws_sharpe = _wallet_value("sharpe")
+        ws_sortino = _wallet_value("sortino")
+        if ws_sharpe is not None and ws_sharpe != -100.0:
+            sharpe_value = ws_sharpe
+        if ws_sortino is not None and ws_sortino != -100.0:
+            sortino_value = ws_sortino
+    if sharpe_value is None and daily_sharpe is not None:
+        sharpe_value = daily_sharpe
+    if sortino_value is None and daily_sortino is not None:
+        sortino_value = daily_sortino
+    if sharpe_value is None:
+        sharpe_value = _safe_float(_pick("sharpe", default=data.get("sharpe")), 0.0)
+    if sortino_value is None:
+        sortino_value = _safe_float(_pick("sortino", default=data.get("sortino")), 0.0)
+    # freqtrade's -100.0 sentinel means "undefined / insufficient data".
+    if sharpe_value == -100.0:
+        sharpe_value = 0.0
+    if sortino_value == -100.0:
+        sortino_value = 0.0
 
     # profit_total 是比率（0~1），要 *100 变百分数
     profit_total_ratio = _safe_float(_pick("profit_total"), 0.0)
@@ -2173,19 +2404,30 @@ def _parse_summary(data: dict) -> dict:
     # 绝对盈亏：profit_total_abs（新版叫法）或 absolute_profit（旧版）
     absolute_profit = _safe_float(_pick("profit_total_abs", "absolute_profit"), 0.0)
 
+    profit_factor_value = _safe_float(
+        _pick("profit_factor", default=data.get("profit_factor")), 0.0
+    )
+    summary_wins = _safe_int(_pick("wins"), 0)
+    summary_losses = _safe_int(_pick("losses"), 0)
+    profit_factor_infinite = bool(
+        profit_factor_value == 0.0 and summary_losses == 0 and summary_wins > 0
+    )
+
     summary = {
         "backtest_start": _pick("backtest_start", default=data.get("backtest_start")),
         "backtest_end": _pick("backtest_end", default=data.get("backtest_end")),
-        "starting_balance": _safe_float(_pick("starting_balance", default=data.get("starting_balance")), 0.0),
-        "final_balance": _safe_float(_pick("final_balance", default=data.get("final_balance")), 0.0),
+        "starting_balance": starting_balance_value,
+        "final_balance": final_balance_value,
         "absolute_profit": absolute_profit,
         "total_profit_pct": round(total_profit_pct, 2),
         "total_trades": total_trades,
         "max_open_trades": _safe_int(_pick("max_open_trades", default=data.get("max_open_trades")), 0),
         "win_rate": round(win_rate, 2),
-        "profit_factor": _safe_float(_pick("profit_factor", default=data.get("profit_factor")), 0.0),
-        "sharpe": _safe_float(_pick("sharpe", default=data.get("sharpe")), 0.0),
-        "sortino": _safe_float(_pick("sortino", default=data.get("sortino")), 0.0),
+        "profit_factor": profit_factor_value,
+        "profit_factor_infinite": profit_factor_infinite,
+        "sharpe": sharpe_value,
+        "sortino": sortino_value,
+        "calmar": round(calmar, 2),
         "cagr": round(cagr, 2),
         "max_drawdown": round(max_drawdown, 2),
         "best_pair": _first_not_none(_pick("best_pair"), data.get("best_pair")),
@@ -2352,12 +2594,21 @@ def _raw_group_row(row: dict, name_key: str = "key") -> dict:
     winrate = _safe_float(row.get("winrate"), None)
     win_rate = None
     if winrate is not None:
-        win_rate = winrate * 100 if winrate <= 1 else winrate
+        # freqtrade stores winrate as a ratio in [0, 1]; tolerate old percent values.
+        win_rate = winrate * 100.0 if winrate <= 1 else winrate
     wins = _safe_int(row.get("wins"), None)
     losses = _safe_int(row.get("losses"), None)
     win_text = None
     if wins is not None or losses is not None:
         win_text = f"{wins or 0}/{losses or 0}"
+    profit_factor = _safe_float(row.get("profit_factor"), None)
+    # freqtrade reports 0.0 when there are no losing trades, which really means
+    # "infinite / undefined". Mark it so the report does not display a misleading 0.00.
+    profit_factor_infinite = bool(
+        profit_factor == 0.0
+        and (losses or 0) == 0
+        and (wins or 0) > 0
+    )
     return {
         "name": row.get(name_key) or "-",
         "trades": _safe_int(row.get("trades"), 0),
@@ -2367,8 +2618,15 @@ def _raw_group_row(row: dict, name_key: str = "key") -> dict:
         "avg_duration": row.get("duration_avg") or "-",
         "win_rate": win_rate,
         "win_text": win_text,
-        "profit_factor": _safe_float(row.get("profit_factor"), None),
+        "profit_factor": profit_factor,
+        "profit_factor_infinite": profit_factor_infinite,
     }
+
+
+def _report_profit_factor(row: dict, digits: int = 2) -> str:
+    if row.get("profit_factor_infinite"):
+        return "∞"
+    return _report_optional_number(row.get("profit_factor"), digits)
 
 
 def _parsed_pair_row(row: dict) -> dict:
@@ -2485,7 +2743,7 @@ def _append_group_stats(lines: list[str], title: str, rows: list[dict],
                 str(row.get("avg_duration") or "-"),
                 _report_percent_value(row.get("win_rate"), 1),
                 str(row.get("win_text") or "-"),
-                _report_optional_number(row.get("profit_factor"), 2),
+                _report_profit_factor(row),
             ])
         )
 
@@ -2505,7 +2763,7 @@ def _append_overview(lines: list[str], parsed: dict, strategy: dict) -> None:
         ("最大回撤", _report_percent_value(summary.get("max_drawdown"), 2)),
         ("Sharpe", _report_number(summary.get("sharpe"), 2)),
         ("Sortino", _report_number(summary.get("sortino"), 2)),
-        ("Profit Factor", _report_number(summary.get("profit_factor"), 2)),
+        ("Profit Factor", "∞" if summary.get("profit_factor_infinite") else _report_number(summary.get("profit_factor"), 2)),
         ("最佳交易对", summary.get("best_pair") or "-"),
         ("最差交易对", summary.get("worst_pair") or "-"),
     ]
@@ -2516,6 +2774,18 @@ def _append_overview(lines: list[str], parsed: dict, strategy: dict) -> None:
         return
 
     wallet = strategy.get("wallet_stats") if isinstance(strategy.get("wallet_stats"), dict) else {}
+    win_count = _safe_int(strategy.get("wins"), 0)
+    loss_count = _safe_int(strategy.get("losses"), 0)
+    # freqtrade returns a default 100.0 expectancy ratio when there are no losing trades.
+    expectancy_ratio_text = (
+        "∞"
+        if loss_count == 0 and win_count > 0
+        else _report_number(strategy.get("expectancy_ratio"), 4)
+    )
+    max_drawdown_abs = strategy.get("max_drawdown_abs")
+    drawdown_start = strategy.get("drawdown_start") or wallet.get("drawdown_start")
+    drawdown_end = strategy.get("drawdown_end") or wallet.get("drawdown_end")
+    drawdown_duration = strategy.get("drawdown_duration") or wallet.get("drawdown_duration")
     lines.extend(["", "【扩展指标（Freqtrade 原始结果）】", "-" * 72])
     extended_items = [
         ("总成交量", f"{_report_number(strategy.get('total_volume'), 2)} USDT"),
@@ -2524,17 +2794,18 @@ def _append_overview(lines: list[str], parsed: dict, strategy: dict) -> None:
         ("平均每笔收益率", _report_ratio_as_percent(strategy.get("profit_mean"))),
         ("中位数每笔收益率", _report_ratio_as_percent(strategy.get("profit_median"))),
         ("期望值 Expectancy", f"{_report_number(strategy.get('expectancy'), 4)} USDT"),
-        ("期望比率 Expectancy Ratio", _report_number(strategy.get("expectancy_ratio"), 4)),
-        ("Calmar", _report_number(strategy.get("calmar"), 2)),
+        ("期望比率 Expectancy Ratio", expectancy_ratio_text),
+        # Standard Calmar (annualized return / max drawdown) computed in the parser.
+        ("Calmar", _report_number(summary.get("calmar"), 2)),
         ("SQN", _report_number(strategy.get("sqn"), 2)),
-        ("最大回撤金额", f"{_report_number(strategy.get('max_drawdown_abs'), 2)} USDT"),
+        ("最大回撤金额", f"{_report_number(max_drawdown_abs, 2)} USDT"),
     ]
     if wallet:
         extended_items.extend([
             ("钱包最高余额", f"{_report_number(wallet.get('high_balance'), 2)} USDT"),
             ("钱包最低余额", f"{_report_number(wallet.get('low_balance'), 2)} USDT"),
-            ("回撤起止", f"{wallet.get('drawdown_start') or '-'} ~ {wallet.get('drawdown_end') or '-'}"),
-            ("回撤持续时间", wallet.get("drawdown_duration") or "-"),
+            ("回撤起止", f"{drawdown_start or '-'} ~ {drawdown_end or '-'}"),
+            ("回撤持续时间", drawdown_duration or "-"),
         ])
     for label, value in extended_items:
         lines.append(f"- {label}: {value}")

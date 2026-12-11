@@ -1027,7 +1027,7 @@
                     <el-icon class="bt-metric__info"><InfoFilled /></el-icon>
                   </el-tooltip>
                 </div>
-                <div class="bt-metric__value">{{ backtestResult.summary.profit_factor?.toFixed(2) }}</div>
+                <div class="bt-metric__value">{{ backtestResult.summary.profit_factor_infinite ? '∞' : backtestResult.summary.profit_factor?.toFixed(2) }}</div>
               </div>
               <div class="bt-metric">
                 <div class="bt-metric__label">
