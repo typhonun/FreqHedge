@@ -1826,6 +1826,17 @@ class GridBotBase(DcaTpBotBase):
     def populate_indicators(self, dataframe: DataFrame, metadata: dict) -> DataFrame:
         dataframe = super().populate_indicators(dataframe, metadata)
         if self._is_backtesting() and self._smart_range_days():
+            if (
+                "grid_lower_1d" in dataframe.columns
+                and "grid_upper_1d" in dataframe.columns
+            ):
+                return dataframe
+            partial = [
+                col for col in ("grid_lower_1d", "grid_upper_1d")
+                if col in dataframe.columns
+            ]
+            if partial:
+                dataframe = dataframe.drop(columns=partial)
             pair = metadata.get("pair")
             daily = self.dp.get_pair_dataframe(pair=pair, timeframe="1d")
             days = self._smart_range_days()
@@ -1996,6 +2007,11 @@ class GridBotBase(DcaTpBotBase):
 
         g = self._grid_cfg()
         lower, upper = self._historical_grid_bounds(dataframe, pair)
+        try:
+            dataframe["grid_lower_bound"] = lower
+            dataframe["grid_upper_bound"] = upper
+        except Exception:
+            pass
         start_mode = str(g.get("start_mode", "grid")).lower()
         trigger_price = self._cfg_float(g, "trigger_price", 0.0)
 
@@ -2186,10 +2202,14 @@ class GridBotBase(DcaTpBotBase):
                 return False
 
             try:
-                open_count = len(list(Trade.get_trades_proxy(pair=pair, is_open=True)))
+                open_trades = list(Trade.get_trades_proxy(pair=pair, is_open=True))
             except Exception:
-                open_count = 0
-            if open_count > 0:
+                open_trades = []
+            same_side_open = any(
+                bool(getattr(t, "is_short", False)) == bool(self._is_short)
+                for t in open_trades
+            )
+            if same_side_open:
                 return False
 
             if rate < lower or rate > upper:

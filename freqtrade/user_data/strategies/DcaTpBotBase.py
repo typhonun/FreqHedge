@@ -1607,15 +1607,24 @@ class DcaTpBotBase(IStrategy):
                 pair=metadata['pair'],
                 timeframe=htf_tf
             )
+            htf_columns = (
+                f'ema_fast_{htf_tf}',
+                f'ema_mid_{htf_tf}',
+                f'ema_slow_{htf_tf}',
+            )
             if informative_df is not None and not informative_df.empty:
-                informative_df = self._calc_htf_ema(informative_df)
-                dataframe = merge_informative_pair(
-                    dataframe,
-                    informative_df,
-                    self.timeframe,
-                    htf_tf,
-                    ffill=True
-                )
+                if not all(col in dataframe.columns for col in htf_columns):
+                    partial = [col for col in htf_columns if col in dataframe.columns]
+                    if partial:
+                        dataframe = dataframe.drop(columns=partial)
+                    informative_df = self._calc_htf_ema(informative_df)
+                    dataframe = merge_informative_pair(
+                        dataframe,
+                        informative_df,
+                        self.timeframe,
+                        htf_tf,
+                        ffill=True
+                    )
             else:
                 logger.warning(
                     f"[{metadata['pair']}] HTF {htf_tf} 数据为空，跳过合并"
