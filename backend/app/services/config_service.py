@@ -343,7 +343,7 @@ class ConfigService:
     @staticmethod
     def write_json(path, data):
         with open(path, "w", encoding="utf-8") as f:
-            json.dump(data, f, indent=4, ensure_ascii=False)
+            json.dump(data, f, indent=4, ensure_ascii=True)
 
     @staticmethod
     def update_whitelist(bot_id: int, side: str, new_pairs: list):

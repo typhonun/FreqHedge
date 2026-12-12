@@ -212,6 +212,8 @@ def run_job_async(job: BacktestJob, cmd: list, cwd: str, parse_result_fn):
         job.percent = 5
         env = os.environ.copy()
         env["PYTHONUNBUFFERED"] = "1"
+        env["PYTHONUTF8"] = "1"
+        env["PYTHONIOENCODING"] = "utf-8"
 
         stdout_buf = []
         try:
@@ -343,6 +345,8 @@ def run_pipeline_async(job: BacktestJob, pipeline_fn):
         job.percent = 0
         env = os.environ.copy()
         env["PYTHONUNBUFFERED"] = "1"
+        env["PYTHONUTF8"] = "1"
+        env["PYTHONIOENCODING"] = "utf-8"
 
         def run_command(cmd: list, cwd: str, stage: str) -> dict:
             if job.status == "cancelled":

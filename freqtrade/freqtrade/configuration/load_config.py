@@ -44,7 +44,7 @@ def log_config_error_range(path: str, errmsg: str) -> str:
 
 def load_file(path: Path) -> dict[str, Any]:
     try:
-        with path.open("r") as file:
+        with path.open("r", encoding="utf-8") as file:
             config = rapidjson.load(file, parse_mode=CONFIG_PARSE_MODE)
     except FileNotFoundError:
         raise OperationalException(f'File "{path}" not found!') from None
@@ -59,7 +59,7 @@ def load_config_file(path: str) -> dict[str, Any]:
     """
     try:
         # Read config from stdin if requested in the options
-        with Path(path).open() if path != "-" else sys.stdin as file:
+        with Path(path).open(encoding="utf-8") if path != "-" else sys.stdin as file:
             config = rapidjson.load(file, parse_mode=CONFIG_PARSE_MODE)
     except FileNotFoundError:
         raise OperationalException(

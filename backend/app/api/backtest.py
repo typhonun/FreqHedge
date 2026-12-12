@@ -722,7 +722,7 @@ def _preflight_backtest_config(
     )
     try:
         validated_config.write_text(
-            json.dumps(config, ensure_ascii=False, indent=2), encoding="utf-8"
+            json.dumps(config, ensure_ascii=True, indent=2), encoding="utf-8"
         )
     except OSError as exc:
         for path in cleanup_paths:
