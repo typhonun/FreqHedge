@@ -3336,6 +3336,43 @@ def _build_download_command(
     return cmd
 
 
+def _timerange_end_exclusive_ts(timerange: str):
+    _, end_s = _parse_timerange(timerange)
+    try:
+        return int(datetime.strptime(end_s, "%Y%m%d").timestamp())
+    except (TypeError, ValueError):
+        return None
+
+
+def _download_window_ranges(timerange: str, timeframe: str) -> list[str]:
+    start_s, end_s = _parse_timerange(timerange)
+    try:
+        start_dt = datetime.strptime(start_s, "%Y%m%d")
+        end_dt = datetime.strptime(end_s, "%Y%m%d")
+    except (TypeError, ValueError):
+        return [timerange]
+    if end_dt <= start_dt:
+        return [timerange]
+    tf_seconds = _tf_to_seconds(timeframe)
+    if tf_seconds <= 300:
+        window_days = 14
+    elif tf_seconds <= 3600:
+        window_days = 30
+    elif tf_seconds <= 8 * 3600:
+        window_days = 90
+    else:
+        window_days = 180
+    windows = []
+    cursor = start_dt
+    while cursor < end_dt:
+        window_end = min(cursor + timedelta(days=window_days), end_dt)
+        windows.append(
+            f"{cursor.strftime('%Y%m%d')}-{window_end.strftime('%Y%m%d')}"
+        )
+        cursor = window_end
+    return windows
+
+
 def _run_scanner_download(
     run_command,
     config_path: Path,
@@ -3367,35 +3404,19 @@ def _run_scanner_download(
         candle_type = task.get("candle_type")
         bucket = groups.setdefault(
             (tf, candle_type),
-            {"pending": set(), "prepend": set(), "update": set()},
+            {"pending": set(), "prepend": set(), "local": {}},
         )
         bucket["pending"].add(task["pair"])
+        bucket["local"][task["pair"]] = local
         if local is not None and req_start < local[0] - tolerance:
             bucket["prepend"].add(task["pair"])
-        if local is not None and req_end > local[1] + tolerance:
-            bucket["update"].add(task["pair"])
 
     for (tf, candle_type), bucket in groups.items():
         pending_pairs = bucket["pending"]
         prepend_pairs = bucket["prepend"]
-        update_pairs = bucket["update"]
+        local_map = bucket.get("local", {})
         group_candle_types = [candle_type] if candle_type else candle_types
-        full_pairs = pending_pairs - prepend_pairs
-        if full_pairs:
-            result = run_command(
-                _build_download_command(
-                    config_path,
-                    sorted(full_pairs),
-                    tf,
-                    timerange,
-                    trading_mode,
-                    candle_types=group_candle_types,
-                ),
-                str(FREQTRADE_DIR),
-                f"{stage}：下载 {tf}{'/' + candle_type if candle_type else ''} 新增/尾部数据",
-            )
-            if not result.get("success"):
-                return False, result.get("error") or result.get("stdout", "")[-3000:]
+        tolerance = max(_tf_to_seconds(tf), 3600)
         if prepend_pairs:
             result = run_command(
                 _build_download_command(
@@ -3412,24 +3433,42 @@ def _run_scanner_download(
             )
             if not result.get("success"):
                 return False, result.get("error") or result.get("stdout", "")[-3000:]
-        retry_pairs = {
-            pair for pair in update_pairs if pair in prepend_pairs
-        }
-        if retry_pairs:
+
+        for window in _download_window_ranges(timerange, tf):
+            window_range = _timerange_to_ts(window)
+            if window_range is None:
+                continue
+            window_start = window_range[0]
+            window_end = _timerange_end_exclusive_ts(window)
+            if window_end is None:
+                continue
+            window_pairs = []
+            for pair in pending_pairs:
+                local = local_map.get(pair)
+                if local is None or local[1] < window_end - tolerance:
+                    window_pairs.append(pair)
+            if not window_pairs:
+                continue
             result = run_command(
                 _build_download_command(
                     config_path,
-                    sorted(retry_pairs),
+                    sorted(window_pairs),
                     tf,
-                    timerange,
+                    window,
                     trading_mode,
                     candle_types=group_candle_types,
                 ),
                 str(FREQTRADE_DIR),
-                f"{stage}：补齐 {tf}{'/' + candle_type if candle_type else ''} 历史尾段",
+                f"{stage}：下载 {tf}{'/' + candle_type if candle_type else ''} "
+                f"{window}（断点续传分片）",
             )
             if not result.get("success"):
                 return False, result.get("error") or result.get("stdout", "")[-3000:]
+            for pair in window_pairs:
+                previous = local_map.get(pair)
+                local_start = previous[0] if previous else window_start
+                local_end = max(previous[1] if previous else window_start, window_end)
+                local_map[pair] = (local_start, local_end)
     return True, ""
 
 
