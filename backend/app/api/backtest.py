@@ -230,7 +230,7 @@ def _check_local_data(pairs: list,
             })
 
         if include_funding and trading_mode == "futures":
-            funding_tf = "8h"
+            funding_tf = FUNDING_RATE_TIMEFRAME
             local = _get_local_range(pair, funding_tf, data_dir, "funding_rate")
             tolerance = max(_tf_to_seconds(funding_tf), 3600)
             covered = bool(
@@ -441,6 +441,8 @@ _backtest_universe_cache: dict[tuple[str, str], tuple[float, list[str]]] = {}
 _backtest_preflight_cache: dict[tuple[str, str, tuple[str, ...]], tuple[float, dict]] = {}
 _backtest_market_cache: dict[tuple[str, str], tuple[float, dict]] = {}
 _backtest_exchange_data_cache: dict[tuple[str, str], tuple[float, dict, dict]] = {}
+FUNDING_RATE_TIMEFRAME = "1h"
+LEGACY_FUNDING_RATE_TIMEFRAME = "8h"
 
 
 def _backtest_row_budget() -> int:
@@ -909,12 +911,14 @@ def _hedge_backtest_plan(bot: dict, bot_id: int) -> dict:
         return {"mode": "single"}
     peer_id, peer = _hedge_peer_bot(bot, bot_id)
     if peer is None:
+        pairs = _bot_pairs(bot) or []
         return {
             "mode": "single",
             "hedge": {
                 "bot_id": bot_id,
                 "side": grid.get("hedge_side") or "long",
                 "joint_switch": bool(grid.get("hedge_joint_switch", False)),
+                "pair": pairs[0] if pairs else None,
                 "missing_peer": True,
             },
         }
@@ -1101,7 +1105,8 @@ def _scanner_manifest_context(
     data_signature = []
     candle_specs = [("4h", trading_mode)]
     if trading_mode == "futures":
-        candle_specs.append(("8h", "funding_rate"))
+        candle_specs.append((FUNDING_RATE_TIMEFRAME, "funding_rate"))
+        candle_specs.append((LEGACY_FUNDING_RATE_TIMEFRAME, "funding_rate"))
     for pair in pairs:
         stem = _pair_to_filename(pair)
         for tf, candle_type in candle_specs:
@@ -1207,7 +1212,8 @@ def _precompute_historical_scanner(
     )
     candle_type = data_dir.name
     frames = {}
-    funding_frames = {}
+    funding_frames_1h = {}
+    funding_frames_8h = {}
     for pair in pairs:
         stem = _pair_to_filename(pair)
         candle_path = data_dir / f"{stem}-4h-{candle_type}.feather"
@@ -1218,13 +1224,28 @@ def _precompute_historical_scanner(
         if not frame.empty:
             frames[pair] = frame
         if historical_funding_rates is not None:
-            funding_path = data_dir / f"{stem}-8h-funding_rate.feather"
+            funding_1h_path = (
+                data_dir / f"{stem}-{FUNDING_RATE_TIMEFRAME}-funding_rate.feather"
+            )
+            funding_8h_path = (
+                data_dir
+                / f"{stem}-{LEGACY_FUNDING_RATE_TIMEFRAME}-funding_rate.feather"
+            )
+            loaded = False
             try:
-                funding_frame = pd.read_feather(funding_path)
+                funding_frame = pd.read_feather(funding_1h_path)
+                if not funding_frame.empty:
+                    funding_frames_1h[pair] = funding_frame
+                    loaded = True
             except (OSError, ValueError):
-                continue
-            if not funding_frame.empty:
-                funding_frames[pair] = funding_frame
+                pass
+            if not loaded:
+                try:
+                    funding_frame = pd.read_feather(funding_8h_path)
+                    if not funding_frame.empty:
+                        funding_frames_8h[pair] = funding_frame
+                except (OSError, ValueError):
+                    pass
     if not frames:
         raise HTTPException(
             400,
@@ -1271,11 +1292,24 @@ def _precompute_historical_scanner(
         as_of = pd.Timestamp(cursor)
         cutoff = as_of.floor("4h").isoformat()
         if cutoff not in selection_cache:
-            rates = (
-                historical_funding_rates(funding_frames, as_of)
-                if historical_funding_rates is not None
-                else {}
-            )
+            rates = {}
+            if historical_funding_rates is not None:
+                rates.update(
+                    historical_funding_rates(
+                        funding_frames_8h,
+                        as_of,
+                        timeframe_seconds=_tf_to_seconds(
+                            LEGACY_FUNDING_RATE_TIMEFRAME
+                        ),
+                    )
+                )
+                rates.update(
+                    historical_funding_rates(
+                        funding_frames_1h,
+                        as_of,
+                        timeframe_seconds=_tf_to_seconds(FUNDING_RATE_TIMEFRAME),
+                    )
+                )
             selected = select_historical_candidates(
                 frames,
                 as_of,
@@ -1316,9 +1350,14 @@ def _precompute_historical_scanner(
         "candidate_count": len(pairs),
         "available_4h_count": len(frames),
         "missing_4h_count": len(pairs) - len(frames),
-        "available_funding_count": len(funding_frames),
+        "available_funding_count": len(
+            set(funding_frames_1h) | set(funding_frames_8h)
+        ),
         "missing_funding_count": (
-            max(0, len(pairs) - len(funding_frames))
+            max(
+                0,
+                len(pairs) - len(set(funding_frames_1h) | set(funding_frames_8h)),
+            )
             if historical_funding_rates is not None
             else 0
         ),
@@ -3204,6 +3243,7 @@ def _make_download_tasks(
     data_dir: Path,
     timerange: str,
     include_funding: bool = False,
+    funding_timeframe: str | None = None,
 ) -> list[dict]:
     target = _timerange_to_ts(timerange)
     if target is None:
@@ -3212,7 +3252,8 @@ def _make_download_tasks(
     tasks = []
     specs = [(pair, tf, None) for pair in pairs for tf in timeframes]
     if include_funding:
-        specs.extend((pair, "8h", "funding_rate") for pair in pairs)
+        funding_tf = funding_timeframe or FUNDING_RATE_TIMEFRAME
+        specs.extend((pair, funding_tf, "funding_rate") for pair in pairs)
     for pair, timeframe, candle_type in specs:
         local = _get_local_range(pair, timeframe, data_dir, candle_type)
         tolerance = max(_tf_to_seconds(timeframe), 3600)
@@ -3311,9 +3352,7 @@ def _run_scanner_download(
     if target is None:
         return False, f"无效的下载区间：{timerange}"
     req_start, req_end = target
-    pairs_by_tf: dict[str, set[str]] = {}
-    prepend_by_tf: dict[str, set[str]] = {}
-    update_by_tf: dict[str, set[str]] = {}
+    groups: dict[tuple[str, str | None], dict[str, set[str]]] = {}
     for task in tasks:
         local = _get_local_range(
             task["pair"],
@@ -3324,15 +3363,23 @@ def _run_scanner_download(
         tolerance = max(_tf_to_seconds(task["timeframe"]), 3600)
         if local is not None and req_start >= local[0] - tolerance and req_end <= local[1] + tolerance:
             continue
-        tf = task["timeframe"] if task.get("candle_type") is None else "4h"
-        pairs_by_tf.setdefault(tf, set()).add(task["pair"])
+        tf = task["timeframe"]
+        candle_type = task.get("candle_type")
+        bucket = groups.setdefault(
+            (tf, candle_type),
+            {"pending": set(), "prepend": set(), "update": set()},
+        )
+        bucket["pending"].add(task["pair"])
         if local is not None and req_start < local[0] - tolerance:
-            prepend_by_tf.setdefault(tf, set()).add(task["pair"])
+            bucket["prepend"].add(task["pair"])
         if local is not None and req_end > local[1] + tolerance:
-            update_by_tf.setdefault(tf, set()).add(task["pair"])
+            bucket["update"].add(task["pair"])
 
-    for tf, pending_pairs in pairs_by_tf.items():
-        prepend_pairs = prepend_by_tf.get(tf, set())
+    for (tf, candle_type), bucket in groups.items():
+        pending_pairs = bucket["pending"]
+        prepend_pairs = bucket["prepend"]
+        update_pairs = bucket["update"]
+        group_candle_types = [candle_type] if candle_type else candle_types
         full_pairs = pending_pairs - prepend_pairs
         if full_pairs:
             result = run_command(
@@ -3342,10 +3389,10 @@ def _run_scanner_download(
                     tf,
                     timerange,
                     trading_mode,
-                    candle_types=candle_types,
+                    candle_types=group_candle_types,
                 ),
                 str(FREQTRADE_DIR),
-                f"{stage}：下载 {tf} 新增/尾部数据",
+                f"{stage}：下载 {tf}{'/' + candle_type if candle_type else ''} 新增/尾部数据",
             )
             if not result.get("success"):
                 return False, result.get("error") or result.get("stdout", "")[-3000:]
@@ -3358,17 +3405,15 @@ def _run_scanner_download(
                     timerange,
                     trading_mode,
                     prepend=True,
-                    candle_types=candle_types,
+                    candle_types=group_candle_types,
                 ),
                 str(FREQTRADE_DIR),
-                f"{stage}：补齐 {tf} 历史前段",
+                f"{stage}：补齐 {tf}{'/' + candle_type if candle_type else ''} 历史前段",
             )
             if not result.get("success"):
                 return False, result.get("error") or result.get("stdout", "")[-3000:]
         retry_pairs = {
-            pair
-            for pair in update_by_tf.get(tf, set())
-            if pair in prepend_pairs
+            pair for pair in update_pairs if pair in prepend_pairs
         }
         if retry_pairs:
             result = run_command(
@@ -3378,10 +3423,10 @@ def _run_scanner_download(
                     tf,
                     timerange,
                     trading_mode,
-                    candle_types=candle_types,
+                    candle_types=group_candle_types,
                 ),
                 str(FREQTRADE_DIR),
-                f"{stage}：补齐 {tf} 历史尾段",
+                f"{stage}：补齐 {tf}{'/' + candle_type if candle_type else ''} 历史尾段",
             )
             if not result.get("success"):
                 return False, result.get("error") or result.get("stdout", "")[-3000:]
@@ -3404,11 +3449,18 @@ async def download_data_start(bot_id: int, req: DownloadDataRequest):
     side = _resolve_backtest_side(bot, req.side)
     _require_historic_market_cap_support(bot, side)
     hedge_plan = _hedge_backtest_plan(bot, bot_id)
+    hedge = hedge_plan.get("hedge") or {}
     hedge_fixed_pair = None
     if hedge_plan.get("mode") == "fixed":
-        hedge_fixed_pair = (hedge_plan.get("hedge") or {}).get("pair")
+        hedge_fixed_pair = hedge.get("pair")
         if not hedge_fixed_pair:
             raise HTTPException(400, "对冲固定单币回测缺少可用交易对。")
+    elif hedge.get("missing_peer"):
+        hedge_fixed_pair = hedge.get("pair") or (
+            (_bot_pairs(bot) or [None])[0]
+        )
+        if not hedge_fixed_pair:
+            raise HTTPException(400, "对冲草稿回测缺少可用交易对，请先选择币种。")
 
     config_path = _prepare_backtest_config(
         bot,
@@ -3446,7 +3498,6 @@ async def download_data_start(bot_id: int, req: DownloadDataRequest):
             ["4h"],
             data_dir,
             download_timerange,
-            include_funding=trading_mode == "futures",
         )
         trade_timeframes = [tf for tf in tf_list if tf != "4h"]
         job = create_job(bot_id, kind="download")
@@ -3486,6 +3537,7 @@ async def download_data_start(bot_id: int, req: DownloadDataRequest):
                 download_timerange,
                 trading_mode,
                 "阶段 1/2",
+                candle_types=["futures"] if trading_mode == "futures" else None,
             )
             if not ok:
                 return {"success": False, "error": error}
@@ -3578,6 +3630,52 @@ async def download_data_start(bot_id: int, req: DownloadDataRequest):
                 if not ok:
                     return {"success": False, "error": error}
 
+            funding_tasks = []
+            funding_completed = 0
+            if trading_mode == "futures":
+                funding_tasks = _make_download_tasks(
+                    selected_pairs,
+                    [],
+                    data_dir,
+                    download_timerange,
+                    include_funding=True,
+                    funding_timeframe=FUNDING_RATE_TIMEFRAME,
+                )
+                if funding_tasks:
+                    job.set_progress(
+                        "阶段 2/2：准备历史入选交易对资金费率",
+                        0,
+                        len(funding_tasks),
+                        (95, 98),
+                        _task_progress_probe(
+                            funding_tasks, data_dir, "资金费率数据"
+                        ),
+                    )
+                    funding_ok, funding_error = _run_scanner_download(
+                        run_command,
+                        trade_config,
+                        data_dir,
+                        funding_tasks,
+                        download_timerange,
+                        trading_mode,
+                        "阶段 2/2 资金费率",
+                    )
+                    funding_completed = _count_completed_tasks(
+                        funding_tasks, data_dir
+                    )
+                    if not funding_ok:
+                        job.append_log(
+                            "[Funding] 入选交易对资金费率下载失败，已跳过；"
+                            "回测继续，资金费率成本可能缺失。\n"
+                            f"  原因：{funding_error}\n"
+                        )
+                    else:
+                        job.append_log(
+                            f"[Funding] 入选交易对资金费率 "
+                            f"{funding_completed}/{len(funding_tasks)} 个文件就绪"
+                            f"（{FUNDING_RATE_TIMEFRAME}）。\n"
+                        )
+
             _check_cache.clear()
             screening_completed = _count_completed_tasks(screen_tasks, data_dir)
             trading_completed = _count_completed_tasks(trade_tasks, data_dir)
@@ -3602,6 +3700,8 @@ async def download_data_start(bot_id: int, req: DownloadDataRequest):
                 "screening_files_completed": screening_completed,
                 "trading_files": len(trade_tasks),
                 "trading_files_completed": trading_completed,
+                "funding_files": len(funding_tasks),
+                "funding_files_completed": funding_completed,
                 "timerange": req_timerange,
             }
 
@@ -3642,6 +3742,11 @@ async def download_data_start(bot_id: int, req: DownloadDataRequest):
         }
 
     job = create_job(bot_id, kind="download")
+    if hedge.get("missing_peer"):
+        job.append_log(
+            "[HedgeDraft] 草稿对冲未找到对侧机器人，按固定单币共享钱包回测口径下载"
+            "（固定交易对，不执行多因子全市场筛选）。\n"
+        )
     if excluded_pairs:
         job.append_log(
             f"[Preflight] 已过滤 {len(excluded_pairs)} 个不支持的交易对。\n"
