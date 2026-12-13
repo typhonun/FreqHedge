@@ -484,6 +484,10 @@ def run_pipeline_async(job: BacktestJob, pipeline_fn):
                     output = output[-500:]
                 job.append_log(line)
                 job.elapsed = time.time() - job.started_at
+                if job.kind == "backtest":
+                    parsed = _parse_progress_line(line)
+                    if parsed:
+                        job.stage, job.percent = parsed
                 if job.status == "cancelled":
                     proc.terminate()
                     break
@@ -526,11 +530,11 @@ def run_pipeline_async(job: BacktestJob, pipeline_fn):
                 return
             if not isinstance(result, dict) or not result.get("success", True):
                 job.status = "failed"
-                job.stage = "下载失败"
+                job.stage = "回测失败" if job.kind == "backtest" else "下载失败"
                 job.error = (
-                    result.get("error", "下载阶段未成功")
+                    result.get("error", "任务未成功")
                     if isinstance(result, dict)
-                    else "下载阶段未返回有效结果"
+                    else "任务未返回有效结果"
                 )
                 job.finished_at = time.time()
                 return
@@ -540,7 +544,7 @@ def run_pipeline_async(job: BacktestJob, pipeline_fn):
             job.percent = 100
         except Exception as exc:
             job.status = "failed"
-            job.stage = "下载异常"
+            job.stage = "回测异常" if job.kind == "backtest" else "下载异常"
             job.error = str(exc)
             job.append_log(f"\n[error] {exc}\n")
         finally:
