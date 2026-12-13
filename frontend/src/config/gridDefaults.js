@@ -59,12 +59,12 @@ export const GRID_DEFAULTS = Object.freeze({
   add_size_decay_factor: 0.9,     // 每格衰减比例：金额 = 基础金额 × factor^grid_add_streak
 
   // ★ 加仓冷却（击穿加仓线但距上次建仓/加仓不足该分钟数时忽略，冷却结束后补加）
-  add_cooldown_minutes: 5,        // 加仓冷却时间（分钟），默认 5；0=关闭
+  add_cooldown_minutes: 10,       // 加仓冷却时间（分钟），默认 10；0=关闭
 })
 
 export function getDefaultGridConfig() {
   return {
-    timeframe: '1m',
+    timeframe: '5m',
     grid: JSON.parse(JSON.stringify(GRID_DEFAULTS)),
   }
 }

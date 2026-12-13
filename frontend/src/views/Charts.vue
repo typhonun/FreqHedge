@@ -214,7 +214,7 @@ const applyBotTimeframe = (bot) => {
     const isGrid = String(bot.strategyType || '').toLowerCase().includes('grid')
     if (isGrid) {
         const tf = bot.gridConfig?.timeframe
-        timeframe.value = tf && timeframes.includes(tf) ? tf : '1m'
+        timeframe.value = tf && timeframes.includes(tf) ? tf : '5m'
     } else {
         timeframe.value = '30m'
     }

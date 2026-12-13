@@ -3553,7 +3553,7 @@ const handleBacktest = async () => {
     const useTempHedge = !!hedgePayloads && (isDraft.value || !hedgePeerId)
     const payload = {
       side,
-      timeframe: currentStrategy.value.timeframe || '30m',
+      timeframe: currentStrategy.value.timeframe || (strategyType.value === 'grid' ? '5m' : '30m'),
       timerange,
       auto_download: false,
     }
@@ -3705,7 +3705,7 @@ const handleDownloadData = async () => {
   try {
     const res = await startDownload(botId.value, {
       side,
-      timeframe: currentStrategy.value.timeframe || '30m',
+      timeframe: currentStrategy.value.timeframe || (strategyType.value === 'grid' ? '5m' : '30m'),
       timerange,
     })
     const data = res?.data || res

@@ -465,7 +465,7 @@
             <div class="input-with-icon">
               <!-- 删掉 :disabled -->
               <el-switch v-model="config.grid.trailing_up" />
-              <el-tooltip placement="top" effect="dark" content="1m 收盘价涨破网格上沿后，每根 K 线向上平移一格，直到区间重新包住价格">
+              <el-tooltip placement="top" effect="dark" content="当前周期收盘价涨破网格上沿后，每根 K 线向上平移一格，直到区间重新包住价格">
                 <el-icon class="section-label__info"><InfoFilled /></el-icon>
               </el-tooltip>
             </div>
@@ -476,7 +476,7 @@
             <div class="input-with-icon">
               <!-- 删掉 :disabled -->
               <el-switch v-model="config.grid.trailing_down" />
-              <el-tooltip placement="top" effect="dark" content="1m 收盘价跌破网格下沿后，每根 K 线向下平移一格，直到区间重新包住价格">
+              <el-tooltip placement="top" effect="dark" content="当前周期收盘价跌破网格下沿后，每根 K 线向下平移一格，直到区间重新包住价格">
                 <el-icon class="section-label__info"><InfoFilled /></el-icon>
               </el-tooltip>
             </div>
@@ -1310,7 +1310,7 @@ watch(
     if (g.add_size_decay_enable === undefined) g.add_size_decay_enable = false
     if (g.add_size_decay_factor === undefined) g.add_size_decay_factor = 0.9
     // 加仓冷却兜底（老配置无此字段）
-    if (g.add_cooldown_minutes === undefined) g.add_cooldown_minutes = 5
+    if (g.add_cooldown_minutes === undefined) g.add_cooldown_minutes = 10
   },
   { immediate: true }
 )

@@ -52,8 +52,8 @@ class GridBotBase(DcaTpBotBase):
     @property
     def timeframe(self) -> str:
         cfg = self.get_runtime_config() or {}
-        tf = str(cfg.get("timeframe", "1m")).lower()
-        return tf if tf else "1m"
+        tf = str(cfg.get("timeframe", "5m")).lower()
+        return tf if tf else "5m"
 
     startup_candle_count = 500
 
@@ -265,12 +265,12 @@ class GridBotBase(DcaTpBotBase):
         return {"aggressive": 7, "moderate": 30, "conservative": 90}.get(mode, 0)
 
     def _timeframe_seconds(self) -> int:
-        tf = str(self.timeframe or "1m").lower().strip()
+        tf = str(self.timeframe or "5m").lower().strip()
         try:
             value, unit = int(tf[:-1]), tf[-1]
             return value * {"s": 1, "m": 60, "h": 3600, "d": 86400, "w": 604800}[unit]
         except (ValueError, KeyError):
-            return 60
+            return 300
 
     def _historical_grid_bounds(
         self, dataframe: DataFrame, pair: str | None = None
@@ -363,7 +363,7 @@ class GridBotBase(DcaTpBotBase):
         return mode if mode in ("amount", "percent") else "amount"
 
     def _get_candle_str(self, current_time) -> str:
-        tf = str(self.timeframe or "1m").lower().strip()
+        tf = str(self.timeframe or "5m").lower().strip()
         try:
             value = int(tf[:-1])
             unit = tf[-1]

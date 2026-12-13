@@ -33,7 +33,7 @@ STRATEGIES = {
         "config_key": "gridConfig",
         "extra_config_key": None,
         "db_columns": ["gridConfig"],
-        "default_config": {"grid": GRID_DEFAULTS},
+        "default_config": {"timeframe": "5m", "grid": GRID_DEFAULTS},
         "default_extra": None,
         "class_map": {
             "long": "GridBotLong",
