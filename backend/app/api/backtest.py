@@ -1104,9 +1104,6 @@ def _scanner_manifest_context(
     settings = _scanner_filter_settings(bot, side) or {}
     data_signature = []
     candle_specs = [("4h", trading_mode)]
-    if trading_mode == "futures":
-        candle_specs.append((FUNDING_RATE_TIMEFRAME, "funding_rate"))
-        candle_specs.append((LEGACY_FUNDING_RATE_TIMEFRAME, "funding_rate"))
     for pair in pairs:
         stem = _pair_to_filename(pair)
         for tf, candle_type in candle_specs:
