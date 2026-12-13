@@ -113,6 +113,10 @@ def _merge_feather_files(pair: str, timeframe: str, data_dir: Path):
     if not fpath.exists() and not bak_path.exists():
         return
 
+    # 如果没有 .bak 备份文件，无需合并，直接返回，避免无效读取/写入
+    if not bak_path.exists():
+        return
+
     try:
         import pandas as pd
         dfs = []
@@ -3352,13 +3356,13 @@ def _download_window_ranges(timerange: str, timeframe: str) -> list[str]:
         return [timerange]
     tf_seconds = _tf_to_seconds(timeframe)
     if tf_seconds <= 300:
-        window_days = 14
-    elif tf_seconds <= 3600:
         window_days = 30
-    elif tf_seconds <= 8 * 3600:
+    elif tf_seconds <= 3600:
         window_days = 90
-    else:
+    elif tf_seconds <= 8 * 3600:
         window_days = 180
+    else:
+        window_days = 365
     windows = []
     cursor = start_dt
     while cursor < end_dt:

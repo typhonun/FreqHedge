@@ -2,6 +2,7 @@
 import json
 import math
 import os
+import queue
 import subprocess
 import threading
 import time
@@ -15,6 +16,13 @@ BASE_DIR = Path(__file__).resolve().parents[2]
 FREQTRADE_DIR = BASE_DIR / "freqtrade"
 
 MAX_LOG_LINES = 20000
+
+# 子进程超时配置（秒）
+# 可通过环境变量覆盖：
+#   BACKTEST_JOB_STUCK_TIMEOUT - 无输出超时（默认 900s = 15min）
+#   BACKTEST_JOB_MAX_TIMEOUT   - 最大运行时间（默认 14400s = 4h）
+_STUCK_TIMEOUT = int(os.getenv("BACKTEST_JOB_STUCK_TIMEOUT", "900") or 900)
+_MAX_TIMEOUT = int(os.getenv("BACKTEST_JOB_MAX_TIMEOUT", "14400") or 14400)
 
 
 def _json_safe(value):
@@ -232,7 +240,44 @@ def run_job_async(job: BacktestJob, cmd: list, cwd: str, parse_result_fn):
             with job._lock:
                 job._proc = proc
 
-            for line in iter(proc.stdout.readline, ""):
+            # 使用队列 + 读取线程，避免 readline 阻塞导致无法检测超时
+            line_queue: queue.Queue = queue.Queue()
+
+            def _reader():
+                try:
+                    for line in iter(proc.stdout.readline, ""):
+                        line_queue.put(line)
+                    line_queue.put(None)  # EOF 标记
+                except Exception:
+                    line_queue.put(None)
+
+            reader_thread = threading.Thread(target=_reader, daemon=True)
+            reader_thread.start()
+
+            last_output_time = time.time()
+            timed_out = False
+            stuck_detected = False
+
+            while True:
+                try:
+                    line = line_queue.get(timeout=5)
+                except queue.Empty:
+                    # 每 5 秒检查一次超时/卡住
+                    now = time.time()
+                    if now - job.started_at > _MAX_TIMEOUT:
+                        timed_out = True
+                        job.append_log(f"\n[timeout] 任务运行超过最大时间 {_MAX_TIMEOUT}s，强制终止\n")
+                        break
+                    if now - last_output_time > _STUCK_TIMEOUT:
+                        stuck_detected = True
+                        job.append_log(f"\n[stuck] 已 {_STUCK_TIMEOUT}s 无输出，判定为卡住，强制终止\n")
+                        break
+                    continue
+
+                if line is None:
+                    break  # EOF
+
+                last_output_time = time.time()
                 stdout_buf.append(line)
                 job.append_log(line)
                 if len(stdout_buf) > 3000:
@@ -245,6 +290,29 @@ def run_job_async(job: BacktestJob, cmd: list, cwd: str, parse_result_fn):
 
                 job.elapsed = time.time() - job.started_at
                 job.log_tail = "".join(stdout_buf[-30:])
+
+            if timed_out or stuck_detected:
+                try:
+                    proc.terminate()
+                    proc.wait(timeout=10)
+                except Exception:
+                    try:
+                        proc.kill()
+                    except Exception:
+                        pass
+                with job._lock:
+                    job._proc = None
+
+                job.status = "failed"
+                job.stage = "超时" if timed_out else "卡住"
+                job.percent = 100
+                if timed_out:
+                    job.error = f"任务运行超过最大时间 {_MAX_TIMEOUT}s，已强制终止。"
+                else:
+                    job.error = f"已 {_STUCK_TIMEOUT}s 无输出，判定为卡住，已强制终止。"
+                job.finished_at = time.time()
+                job.elapsed = job.finished_at - job.started_at
+                return
 
             proc.wait()
             rc = proc.returncode
@@ -369,8 +437,48 @@ def run_pipeline_async(job: BacktestJob, pipeline_fn):
                 return {"success": False, "stdout": "", "error": str(exc)}
             with job._lock:
                 job._proc = proc
+
+            # 使用队列 + 读取线程，避免 readline 阻塞
+            line_queue: queue.Queue = queue.Queue()
+
+            def _reader():
+                try:
+                    for line in iter(proc.stdout.readline, ""):
+                        line_queue.put(line)
+                    line_queue.put(None)
+                except Exception:
+                    line_queue.put(None)
+
+            reader_thread = threading.Thread(target=_reader, daemon=True)
+            reader_thread.start()
+
             output = []
-            for line in iter(proc.stdout.readline, ""):
+            last_output_time = time.time()
+            timed_out = False
+            stuck_detected = False
+            cmd_start_time = time.time()
+
+            while True:
+                try:
+                    line = line_queue.get(timeout=5)
+                except queue.Empty:
+                    now = time.time()
+                    if now - job.started_at > _MAX_TIMEOUT:
+                        timed_out = True
+                        job.append_log(f"\n[timeout] 任务运行超过最大时间 {_MAX_TIMEOUT}s，强制终止\n")
+                        break
+                    if now - last_output_time > _STUCK_TIMEOUT:
+                        stuck_detected = True
+                        job.append_log(f"\n[stuck] 已 {_STUCK_TIMEOUT}s 无输出，判定为卡住，强制终止\n")
+                        break
+                    if job.status == "cancelled":
+                        break
+                    continue
+
+                if line is None:
+                    break
+
+                last_output_time = time.time()
                 output.append(line)
                 if len(output) > 1000:
                     output = output[-500:]
@@ -379,6 +487,30 @@ def run_pipeline_async(job: BacktestJob, pipeline_fn):
                 if job.status == "cancelled":
                     proc.terminate()
                     break
+
+            if timed_out or stuck_detected:
+                try:
+                    proc.terminate()
+                    proc.wait(timeout=10)
+                except Exception:
+                    try:
+                        proc.kill()
+                    except Exception:
+                        pass
+                with job._lock:
+                    job._proc = None
+                error_msg = (
+                    f"任务运行超过最大时间 {_MAX_TIMEOUT}s，已强制终止。"
+                    if timed_out
+                    else f"已 {_STUCK_TIMEOUT}s 无输出，判定为卡住，已强制终止。"
+                )
+                return {
+                    "success": False,
+                    "returncode": -1,
+                    "stdout": "".join(output),
+                    "error": error_msg,
+                }
+
             proc.wait()
             with job._lock:
                 job._proc = None
