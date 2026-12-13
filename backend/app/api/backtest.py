@@ -25,6 +25,7 @@ from app.services.backtest_job import (
     create_job,
     get_job,
     get_job_logs,
+    list_jobs,
     run_job_async,
     run_pipeline_async,
 )
@@ -253,6 +254,25 @@ def _check_local_data(pairs: list,
                 "candle_type": "funding_rate",
             })
 
+            mark_tf = MARK_PRICE_TIMEFRAME
+            local = _get_local_range(pair, mark_tf, data_dir, "mark")
+            tolerance = max(_tf_to_seconds(mark_tf), 3600)
+            covered = bool(
+                local is not None
+                and req_start >= local[0] - tolerance
+                and req_end <= local[1] + tolerance
+            )
+            if not covered:
+                all_covered = False
+                missing_ranges.add(timerange)
+            details.append({
+                "pair": pair,
+                "tf": mark_tf,
+                "local": local,
+                "covered": covered,
+                "candle_type": "mark",
+            })
+
     result = {
         "all_covered": all_covered,
         "details": details,
@@ -447,6 +467,7 @@ _backtest_market_cache: dict[tuple[str, str], tuple[float, dict]] = {}
 _backtest_exchange_data_cache: dict[tuple[str, str], tuple[float, dict, dict]] = {}
 FUNDING_RATE_TIMEFRAME = "1h"
 LEGACY_FUNDING_RATE_TIMEFRAME = "8h"
+MARK_PRICE_TIMEFRAME = "1h"
 
 
 def _backtest_row_budget() -> int:
@@ -2849,9 +2870,22 @@ def _append_overview(lines: list[str], parsed: dict, strategy: dict) -> None:
     drawdown_start = strategy.get("drawdown_start") or wallet.get("drawdown_start")
     drawdown_end = strategy.get("drawdown_end") or wallet.get("drawdown_end")
     drawdown_duration = strategy.get("drawdown_duration") or wallet.get("drawdown_duration")
+
+    strategy_trades = strategy.get("trades")
+    total_fees = 0.0
+    total_funding = 0.0
+    if isinstance(strategy_trades, list):
+        for t in strategy_trades:
+            if not isinstance(t, dict):
+                continue
+            total_fees += _trade_orders_fee_usdt(t)
+            total_funding += _safe_float(t.get("funding_fees"), 0.0)
+
     lines.extend(["", "【扩展指标（Freqtrade 原始结果）】", "-" * 72])
     extended_items = [
         ("总成交量", f"{_report_number(strategy.get('total_volume'), 2)} USDT"),
+        ("累计手续费", f"{_report_number(total_fees, 4)} USDT"),
+        ("累计资金费", f"{_report_number(total_funding, 6)} USDT"),
         ("多头交易数", _report_number(strategy.get("trade_count_long"), 0)),
         ("空头交易数", _report_number(strategy.get("trade_count_short"), 0)),
         ("平均每笔收益率", _report_ratio_as_percent(strategy.get("profit_mean"))),
@@ -2872,6 +2906,36 @@ def _append_overview(lines: list[str], parsed: dict, strategy: dict) -> None:
         ])
     for label, value in extended_items:
         lines.append(f"- {label}: {value}")
+
+
+def _trade_orders_fee_usdt(trade: dict) -> float:
+    """按订单明细累计手续费（USDT）。
+
+    freqtrade 回测中 order.cost = 数量 × 价格 × (1 + 费率)，
+    因此 单笔手续费 = cost - 数量 × safe_price；
+    cost 缺失时退回用 trade 级 fee_open/fee_close 费率估算。
+    """
+    orders = trade.get("orders")
+    if not isinstance(orders, list):
+        return 0.0
+    fee_open = _safe_float(trade.get("fee_open"), 0.0)
+    fee_close = _safe_float(trade.get("fee_close"), 0.0)
+    total = 0.0
+    for order in orders:
+        if not isinstance(order, dict):
+            continue
+        amount = _safe_float(order.get("amount"), 0.0)
+        price = _safe_float(order.get("safe_price"), 0.0)
+        if amount <= 0 or price <= 0:
+            continue
+        notional = amount * price
+        cost = _safe_float(order.get("cost"), 0.0)
+        fee = cost - notional if cost > 0 else None
+        if fee is None or fee < -1e-9:
+            rate = fee_open if order.get("ft_is_entry") else fee_close
+            fee = notional * rate
+        total += max(0.0, fee)
+    return total
 
 
 def _append_trade_details(lines: list[str], trades: list) -> None:
@@ -2921,13 +2985,13 @@ def _append_trade_details(lines: list[str], trades: list) -> None:
             f"最大保证金: {_report_number(trade.get('max_stake_amount'), 4)} USDT",
             f"开仓手续费率: {_report_ratio_as_percent(trade.get('fee_open'), 4)}",
             f"平仓手续费率: {_report_ratio_as_percent(trade.get('fee_close'), 4)}",
+            f"手续费合计: {_report_number(_trade_orders_fee_usdt(trade), 6)} USDT",
             f"资金费: {_report_number(trade.get('funding_fees'), 6)} USDT",
             f"收益率: {_report_ratio_as_percent(trade.get('profit_ratio'), 4)}",
             f"绝对收益: {_report_number(trade.get('profit_abs'), 4)} USDT",
             f"初始止损(绝对值/比例): {_report_number(trade.get('initial_stop_loss_abs'), 6)} / {_report_number(trade.get('initial_stop_loss_ratio'), 4)}",
             f"止损(绝对值/比例): {_report_number(trade.get('stop_loss_abs'), 6)} / {_report_number(trade.get('stop_loss_ratio'), 4)}",
             f"最低/最高价: {_report_price(trade.get('min_rate'))} / {_report_price(trade.get('max_rate'))}",
-            f"星期(0=周一): {_report_number(trade.get('weekday'), 0)}",
         ])
 
         extra_trade = {
@@ -3255,6 +3319,9 @@ def _make_download_tasks(
     if include_funding:
         funding_tf = funding_timeframe or FUNDING_RATE_TIMEFRAME
         specs.extend((pair, funding_tf, "funding_rate") for pair in pairs)
+        # freqtrade 回测计算资金费需要 mark 价格与 funding_rate 按 date 内连接，
+        # 缺 mark 数据会导致 funding_fees 恒为 0。
+        specs.extend((pair, MARK_PRICE_TIMEFRAME, "mark") for pair in pairs)
     for pair, timeframe, candle_type in specs:
         local = _get_local_range(pair, timeframe, data_dir, candle_type)
         tolerance = max(_tf_to_seconds(timeframe), 3600)
@@ -3486,6 +3553,18 @@ async def download_data_start(bot_id: int, req: DownloadDataRequest):
     bot = BotManager.get(bot_id)
     if not bot:
         raise HTTPException(404, "bot not found")
+
+    # 防止同一 bot 并发多个下载任务
+    existing_downloads = [
+        j for j in list_jobs(bot_id=bot_id)
+        if j["kind"] == "download" and j["status"] in ("pending", "running")
+    ]
+    if existing_downloads:
+        raise HTTPException(
+            409,
+            f"该机器人已有下载任务正在运行（job_id: {existing_downloads[0]['job_id']}），请等待完成或先取消。"
+        )
+
     side = _resolve_backtest_side(bot, req.side)
     _require_historic_market_cap_support(bot, side)
     hedge_plan = _hedge_backtest_plan(bot, bot_id)
@@ -3760,6 +3839,7 @@ async def download_data_start(bot_id: int, req: DownloadDataRequest):
         download_timerange,
         exchange_name=exchange_name,
         trading_mode=trading_mode,
+        include_funding=trading_mode == "futures",
     )
     if local_check["all_covered"]:
         job = create_job(bot_id, kind="download")
@@ -3796,7 +3876,11 @@ async def download_data_start(bot_id: int, req: DownloadDataRequest):
             )
         )
     download_tasks = _make_download_tasks(
-        pairs, tf_list, data_dir, download_timerange
+        pairs,
+        tf_list,
+        data_dir,
+        download_timerange,
+        include_funding=trading_mode == "futures",
     )
     job.set_progress(
         "下载交易对 K 线数据",
@@ -3877,6 +3961,21 @@ async def download_data_cancel(bot_id: int, job_id: str):
         raise HTTPException(400, "job / bot 不匹配")
     job.cancel()
     return {"success": True, "job_id": job_id, "status": job.status}
+
+
+@router.get("/{bot_id}/jobs")
+async def list_bot_jobs(bot_id: int):
+    """查询某 bot 当前所有任务（含运行中和最近 30 分钟内完成的）。"""
+    jobs = list_jobs(bot_id=bot_id)
+    now = time.time()
+    active = [
+        j for j in jobs
+        if j["status"] in ("pending", "running")
+        or (j.get("finished_at") and now - j["finished_at"] < 1800)
+    ]
+    # 按开始时间倒序，最新的在前
+    active.sort(key=lambda j: j.get("started_at", 0), reverse=True)
+    return {"jobs": active}
 
 
 def _get_exchange_account(bot: dict) -> dict:
@@ -4513,6 +4612,18 @@ async def start_backtest(bot_id: int, req: BacktestRequest):
     bot = BotManager.get(bot_id)
     if not bot:
         raise HTTPException(404, "bot not found")
+
+    # 防止同一 bot 并发多个回测任务
+    existing_backtests = [
+        j for j in list_jobs(bot_id=bot_id)
+        if j["kind"] == "backtest" and j["status"] in ("pending", "running")
+    ]
+    if existing_backtests:
+        raise HTTPException(
+            409,
+            f"该机器人已有回测任务正在运行（job_id: {existing_backtests[0]['job_id']}），请等待完成或先取消。"
+        )
+
     timerange = req.timerange or _default_timerange()
     if req.hedge_legs:
         return _start_temp_hedge_backtest(bot_id, req, req.hedge_legs, timerange)

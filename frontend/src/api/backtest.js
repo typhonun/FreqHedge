@@ -90,3 +90,9 @@ export async function cancelDownload(botId, jobId) {
   )
   return data
 }
+
+/** ★ 查询某 bot 当前所有任务（含运行中和最近完成的） */
+export async function listBotJobs(botId) {
+  const { data } = await axios.get(`${API}/bots/${botId}/jobs`)
+  return data
+}

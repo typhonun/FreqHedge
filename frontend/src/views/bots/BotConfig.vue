@@ -701,6 +701,7 @@
             v-if="!backtesting && backtestLogsVisible"
             ref="backtestLogPanel"
             class="bt-log-view"
+            @scroll="handleBacktestLogScroll"
           >{{ backtestLogText }}</pre>
 
           <div v-if="downloading" class="bt-progress">
@@ -750,6 +751,7 @@
               v-if="downloadLogsVisible"
               ref="downloadLogPanel"
               class="bt-log-view"
+              @scroll="handleDownloadLogScroll"
             >{{ downloadLogText }}</pre>
           </div>
 
@@ -797,6 +799,7 @@
               v-if="backtestLogsVisible"
               ref="backtestLogPanel"
               class="bt-log-view"
+              @scroll="handleBacktestLogScroll"
             >{{ backtestLogText }}</pre>
           </div>
 
@@ -1209,7 +1212,8 @@ import {
   getDownloadProgress,
   getJobLogs,
   cancelDownload,
-  downloadData
+  downloadData,
+  listBotJobs
 } from '@/api/backtest.js'
 import GridScannerDialog from './GridScannerDialog.vue'
 import HedgeScannerDialog from './HedgeScannerDialog.vue'
@@ -1942,6 +1946,10 @@ let downloadPollToken = 0
 let downloadPollAbort = null
 const DOWNLOAD_POLL_INTERVAL = 1200
 const DOWNLOAD_POLL_MAX_INTERVAL = 8000
+// 用户最后一次手动滚动日志的时间戳（毫秒），用于控制自动滚动
+let lastDownloadLogUserScroll = 0
+let lastBacktestLogUserScroll = 0
+const LOG_AUTO_SCROLL_DELAY = 10000 // 10 秒无用户滚动才自动滚到底部
 
 const backtestLogsVisible = ref(false)
 const backtestLogText = ref('')
@@ -1964,14 +1972,21 @@ const fetchJobLogs = async (id, jobId, kind) => {
       downloadLogText.value += data.lines || ''
       await nextTick()
       if (downloadLogPanel.value) {
-        downloadLogPanel.value.scrollTop = downloadLogPanel.value.scrollHeight
+        // 仅当用户 10 秒内没有手动滚动时才自动滚到底部
+        const now = Date.now()
+        if (now - lastDownloadLogUserScroll > LOG_AUTO_SCROLL_DELAY) {
+          downloadLogPanel.value.scrollTop = downloadLogPanel.value.scrollHeight
+        }
       }
     } else {
       backtestLogCursor.value = data.cursor
       backtestLogText.value += data.lines || ''
       await nextTick()
       if (backtestLogPanel.value) {
-        backtestLogPanel.value.scrollTop = backtestLogPanel.value.scrollHeight
+        const now = Date.now()
+        if (now - lastBacktestLogUserScroll > LOG_AUTO_SCROLL_DELAY) {
+          backtestLogPanel.value.scrollTop = backtestLogPanel.value.scrollHeight
+        }
       }
     }
   } finally {
@@ -1980,11 +1995,20 @@ const fetchJobLogs = async (id, jobId, kind) => {
   }
 }
 
+// 日志面板滚动事件：记录用户最后一次手动滚动时间
+const handleDownloadLogScroll = () => {
+  lastDownloadLogUserScroll = Date.now()
+}
+const handleBacktestLogScroll = () => {
+  lastBacktestLogUserScroll = Date.now()
+}
+
 const toggleDownloadLogs = async () => {
   downloadLogsVisible.value = !downloadLogsVisible.value
   if (downloadLogsVisible.value && botId.value && downloadJobId.value) {
     downloadLogCursor.value = 0
     downloadLogText.value = ''
+    lastDownloadLogUserScroll = 0 // 重置滚动时间，首次加载自动滚到底部
     try {
       await fetchJobLogs(botId.value, downloadJobId.value, 'download')
     } catch (e) {
@@ -1999,6 +2023,7 @@ const toggleBacktestLogs = async () => {
   if (backtestLogsVisible.value && botId.value && backtestJobId.value) {
     backtestLogCursor.value = 0
     backtestLogText.value = ''
+    lastBacktestLogUserScroll = 0 // 重置滚动时间，首次加载自动滚到底部
     try {
       await fetchJobLogs(botId.value, backtestJobId.value, 'backtest')
     } catch (e) {
@@ -2063,6 +2088,7 @@ const startDownloadPolling = (id, jobId) => {
       if (downloadFinished) {
         clearDownloadTimers()
         downloading.value = false
+        clearJobId('download', id)
 
         if (data.status === 'success') {
           downloadPercent.value = 100
@@ -2105,6 +2131,17 @@ const startDownloadPolling = (id, jobId) => {
     } catch (e) {
       if (token !== downloadPollToken || axios.isCancel(e)) return
       console.error('[download polling] failed', e)
+
+      // 任务不存在（后端重启或 job 已过期），停止轮询并清理状态
+      if (e?.response?.status === 404) {
+        clearDownloadTimers()
+        downloading.value = false
+        clearJobId('download', id)
+        downloadJobId.value = null
+        ElMessage.warning('下载任务不存在或已丢失（后端可能已重启），请重新发起下载')
+        return
+      }
+
       delay = Math.min(Math.round(delay * 1.5), DOWNLOAD_POLL_MAX_INTERVAL)
     } finally {
       if (downloadPollAbort === controller) downloadPollAbort = null
@@ -2115,6 +2152,115 @@ const startDownloadPolling = (id, jobId) => {
   }
 
   downloadPollTimer = setTimeout(poll, 0)
+}
+
+/* ══════════════════════════════════════════════════════════════════
+ * 7.5 任务恢复（页面刷新后恢复运行中的下载/回测）
+ * ══════════════════════════════════════════════════════════════════ */
+const JOB_STORAGE_PREFIX = 'freqhedge_job_'
+
+function saveJobId(kind, id, jobId) {
+  if (!id || !jobId) return
+  try {
+    sessionStorage.setItem(`${JOB_STORAGE_PREFIX}${kind}_${id}`, jobId)
+  } catch (e) {
+    console.warn('[job storage] save failed', e)
+  }
+}
+
+function loadJobId(kind, id) {
+  if (!id) return null
+  try {
+    return sessionStorage.getItem(`${JOB_STORAGE_PREFIX}${kind}_${id}`)
+  } catch (e) {
+    return null
+  }
+}
+
+function clearJobId(kind, id) {
+  if (!id) return
+  try {
+    sessionStorage.removeItem(`${JOB_STORAGE_PREFIX}${kind}_${id}`)
+  } catch (e) {
+    // ignore
+  }
+}
+
+/**
+ * 页面加载或切换 bot 时，查询后端是否有正在运行的任务并恢复轮询。
+ * 优先使用 API 查询，sessionStorage 仅作兜底。
+ */
+const restoreActiveJobs = async () => {
+  const id = botId.value
+  if (!id) return
+
+  let apiOk = false
+  try {
+    const result = await listBotJobs(id)
+    apiOk = true
+    const jobs = result?.jobs || []
+    let foundDownload = false
+    let foundBacktest = false
+
+    for (const job of jobs) {
+      if (job.status !== 'running' && job.status !== 'pending') continue
+
+      if (job.kind === 'download') {
+        foundDownload = true
+        if (!(downloading.value && downloadJobId.value === job.job_id)) {
+          downloadJobId.value = job.job_id
+          downloading.value = true
+          downloadStage.value = job.stage || ''
+          downloadPercent.value = job.percent || 0
+          downloadProgressCurrent.value = job.progress_current || 0
+          downloadProgressTotal.value = job.progress_total || 0
+          saveJobId('download', id, job.job_id)
+          startDownloadPolling(id, job.job_id)
+          console.log('[restore] 恢复下载任务', job.job_id)
+        }
+      } else if (job.kind === 'backtest') {
+        foundBacktest = true
+        if (!(backtesting.value && backtestJobId.value === job.job_id)) {
+          backtestJobId.value = job.job_id
+          backtesting.value = true
+          backtestStage.value = job.stage || ''
+          backtestPercent.value = job.percent || 0
+          saveJobId('backtest', id, job.job_id)
+          startPolling(id, job.job_id)
+          console.log('[restore] 恢复回测任务', job.job_id)
+        }
+      }
+    }
+
+    // API 成功但没有运行中任务：清理 sessionStorage 兜底
+    if (!foundDownload) {
+      clearJobId('download', id)
+      if (!downloading.value) downloadJobId.value = null
+    }
+    if (!foundBacktest) {
+      clearJobId('backtest', id)
+      if (!backtesting.value) backtestJobId.value = null
+    }
+  } catch (e) {
+    console.warn('[restore jobs] API 查询失败，尝试 sessionStorage 兜底', e)
+    // API 不可用时，用 sessionStorage 中的 job_id 兜底恢复
+    if (!apiOk) {
+      const savedDownloadJobId = loadJobId('download', id)
+      if (savedDownloadJobId && !downloading.value) {
+        downloadJobId.value = savedDownloadJobId
+        downloading.value = true
+        startDownloadPolling(id, savedDownloadJobId)
+        console.log('[restore] sessionStorage 恢复下载任务', savedDownloadJobId)
+      }
+      const savedBacktestJobId = loadJobId('backtest', id)
+      if (savedBacktestJobId && !backtesting.value) {
+        backtestJobId.value = savedBacktestJobId
+        backtesting.value = true
+        startPolling(id, savedBacktestJobId)
+        console.log('[restore] sessionStorage 恢复回测任务', savedBacktestJobId)
+      }
+    }
+  }
 }
 
 const loaded = ref(false)
@@ -3338,6 +3484,7 @@ const startPolling = (id, jobId) => {
       if (backtestFinished) {
         clearBacktestTimers()
         backtesting.value = false
+        clearJobId('backtest', id)
 
         if (configDirtyDuringBacktest.value) {
           configDirtyDuringBacktest.value = false
@@ -3396,6 +3543,8 @@ const startPolling = (id, jobId) => {
       if (e?.response?.status === 404) {
         clearBacktestTimers()
         backtesting.value = false
+        clearJobId('backtest', id)
+        backtestJobId.value = null
         backtestErrorStage.value = '查询回测进度失败'
         backtestError.value = (
           '回测任务不存在或已丢失（后端可能已重启）。请重新发起回测。'
@@ -3569,6 +3718,7 @@ const handleBacktest = async () => {
       throw new Error('后端未返回 job_id，回测任务未启动')
     }
     backtestJobId.value = data.job_id
+    saveJobId('backtest', botId.value, data.job_id)
     backtestExcludedPairs.value = data.excluded_pairs || []
     if (data.hedge) {
       const hedge = data.hedge
@@ -3719,6 +3869,7 @@ const handleDownloadData = async () => {
     }
 
     downloadJobId.value = data.job_id
+    saveJobId('download', botId.value, data.job_id)
     startDownloadPolling(botId.value, data.job_id)
   } catch (e) {
     downloading.value = false
@@ -3921,6 +4072,32 @@ onBeforeRouteLeave(async (to, from) => {
 /* ══════════════════════════════════════════════════════════════════
  * 18. 生命周期
  * ══════════════════════════════════════════════════════════════════ */
+// 切换 bot 时：停止旧 bot 的轮询并清理状态，然后恢复新 bot 的运行中任务
+watch(botId, (newId, oldId) => {
+  if (newId === oldId) return
+  clearDownloadTimers()
+  clearBacktestTimers()
+  downloading.value = false
+  backtesting.value = false
+  downloadJobId.value = null
+  backtestJobId.value = null
+  downloadStage.value = ''
+  downloadPercent.value = 0
+  downloadProgressCurrent.value = 0
+  downloadProgressTotal.value = 0
+  downloadLogText.value = ''
+  downloadLogCursor.value = 0
+  downloadLogsVisible.value = false
+  backtestStage.value = ''
+  backtestPercent.value = 0
+  backtestLogText.value = ''
+  backtestLogCursor.value = 0
+  backtestLogsVisible.value = false
+  backtestError.value = ''
+  backtestErrorStage.value = ''
+  if (newId) restoreActiveJobs()
+})
+
 onMounted(async () => {
   reloadExchangeAccounts()
   if (!isEdit.value && !isCopy.value) {
@@ -3940,6 +4117,9 @@ onMounted(async () => {
 
   // ★ 核心修复 3：等一切准备就绪了，再打开 watch 的触发开关
   isInitialLoaded.value = true
+
+  // 页面加载完成后恢复运行中的下载/回测任务（刷新页面不丢失）
+  restoreActiveJobs()
 })
 
 onUnmounted(() => {
