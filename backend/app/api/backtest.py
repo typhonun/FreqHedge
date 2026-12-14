@@ -1848,10 +1848,20 @@ def _merge_hedge_results(long_result: dict, short_result: dict, meta: dict) -> d
         long_summary.get("backtest_start") or short_summary.get("backtest_start"),
         long_summary.get("backtest_end") or short_summary.get("backtest_end"),
     )
-    # For hedge merged results, both sharpe/sortino are realized-only (no combined mtm curve).
-    # TODO: merge wallet feathers from both legs to compute mtm sharpe/sortino.
     sharpe_realized = combined_sharpe
     sortino_realized = combined_sortino
+
+    # Merge wallet equity curves from both legs to compute MTM Sharpe/Sortino
+    long_equity = long_result.get("equity_curve", [])
+    short_equity = short_result.get("equity_curve", [])
+    if long_equity and short_equity:
+        merged_equity = _merge_wallet_equity_curves(long_equity, short_equity)
+        if merged_equity and starting > 0:
+            sharpe_mtm, sortino_mtm = _equity_curve_ratios(merged_equity, starting)
+            if sharpe_mtm is not None:
+                sharpe_realized = sharpe_mtm
+            if sortino_mtm is not None:
+                sortino_realized = sortino_mtm
 
     summary = {
         "backtest_start": long_summary.get("backtest_start") or short_summary.get("backtest_start"),
@@ -1884,6 +1894,8 @@ def _merge_hedge_results(long_result: dict, short_result: dict, meta: dict) -> d
         ),
         "sharpe_realized": sharpe_realized,
         "sortino_realized": sortino_realized,
+        "sharpe_mtm": sharpe_realized,  # MTM Sharpe from merged equity curve
+        "sortino_mtm": sortino_realized,  # MTM Sortino from merged equity curve
         "cagr": round(combined_cagr, 2),
         "max_drawdown": round(combined_max_dd * 100.0, 2),
         "calmar": round(
@@ -2211,6 +2223,15 @@ def _run_freqtrade_backtest(config_path: Path, strategy: str,
         if raw_json is not None:
             result = _parse_summary(raw_json)
             result["equity_curve"] = _read_wallet_equity_curve(result_file)
+            # Compute MTM Sharpe/Sortino from equity curve
+            equity_curve = result.get("equity_curve", [])
+            starting_balance = _safe_float(result.get("summary", {}).get("starting_balance"), 0.0)
+            if equity_curve and starting_balance > 0:
+                sharpe_mtm, sortino_mtm = _equity_curve_ratios(equity_curve, starting_balance)
+                if sharpe_mtm is not None:
+                    result.setdefault("summary", {})["sharpe_mtm"] = round(sharpe_mtm, 2)
+                if sortino_mtm is not None:
+                    result.setdefault("summary", {})["sortino_mtm"] = round(sortino_mtm, 2)
             return result
 
     print("[backtest] JSON 未找到或读取失败，改用 stdout 解析")
@@ -2376,6 +2397,111 @@ def _daily_trade_ratios(trades: list, starting_balance: float,
     sharpe = (mean / std * math.sqrt(365)) if std > 0 else 0.0
     sortino = (mean / down_dev * math.sqrt(365)) if down_dev > 0 else 0.0
     return float(sharpe), float(sortino)
+
+
+def _equity_curve_ratios(equity_curve: list, starting_balance: float) -> tuple[float | None, float | None]:
+    """Compute MTM (mark-to-market) Sharpe/Sortino from wallet equity curve.
+
+    The equity curve comes from wallet snapshots (feather files) which include
+    unrealized P&L, providing a true MTM view of portfolio performance.
+
+    Args:
+        equity_curve: List of {time: ms_epoch, balance: float} points
+        starting_balance: Initial balance for return calculation
+
+    Returns:
+        (sharpe, sortino) tuple, or (None, None) if insufficient data
+    """
+    if not isinstance(equity_curve, list) or not equity_curve or starting_balance <= 0:
+        return None, None
+
+    # Sort by time and extract balances
+    sorted_curve = sorted(equity_curve, key=lambda x: _safe_float(x.get("time", 0), 0))
+    if len(sorted_curve) < 2:
+        return None, None
+
+    # Calculate daily returns from equity curve
+    # Group by day to get one return per day
+    daily_values: dict = {}
+    for point in sorted_curve:
+        ts_ms = _safe_float(point.get("time", 0), 0)
+        if ts_ms <= 0:
+            continue
+        balance = _safe_float(point.get("balance", 0), 0)
+        if balance <= 0:
+            continue
+        # Convert ms timestamp to date
+        try:
+            day = datetime.fromtimestamp(ts_ms / 1000, tz=timezone.utc).date()
+        except (TypeError, ValueError):
+            continue
+        # Use the last balance value for each day
+        daily_values[day] = balance
+
+    if len(daily_values) < 2:
+        return None, None
+
+    # Sort days and calculate returns
+    sorted_days = sorted(daily_values.keys())
+    returns = []
+    prev_balance = starting_balance
+    for day in sorted_days:
+        balance = daily_values[day]
+        if prev_balance > 0:
+            ret = (balance - prev_balance) / prev_balance
+            returns.append(ret)
+        prev_balance = balance
+
+    if len(returns) < 2:
+        return None, None
+
+    # Calculate Sharpe and Sortino
+    mean = sum(returns) / len(returns)
+    variance = sum((r - mean) ** 2 for r in returns) / len(returns)
+    std = math.sqrt(variance)
+    downside = [r for r in returns if r < 0]
+    down_dev = (
+        math.sqrt(sum(r * r for r in downside) / len(returns)) if downside else 0.0
+    )
+    sharpe = (mean / std * math.sqrt(365)) if std > 0 else 0.0
+    sortino = (mean / down_dev * math.sqrt(365)) if down_dev > 0 else 0.0
+    return float(sharpe), float(sortino)
+
+
+def _merge_wallet_equity_curves(long_curve: list, short_curve: list) -> list:
+    """Merge wallet equity curves from long and short legs for hedge mode.
+
+    Args:
+        long_curve: Equity curve from long leg [{time, balance}]
+        short_curve: Equity curve from short leg [{time, balance}]
+
+    Returns:
+        Merged equity curve [{time, balance}] with combined balances
+    """
+    if not isinstance(long_curve, list):
+        long_curve = []
+    if not isinstance(short_curve, list):
+        short_curve = []
+
+    # Create a dict to merge balances by timestamp
+    merged: dict = {}
+
+    for point in long_curve:
+        ts = _safe_float(point.get("time", 0), 0)
+        if ts > 0:
+            merged[ts] = merged.get(ts, 0.0) + _safe_float(point.get("balance", 0), 0)
+
+    for point in short_curve:
+        ts = _safe_float(point.get("time", 0), 0)
+        if ts > 0:
+            merged[ts] = merged.get(ts, 0.0) + _safe_float(point.get("balance", 0), 0)
+
+    # Convert back to list and sort by time
+    result = [
+        {"time": ts, "balance": round(balance, 4)}
+        for ts, balance in sorted(merged.items())
+    ]
+    return result
 
 
 def _parse_summary(data: dict) -> dict:
@@ -4195,6 +4321,15 @@ def _make_parse_fn(started_at: float, config: dict | None = None):
                 try:
                     result = _parse_summary(raw_json)
                     result["equity_curve"] = _read_wallet_equity_curve(result_file)
+                    # Compute MTM Sharpe/Sortino from equity curve
+                    equity_curve = result.get("equity_curve", [])
+                    starting_balance = _safe_float(result.get("summary", {}).get("starting_balance"), 0.0)
+                    if equity_curve and starting_balance > 0:
+                        sharpe_mtm, sortino_mtm = _equity_curve_ratios(equity_curve, starting_balance)
+                        if sharpe_mtm is not None:
+                            result.setdefault("summary", {})["sharpe_mtm"] = round(sharpe_mtm, 2)
+                        if sortino_mtm is not None:
+                            result.setdefault("summary", {})["sortino_mtm"] = round(sortino_mtm, 2)
                 except Exception as e:
                     print(f"[backtest] json parse failed: {e}")
 
@@ -4422,6 +4557,17 @@ def _finish_hedge_joint_result(
     result = dict(combined)
     result["hedge"] = merge_meta
     result.setdefault("config", {})["hedge"] = mode_label
+
+    # Compute MTM Sharpe/Sortino from equity curve (wallet snapshots)
+    equity_curve = result.get("equity_curve", [])
+    starting_balance = _safe_float(combined.get("summary", {}).get("starting_balance"), 0.0)
+    if equity_curve and starting_balance > 0:
+        sharpe_mtm, sortino_mtm = _equity_curve_ratios(equity_curve, starting_balance)
+        if sharpe_mtm is not None:
+            result.setdefault("summary", {})["sharpe_mtm"] = round(sharpe_mtm, 2)
+        if sortino_mtm is not None:
+            result.setdefault("summary", {})["sortino_mtm"] = round(sortino_mtm, 2)
+
     return {"success": True, **result}
 
 
