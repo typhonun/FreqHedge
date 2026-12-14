@@ -31,8 +31,22 @@
         </div>
       </div>
 
-      <!-- 绝对价格输入框，多因子模式下隐藏 -->
-      <div class="form-row" v-if="!isScanner">
+      <!-- 自适应区间配置（所有模式都可用） -->
+      <div class="adaptive-range-box">
+        <div class="form-row">
+          <el-form-item label="自适应区间" class="form-item-full" label-width="110px">
+            <div class="input-with-icon">
+              <el-switch v-model="config.grid.adaptive_range_enable" />
+              <el-tooltip placement="top" effect="dark" content="根据持仓交易对的波动率（ATR）自动调整网格区间：波动大时区间变宽，波动小时区间变窄">
+                <el-icon class="section-label__info"><InfoFilled /></el-icon>
+              </el-tooltip>
+            </div>
+          </el-form-item>
+        </div>
+      </div>
+
+      <!-- 绝对价格输入框，启用自适应区间或多因子模式下隐藏 -->
+      <div class="form-row" v-if="!isScanner && !config.grid.adaptive_range_enable">
         <el-form-item label="网格下限价" class="form-item-half">
           <el-input-number v-model="config.grid.lower_price" :min="0" :step="100" controls-position="right" class="num-input" :precision="priceInputPrecision" />
         </el-form-item>
@@ -599,6 +613,14 @@ watch(
       grid.trend_filter = {
         enabled: false,
       }
+    }
+    // 初始化自适应区间默认值
+    if (grid && grid.adaptive_range_enable) {
+      if (grid.adaptive_range_min_pct === undefined) grid.adaptive_range_min_pct = 0.02
+      if (grid.adaptive_range_max_pct === undefined) grid.adaptive_range_max_pct = 0.30
+      if (grid.adaptive_range_multiplier === undefined) grid.adaptive_range_multiplier = 1.0
+      if (grid.adaptive_range_smooth === undefined) grid.adaptive_range_smooth = true
+      if (grid.adaptive_range_smooth_factor === undefined) grid.adaptive_range_smooth_factor = 0.7
     }
   },
   { immediate: true, deep: true }
@@ -1311,6 +1333,13 @@ watch(
     if (g.add_size_decay_factor === undefined) g.add_size_decay_factor = 0.9
     // 加仓冷却兜底（老配置无此字段）
     if (g.add_cooldown_minutes === undefined) g.add_cooldown_minutes = 10
+    // 自适应区间兜底（老配置无此字段）
+    if (g.adaptive_range_enable === undefined) g.adaptive_range_enable = false
+    if (g.adaptive_range_min_pct === undefined) g.adaptive_range_min_pct = 0.02
+    if (g.adaptive_range_max_pct === undefined) g.adaptive_range_max_pct = 0.30
+    if (g.adaptive_range_multiplier === undefined) g.adaptive_range_multiplier = 1.0
+    if (g.adaptive_range_smooth === undefined) g.adaptive_range_smooth = true
+    if (g.adaptive_range_smooth_factor === undefined) g.adaptive_range_smooth_factor = 0.7
   },
   { immediate: true }
 )
@@ -1425,6 +1454,15 @@ const pairTpHintText = computed(() => {
   color: var(--el-text-color-placeholder);
   font-variant-numeric: tabular-nums;
   margin-left: 8px;
+}
+
+/* 自适应区间配置框 */
+.adaptive-range-box {
+  margin-top: 12px;
+  padding: 12px;
+  background-color: var(--el-fill-color-light);
+  border-radius: 6px;
+  border: 1px solid var(--el-border-color-lighter);
 }
 
 /* ★ 统一的行内图标布局 */

@@ -2482,6 +2482,7 @@ const buildPayload = () => {
     if (strategyConfig.grid.total_margin_limit_enable) {
       strategyConfig.grid.total_margin_limit_enable = false
     }
+    // ★ 手动模式不禁用自适应区间，用户可自由选择
   }
 
   if (pairSelectMode.value === 'hedge' && strategyConfig.grid) {

@@ -74,6 +74,9 @@ class GridBotBase(DcaTpBotBase):
         self._trend_filter_4h_cache = {}  # {pair: {'bucket': int, 'atr'/'ret_6b'/'ret_6b_zscore': float}}
         self._trend_filter_4h_frame_cache = {}  # {pair: {'bucket': int, 'frame': DataFrame}}
 
+        # 自适应区间状态
+        self._adaptive_range_cache = {}  # {pair: {'bucket': int, 'lower': float, 'upper': float}}
+
     def bot_start(self, **kwargs) -> None:
         ft_cfg = self.config or {}
         dry_run_wallet = ft_cfg.get("dry_run_wallet", 0)
@@ -510,7 +513,161 @@ class GridBotBase(DcaTpBotBase):
         # 边界无效时尝试向后端请求计算（smart_range_mode 模式）
         if not (lower > 0 and upper > lower):
             self._maybe_fetch_grid_bounds()
+
+        # ★ 自适应区间：实盘模式下，启用时覆盖原有区间
+        if not self._is_backtesting() and self._is_adaptive_range_enabled() and pair:
+            adaptive_bounds = self._calculate_adaptive_range(pair)
+            if adaptive_bounds and adaptive_bounds[0] > 0 and adaptive_bounds[1] > adaptive_bounds[0]:
+                logger.info(
+                    f"{GRID_TAG} 自适应区间生效 | pair={pair} | "
+                    f"原区间=[{lower:.4f}, {upper:.4f}] | "
+                    f"新区间=[{adaptive_bounds[0]:.4f}, {adaptive_bounds[1]:.4f}]"
+                )
+                return adaptive_bounds
+
         return lower, upper
+
+    # ============================================================
+    # 自适应区间功能（基于波动率动态调整网格区间）
+    # ============================================================
+
+    def _is_adaptive_range_enabled(self) -> bool:
+        """检查是否启用自适应区间"""
+        g = self._grid_cfg()
+        return bool(g.get("adaptive_range_enable", False))
+
+    def _adaptive_range_min_pct(self) -> float:
+        """最小区间宽度（相对于价格的百分比）"""
+        g = self._grid_cfg()
+        try:
+            return float(g.get("adaptive_range_min_pct", 0.02) or 0.02)
+        except (TypeError, ValueError):
+            return 0.02
+
+    def _adaptive_range_max_pct(self) -> float:
+        """最大区间宽度（相对于价格的百分比）"""
+        g = self._grid_cfg()
+        try:
+            return float(g.get("adaptive_range_max_pct", 0.30) or 0.30)
+        except (TypeError, ValueError):
+            return 0.30
+
+    def _adaptive_range_multiplier(self) -> float:
+        """区间宽度倍数调整"""
+        g = self._grid_cfg()
+        try:
+            return float(g.get("adaptive_range_multiplier", 1.0) or 1.0)
+        except (TypeError, ValueError):
+            return 1.0
+
+    def _adaptive_range_smooth(self) -> bool:
+        """是否启用平滑处理"""
+        g = self._grid_cfg()
+        return bool(g.get("adaptive_range_smooth", True))
+
+    def _adaptive_range_smooth_factor(self) -> float:
+        """平滑系数（0-1，越大越平滑）"""
+        g = self._grid_cfg()
+        try:
+            return float(g.get("adaptive_range_smooth_factor", 0.7) or 0.7)
+        except (TypeError, ValueError):
+            return 0.7
+
+    def _adaptive_range_bucket(self, current_time=None) -> int:
+        """缓存桶：与趋势过滤保持一致"""
+        return self._trend_cache_bucket(current_time)
+
+    def _calculate_adaptive_range(self, pair, current_time=None) -> tuple[float, float] | None:
+        """计算自适应区间（基于ATR百分比）"""
+        if not self._is_adaptive_range_enabled():
+            return None
+
+        try:
+            # 1. 获取当前价格
+            current_price = self._get_current_price(pair)
+            if current_price <= 0:
+                return None
+
+            # 2. 获取4h ATR百分比（复用趋势过滤的缓存）
+            atr_pct = self._get_4h_atr(pair, current_time)
+            if atr_pct <= 0:
+                return None
+
+            # 3. 计算区间宽度
+            # ATR%代表单根K线的波动，区间需要覆盖多个周期
+            # 假设区间宽度 = ATR% * multiplier * time_factor
+            # time_factor根据时间周期调整，这里简化为固定值
+            time_factor = 24.0  # 24小时周期
+            range_width_pct = atr_pct * self._adaptive_range_multiplier() * time_factor / 100.0
+
+            # 4. 应用上下限约束
+            min_pct = self._adaptive_range_min_pct()
+            max_pct = self._adaptive_range_max_pct()
+            range_width_pct = max(min_pct, min(max_pct, range_width_pct))
+
+            # 5. 计算区间
+            half_width = range_width_pct / 2.0
+            lower = current_price * (1.0 - half_width)
+            upper = current_price * (1.0 + half_width)
+
+            # 6. 平滑处理
+            if self._adaptive_range_smooth():
+                lower, upper = self._smooth_adaptive_range(pair, lower, upper, current_time)
+
+            return lower, upper
+
+        except Exception as e:
+            logger.warning(f"{GRID_TAG} 自适应区间计算失败 | pair={pair} | error={e}")
+            return None
+
+    def _smooth_adaptive_range(self, pair, new_lower, new_upper, current_time=None) -> tuple[float, float]:
+        """平滑区间调整，避免剧烈波动"""
+        bucket = self._adaptive_range_bucket(current_time)
+        cache = self._adaptive_range_cache.get(pair, {})
+
+        # 检查缓存是否有效
+        if bucket >= 0 and cache.get("bucket") == bucket:
+            old_lower = cache.get("lower", 0.0)
+            old_upper = cache.get("upper", 0.0)
+        else:
+            old_lower = 0.0
+            old_upper = 0.0
+
+        if old_lower <= 0 or old_upper <= 0:
+            # 首次计算或缓存失效，无需平滑
+            self._adaptive_range_cache[pair] = {
+                "bucket": bucket,
+                "lower": new_lower,
+                "upper": new_upper,
+            }
+            return new_lower, new_upper
+
+        # 平滑系数
+        smooth_factor = self._adaptive_range_smooth_factor()
+
+        # 指数移动平均
+        smoothed_lower = old_lower * smooth_factor + new_lower * (1.0 - smooth_factor)
+        smoothed_upper = old_upper * smooth_factor + new_upper * (1.0 - smooth_factor)
+
+        # 更新缓存
+        self._adaptive_range_cache[pair] = {
+            "bucket": bucket,
+            "lower": smoothed_lower,
+            "upper": smoothed_upper,
+        }
+
+        return smoothed_lower, smoothed_upper
+
+    def _get_current_price(self, pair) -> float:
+        """获取当前价格（使用最新K线收盘价）"""
+        try:
+            df, _ = self.dp.get_analyzed_dataframe(pair, self.timeframe)
+            if df is None or df.empty:
+                return 0.0
+            # 使用最后一根K线的收盘价
+            return float(df['close'].iloc[-1])
+        except Exception:
+            return 0.0
 
     def _clear_full_reduce_retry(self, trade):
         """统一清理碎片平仓重试锁的内存与持久化字段，防止不一致。"""
