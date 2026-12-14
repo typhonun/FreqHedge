@@ -1,6 +1,7 @@
 # ══════════════════════════════════════════════════════════════
 # 文件顶部：只定义一次
 # ══════════════════════════════════════════════════════════════
+import io
 import json
 import copy
 import hashlib
@@ -1847,6 +1848,10 @@ def _merge_hedge_results(long_result: dict, short_result: dict, meta: dict) -> d
         long_summary.get("backtest_start") or short_summary.get("backtest_start"),
         long_summary.get("backtest_end") or short_summary.get("backtest_end"),
     )
+    # For hedge merged results, both sharpe/sortino are realized-only (no combined mtm curve).
+    # TODO: merge wallet feathers from both legs to compute mtm sharpe/sortino.
+    sharpe_realized = combined_sharpe
+    sortino_realized = combined_sortino
 
     summary = {
         "backtest_start": long_summary.get("backtest_start") or short_summary.get("backtest_start"),
@@ -1877,6 +1882,8 @@ def _merge_hedge_results(long_result: dict, short_result: dict, meta: dict) -> d
                 _safe_float(short_summary.get("sortino"), 0.0),
             )
         ),
+        "sharpe_realized": sharpe_realized,
+        "sortino_realized": sortino_realized,
         "cagr": round(combined_cagr, 2),
         "max_drawdown": round(combined_max_dd * 100.0, 2),
         "calmar": round(
@@ -2114,6 +2121,54 @@ def _read_backtest_result_json(path: Path) -> Optional[dict]:
     return None
 
 
+def _read_wallet_equity_curve(result_file) -> list:
+    """从回测结果 zip 中读取钱包快照，生成按时间排序的浮动权益曲线。
+
+    freqtrade 把每次钱包采样存为 ``*_wallet.feather``（列：date,currency,rate,balance），
+    其中 futures 的未实现盈亏已计入（见 backtesting._capture_unrealized_pnl）。
+    返回 [{time: ms_epoch, balance: float}]，最多约 1500 个点（均匀抽样）。
+    """
+    if not isinstance(result_file, Path) or result_file.suffix != ".zip":
+        return []
+    try:
+        with zipfile.ZipFile(result_file, "r") as zf:
+            members = [n for n in zf.namelist() if n.endswith("_wallet.feather")]
+            if not members:
+                return []
+            members.sort(key=lambda n: zf.getinfo(n).file_size, reverse=True)
+            raw = zf.read(members[0])
+        df = pd.read_feather(io.BytesIO(raw))
+        if df is None or df.empty:
+            return []
+        df["total_quote"] = df["rate"].astype(float) * df["balance"].astype(float)
+        curve = df.groupby("date")["total_quote"].sum().sort_index()
+        items = list(curve.items())
+    except Exception as e:
+        print(f"[backtest] 读取钱包曲线失败 {result_file}: {e}")
+        return []
+
+    max_points = 1500
+    if len(items) > max_points:
+        step = math.ceil(len(items) / max_points)
+        sampled = items[::step]
+        if sampled[-1] is not items[-1]:
+            sampled.append(items[-1])
+        items = sampled
+    points = []
+    for ts, value in items:
+        try:
+            t = pd.Timestamp(ts)
+            if t.tzinfo is None:
+                t = t.tz_localize("UTC")
+            points.append({
+                "time": int(t.timestamp() * 1000),
+                "balance": round(float(value), 4),
+            })
+        except Exception:
+            continue
+    return points
+
+
 # ══════════════════════════════════════════════════════════════
 # ★ 回测执行
 # ══════════════════════════════════════════════════════════════
@@ -2154,7 +2209,9 @@ def _run_freqtrade_backtest(config_path: Path, strategy: str,
         print(f"[backtest] result file = {result_file}")
         raw_json = _read_backtest_result_json(result_file)
         if raw_json is not None:
-            return _parse_summary(raw_json)
+            result = _parse_summary(raw_json)
+            result["equity_curve"] = _read_wallet_equity_curve(result_file)
+            return result
 
     print("[backtest] JSON 未找到或读取失败，改用 stdout 解析")
     return _parse_stdout_report(proc.stdout)
@@ -2403,11 +2460,17 @@ def _parse_summary(data: dict) -> dict:
     # freqtrade stores winrate as a ratio in [0, 1]; tolerate old files that stored percent.
     win_rate = winrate_raw * 100.0 if winrate_raw <= 1 else winrate_raw
 
-    # Keep freqtrade's official trade-based drawdown. It is consistent with final_balance
-    # and csum_min/max; the wallet snapshots can be stale and miss the final forced exits.
-    # Relative account drawdown is bounded by 1, so this also tolerates old percent values.
-    dd_raw = _safe_float(_pick("max_drawdown_account", "max_drawdown"), 0.0)
-    max_drawdown = dd_raw * 100.0 if dd_raw <= 1 else dd_raw
+    # Prefer the wallet (mark-to-market) drawdown: freqtrade now captures
+    # unrealized PnL of open futures trades into the wallet curve, so
+    # wallet_stats.max_drawdown_account includes floating losses.
+    # Fall back to the trade-based realized drawdown for older result files.
+    wallet_dd = _wallet_value("max_drawdown_account")
+    if wallet_dd is not None:
+        max_drawdown = wallet_dd * 100.0
+    else:
+        # Relative account drawdown is bounded by 1, so this also tolerates old percent values.
+        dd_raw = _safe_float(_pick("max_drawdown_account", "max_drawdown"), 0.0)
+        max_drawdown = dd_raw * 100.0 if dd_raw <= 1 else dd_raw
 
     starting_balance_value = _safe_float(
         _pick("starting_balance", default=data.get("starting_balance")), 0.0
@@ -2458,6 +2521,11 @@ def _parse_summary(data: dict) -> dict:
         trades, starting_balance_value, start_value, end_value
     )
 
+    # Realized-only Sharpe/Sortino (based on closed trades, no floating PnL)
+    sharpe_realized = daily_sharpe
+    sortino_realized = daily_sortino
+
+    # Mark-to-market Sharpe/Sortino (based on wallet curve, includes floating PnL)
     sharpe_value = None
     sortino_value = None
     if wallet_reconciled:
@@ -2511,6 +2579,8 @@ def _parse_summary(data: dict) -> dict:
         "profit_factor_infinite": profit_factor_infinite,
         "sharpe": sharpe_value,
         "sortino": sortino_value,
+        "sharpe_realized": sharpe_realized,
+        "sortino_realized": sortino_realized,
         "calmar": round(calmar, 2),
         "cagr": round(cagr, 2),
         "max_drawdown": round(max_drawdown, 2),
@@ -2844,9 +2914,11 @@ def _append_overview(lines: list[str], parsed: dict, strategy: dict) -> None:
         ("年化收益 CAGR", _report_percent_value(summary.get("cagr"), 2)),
         ("交易次数", _report_number(summary.get("total_trades"), 0)),
         ("胜率", _report_percent_value(summary.get("win_rate"), 2)),
-        ("最大回撤", _report_percent_value(summary.get("max_drawdown"), 2)),
-        ("Sharpe", _report_number(summary.get("sharpe"), 2)),
-        ("Sortino", _report_number(summary.get("sortino"), 2)),
+        ("最大回撤（含浮亏）", _report_percent_value(summary.get("max_drawdown"), 2)),
+        ("Sharpe（含浮亏）", _report_number(summary.get("sharpe"), 2)),
+        ("Sharpe（纯实亏）", _report_number(summary.get("sharpe_realized"), 2)),
+        ("Sortino（含浮亏）", _report_number(summary.get("sortino"), 2)),
+        ("Sortino（纯实亏）", _report_number(summary.get("sortino_realized"), 2)),
         ("Profit Factor", "∞" if summary.get("profit_factor_infinite") else _report_number(summary.get("profit_factor"), 2)),
         ("最佳交易对", summary.get("best_pair") or "-"),
         ("最差交易对", summary.get("worst_pair") or "-"),
@@ -2866,10 +2938,16 @@ def _append_overview(lines: list[str], parsed: dict, strategy: dict) -> None:
         if loss_count == 0 and win_count > 0
         else _report_number(strategy.get("expectancy_ratio"), 4)
     )
-    max_drawdown_abs = strategy.get("max_drawdown_abs")
-    drawdown_start = strategy.get("drawdown_start") or wallet.get("drawdown_start")
-    drawdown_end = strategy.get("drawdown_end") or wallet.get("drawdown_end")
-    drawdown_duration = strategy.get("drawdown_duration") or wallet.get("drawdown_duration")
+    # wallet_stats is mark-to-market (includes unrealized PnL); prefer it over
+    # the strategy-level realized-only drawdown fields.
+    max_drawdown_abs = wallet.get("max_drawdown_abs")
+    if max_drawdown_abs is None:
+        max_drawdown_abs = strategy.get("max_drawdown_abs")
+    drawdown_start = wallet.get("drawdown_start") or strategy.get("drawdown_start")
+    drawdown_end = wallet.get("drawdown_end") or strategy.get("drawdown_end")
+    drawdown_duration = wallet.get("drawdown_duration") or strategy.get("drawdown_duration")
+    if hasattr(drawdown_duration, "total_seconds"):
+        drawdown_duration = _report_duration(drawdown_duration.total_seconds() / 60.0)
 
     strategy_trades = strategy.get("trades")
     total_fees = 0.0
@@ -2895,12 +2973,12 @@ def _append_overview(lines: list[str], parsed: dict, strategy: dict) -> None:
         # Standard Calmar (annualized return / max drawdown) computed in the parser.
         ("Calmar", _report_number(summary.get("calmar"), 2)),
         ("SQN", _report_number(strategy.get("sqn"), 2)),
-        ("最大回撤金额", f"{_report_number(max_drawdown_abs, 2)} USDT"),
+        ("最大回撤金额（含浮亏）", f"{_report_number(max_drawdown_abs, 2)} USDT"),
     ]
     if wallet:
         extended_items.extend([
-            ("钱包最高余额", f"{_report_number(wallet.get('high_balance'), 2)} USDT"),
-            ("钱包最低余额", f"{_report_number(wallet.get('low_balance'), 2)} USDT"),
+            ("钱包最高余额（含浮动盈亏）", f"{_report_number(wallet.get('high_balance'), 2)} USDT"),
+            ("钱包最低余额（含浮动盈亏）", f"{_report_number(wallet.get('low_balance'), 2)} USDT"),
             ("回撤起止", f"{drawdown_start or '-'} ~ {drawdown_end or '-'}"),
             ("回撤持续时间", drawdown_duration or "-"),
         ])
@@ -2908,34 +2986,87 @@ def _append_overview(lines: list[str], parsed: dict, strategy: dict) -> None:
         lines.append(f"- {label}: {value}")
 
 
-def _trade_orders_fee_usdt(trade: dict) -> float:
-    """按订单明细累计手续费（USDT）。
+def _order_fee_usdt(order: dict, trade: dict) -> float:
+    """单笔订单手续费（USDT）。
 
     freqtrade 回测中 order.cost = 数量 × 价格 × (1 + 费率)，
     因此 单笔手续费 = cost - 数量 × safe_price；
     cost 缺失时退回用 trade 级 fee_open/fee_close 费率估算。
     """
+    if not isinstance(order, dict):
+        return 0.0
+    amount = _safe_float(order.get("amount"), 0.0)
+    price = _safe_float(order.get("safe_price"), 0.0)
+    if amount <= 0 or price <= 0:
+        return 0.0
+    notional = amount * price
+    cost = _safe_float(order.get("cost"), 0.0)
+    fee = cost - notional if cost > 0 else None
+    if fee is None or fee < -1e-9:
+        rate = (
+            _safe_float(trade.get("fee_open"), 0.0)
+            if order.get("ft_is_entry")
+            else _safe_float(trade.get("fee_close"), 0.0)
+        )
+        fee = notional * rate
+    return max(0.0, fee)
+
+
+def _trade_orders_fee_usdt(trade: dict) -> float:
+    """按订单明细累计手续费（USDT）。"""
     orders = trade.get("orders")
     if not isinstance(orders, list):
         return 0.0
-    fee_open = _safe_float(trade.get("fee_open"), 0.0)
-    fee_close = _safe_float(trade.get("fee_close"), 0.0)
-    total = 0.0
-    for order in orders:
+    return sum(_order_fee_usdt(order, trade) for order in orders)
+
+
+def _trade_order_realized_pnls(trade: dict) -> list:
+    """按加权均价法估算每笔订单的已实现盈亏（USDT，不含资金费）。
+
+    返回与 orders 等长的列表：开仓单为 None，退出单为估算收益。
+    各退出单收益之和 ≈ profit_abs - funding_fees - 剩余持仓浮盈，
+    与 freqtrade 的逐笔口径可能有尾差，仅供明细参考。
+    """
+    orders = trade.get("orders")
+    if not isinstance(orders, list) or not orders:
+        return []
+    sign = -1.0 if trade.get("is_short") else 1.0
+
+    entries = [
+        o for o in orders
+        if isinstance(o, dict) and o.get("ft_is_entry")
+    ]
+    entry_qty = sum(_safe_float(o.get("amount"), 0.0) for o in entries)
+    entry_fee = sum(_order_fee_usdt(o, trade) for o in entries)
+
+    pos_qty = 0.0
+    avg_price = 0.0
+    results = [None] * len(orders)
+    for i, order in enumerate(orders):
         if not isinstance(order, dict):
             continue
         amount = _safe_float(order.get("amount"), 0.0)
         price = _safe_float(order.get("safe_price"), 0.0)
         if amount <= 0 or price <= 0:
             continue
-        notional = amount * price
-        cost = _safe_float(order.get("cost"), 0.0)
-        fee = cost - notional if cost > 0 else None
-        if fee is None or fee < -1e-9:
-            rate = fee_open if order.get("ft_is_entry") else fee_close
-            fee = notional * rate
-        total += max(0.0, fee)
-    return total
+        if order.get("ft_is_entry"):
+            new_qty = pos_qty + amount
+            if new_qty > 0:
+                avg_price = (avg_price * pos_qty + price * amount) / new_qty
+            pos_qty = new_qty
+            continue
+        if pos_qty <= 0:
+            results[i] = 0.0
+            continue
+        closed = min(amount, pos_qty)
+        gross = sign * closed * (price - avg_price)
+        exit_fee = _order_fee_usdt(order, trade)
+        entry_fee_share = (
+            entry_fee * (closed / entry_qty) if entry_qty > 0 else 0.0
+        )
+        results[i] = gross - exit_fee - entry_fee_share
+        pos_qty -= closed
+    return results
 
 
 def _append_trade_details(lines: list[str], trades: list) -> None:
@@ -3006,7 +3137,10 @@ def _append_trade_details(lines: list[str], trades: list) -> None:
 
         orders = trade.get("orders")
         if isinstance(orders, list) and orders:
+            order_pnls = _trade_order_realized_pnls(trade)
             lines.append(f"订单明细（共 {len(orders)} 笔）:")
+            if any(p is not None for p in order_pnls):
+                lines.append("  （退出单「收益」为按加权均价估算的已实现盈亏，不含资金费）")
             for order_index, order in enumerate(orders, 1):
                 if not isinstance(order, dict):
                     continue
@@ -3015,12 +3149,15 @@ def _append_trade_details(lines: list[str], trades: list) -> None:
                     str(order.get("ft_order_side") or "-"),
                 )
                 kind_text = "开仓单" if order.get("ft_is_entry") else "退出单"
+                pnl_text = ""
+                if order_index - 1 < len(order_pnls) and order_pnls[order_index - 1] is not None:
+                    pnl_text = f" | 收益={_report_number(order_pnls[order_index - 1], 4)} USDT"
                 lines.append(
                     f"  #{order_index} | {_report_timestamp_ms(order.get('order_filled_timestamp'))} | "
                     f"{side_text} | {kind_text} | 标签={order.get('ft_order_tag') or '-'} | "
                     f"价格={_report_price(order.get('safe_price'))} | "
                     f"数量={_report_number(order.get('amount'), 8)} | "
-                    f"成本={_report_number(order.get('cost'), 4)} USDT"
+                    f"成本={_report_number(order.get('cost'), 4)} USDT{pnl_text}"
                 )
                 extra_order = {
                     key: value
@@ -4057,6 +4194,7 @@ def _make_parse_fn(started_at: float, config: dict | None = None):
             if raw_json is not None:
                 try:
                     result = _parse_summary(raw_json)
+                    result["equity_curve"] = _read_wallet_equity_curve(result_file)
                 except Exception as e:
                     print(f"[backtest] json parse failed: {e}")
 
@@ -4745,6 +4883,34 @@ async def download_backtest_report(bot_id: int, job_id: str):
     )
     return Response(
         content=report_text,
+        media_type="text/plain; charset=utf-8",
+        headers={"Content-Disposition": f'attachment; filename="{filename}"'},
+    )
+
+
+@router.get("/{bot_id}/backtest/logs/{job_id}")
+async def download_backtest_logs(bot_id: int, job_id: str):
+    """下载回测运行日志"""
+    job = get_job(job_id)
+    if not job:
+        raise HTTPException(404, "job not found")
+    if job.bot_id != bot_id:
+        raise HTTPException(400, "job / bot 不匹配")
+    if job.kind != "backtest":
+        raise HTTPException(400, "job 不是回测任务")
+
+    # 获取完整日志
+    log_text = "".join(job.log_lines) if job.log_lines else job.log_tail or ""
+
+    if not log_text:
+        raise HTTPException(400, "回测日志为空")
+
+    filename = (
+        f"backtest_logs_bot{bot_id}_{job_id}_"
+        f"{datetime.now(timezone.utc).strftime('%Y%m%d_%H%M%S')}.txt"
+    )
+    return Response(
+        content=log_text,
         media_type="text/plain; charset=utf-8",
         headers={"Content-Disposition": f'attachment; filename="{filename}"'},
     )

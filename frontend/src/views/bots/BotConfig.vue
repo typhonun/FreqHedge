@@ -821,17 +821,30 @@
                   {{ backtestResult.summary.backtest_start }} ~ {{ backtestResult.summary.backtest_end }}
                 </span>
               </div>
-              <el-button
-                class="bt-report-button"
-                type="primary"
-                size="small"
-                :icon="Download"
-                :loading="downloadingReport"
-                title="下载包含汇总指标与逐笔订单明细的 TXT 报告"
-                @click="handleDownloadBacktestReport"
-              >
-                {{ downloadingReport ? '生成中…' : '下载回测报告' }}
-              </el-button>
+              <div class="bt-result-actions">
+                <el-button
+                  class="bt-report-button"
+                  type="primary"
+                  size="small"
+                  :icon="Download"
+                  :loading="downloadingReport"
+                  title="下载包含汇总指标与逐笔订单明细的 TXT 报告"
+                  @click="handleDownloadBacktestReport"
+                >
+                  {{ downloadingReport ? '生成中…' : '下载回测报告' }}
+                </el-button>
+                <el-button
+                  class="bt-report-button"
+                  type="info"
+                  size="small"
+                  :icon="Download"
+                  :loading="downloadingLogs"
+                  title="下载回测运行日志"
+                  @click="handleDownloadBacktestLogs"
+                >
+                  {{ downloadingLogs ? '生成中…' : '下载回测日志' }}
+                </el-button>
+              </div>
             </div>
 
             <!-- 对冲双腿回测：模式说明 + 两腿摘要 -->
@@ -1008,8 +1021,8 @@
               </div>
               <div class="bt-metric">
                 <div class="bt-metric__label">
-                  最大回撤 (%)
-                  <el-tooltip placement="top" content="权益曲线从峰值的最大回落">
+                  最大回撤（含浮亏） (%)
+                  <el-tooltip placement="top" content="含未实现盈亏的权益曲线从峰值的最大回落">
                     <el-icon class="bt-metric__info"><InfoFilled /></el-icon>
                   </el-tooltip>
                 </div>
@@ -1019,12 +1032,15 @@
               </div>
               <div class="bt-metric">
                 <div class="bt-metric__label">
-                  Sharpe
-                  <el-tooltip placement="top" content="风险调整后收益；越高越好">
+                  Sharpe（含浮亏）
+                  <el-tooltip placement="top" content="基于含未实现盈亏的权益曲线计算的风险调整后收益">
                     <el-icon class="bt-metric__info"><InfoFilled /></el-icon>
                   </el-tooltip>
                 </div>
                 <div class="bt-metric__value">{{ backtestResult.summary.sharpe?.toFixed(2) }}</div>
+                <div class="bt-metric__sub">
+                  纯实亏: {{ backtestResult.summary.sharpe_realized?.toFixed(2) ?? '-' }}
+                </div>
               </div>
               <div class="bt-metric">
                 <div class="bt-metric__label">
@@ -1037,12 +1053,15 @@
               </div>
               <div class="bt-metric">
                 <div class="bt-metric__label">
-                  Sortino
-                  <el-tooltip placement="top" content="仅考虑下行波动的风险调整收益">
+                  Sortino（含浮亏）
+                  <el-tooltip placement="top" content="基于含未实现盈亏的权益曲线，仅考虑下行波动的风险调整收益">
                     <el-icon class="bt-metric__info"><InfoFilled /></el-icon>
                   </el-tooltip>
                 </div>
                 <div class="bt-metric__value">{{ backtestResult.summary.sortino?.toFixed(2) }}</div>
+                <div class="bt-metric__sub">
+                  纯实亏: {{ backtestResult.summary.sortino_realized?.toFixed(2) ?? '-' }}
+                </div>
               </div>
             </div>
 
@@ -1117,7 +1136,7 @@
             </div>
 
             <div v-if="equityCurve.length" class="bt-chart">
-              <div class="bt-chart__title">资金曲线</div>
+              <div class="bt-chart__title">资金曲线（含浮动盈亏）</div>
               <svg :viewBox="`0 0 ${chartWidth} ${chartHeight}`" class="bt-chart__svg">
                 <polyline
                   :points="equityCurvePoints"
@@ -1136,6 +1155,14 @@
                 @click="handleDownloadBacktestReport"
               >
                 {{ downloadingReport ? '生成中…' : '下载回测报告' }}
+              </el-button>
+              <el-button
+                type="info"
+                :icon="Download"
+                :loading="downloadingLogs"
+                @click="handleDownloadBacktestLogs"
+              >
+                {{ downloadingLogs ? '生成中…' : '下载回测日志' }}
               </el-button>
             </div>
           </div>
@@ -1207,6 +1234,7 @@ import {
   startBacktest,
   getBacktestProgress,
   downloadBacktestReport,
+  downloadBacktestLogs,
   cancelBacktest,
   startDownload,
   getDownloadProgress,
@@ -3337,6 +3365,7 @@ const backtestElapsed = ref(0)
 const backtestError = ref('')
 const backtestErrorStage = ref('')
 const downloadingReport = ref(false)
+const downloadingLogs = ref(false)
 // 下载或回测任一运行中，用于隐藏下载相关的预检/日志等区块，避免布局拥挤
 const isAnyRunning = computed(() => downloading.value || backtesting.value)
 const downloadExcludedPairs = ref([])
@@ -3383,6 +3412,26 @@ const clearBacktestTimers = () => {
 }
 
 const equityCurve = computed(() => {
+  // 优先使用后端返回的浮动权益曲线（含未实现盈亏，按时间轴）
+  const mtm = backtestResult.value?.equity_curve
+  if (Array.isArray(mtm) && mtm.length >= 2) {
+    const maxPoints = 600
+    const step = Math.max(1, Math.ceil(mtm.length / maxPoints))
+    const pts = []
+    for (let i = 0; i < mtm.length; i += step) {
+      const p = mtm[i]
+      if (p && Number.isFinite(p.time) && Number.isFinite(p.balance)) {
+        pts.push({ x: p.time, y: p.balance })
+      }
+    }
+    const last = mtm[mtm.length - 1]
+    if (last && Number.isFinite(last.time) && Number.isFinite(last.balance)
+        && pts.length && pts[pts.length - 1].x !== last.time) {
+      pts.push({ x: last.time, y: last.balance })
+    }
+    if (pts.length >= 2) return pts
+  }
+  // 兜底：按已平仓交易累计（仅实亏口径）
   const trades = backtestResult.value?.trades || []
   if (!trades.length) return []
   let balance = backtestResult.value?.summary?.starting_balance || 100
@@ -3798,6 +3847,54 @@ const handleDownloadBacktestReport = async () => {
     ElMessage.error(message)
   } finally {
     downloadingReport.value = false
+  }
+}
+
+const handleDownloadBacktestLogs = async () => {
+  if (downloadingLogs.value) return
+  if (!botId.value || !backtestJobId.value) return
+
+  downloadingLogs.value = true
+  try {
+    const res = await downloadBacktestLogs(botId.value, backtestJobId.value)
+    const blob = res?.data
+    if (!(blob instanceof Blob)) {
+      throw new Error('回测日志响应不是文件')
+    }
+
+    const disposition = res?.headers?.['content-disposition'] || ''
+    const match = disposition.match(/filename\*?=(?:UTF-8'')?"?([^";]+)"?/i)
+    const filename = match?.[1]
+      ? decodeURIComponent(match[1])
+      : `backtest_logs_bot${botId.value}_${backtestJobId.value}.txt`
+
+    const url = URL.createObjectURL(blob)
+    const link = document.createElement('a')
+    link.href = url
+    link.download = filename
+    document.body.appendChild(link)
+    link.click()
+    link.remove()
+    setTimeout(() => URL.revokeObjectURL(url), 0)
+    ElMessage.success('回测日志已下载')
+  } catch (e) {
+    console.error(e)
+    let message = '回测日志下载失败'
+    const data = e?.response?.data
+    if (data instanceof Blob) {
+      try {
+        const text = await data.text()
+        const parsed = JSON.parse(text)
+        message = parsed?.detail || message
+      } catch {
+        // 保留默认错误提示
+      }
+    } else if (data?.detail) {
+      message = data.detail
+    }
+    ElMessage.error(message)
+  } finally {
+    downloadingLogs.value = false
   }
 }
 
@@ -4800,6 +4897,11 @@ onUnmounted(() => {
 }
 .bt-metric__value--neutral {
   color: var(--el-color-warning);
+}
+.bt-metric__sub {
+  font-size: 12px;
+  color: var(--el-text-color-secondary);
+  margin-top: 2px;
 }
 
 .bt-chart {

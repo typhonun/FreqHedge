@@ -38,6 +38,14 @@ export async function downloadBacktestReport(botId, jobId) {
   )
 }
 
+/** ★ 下载回测运行日志（返回完整 axios response，便于读取文件名） */
+export async function downloadBacktestLogs(botId, jobId) {
+  return axios.get(
+    `${API}/bots/${botId}/backtest/logs/${jobId}`,
+    { responseType: 'blob' }
+  )
+}
+
 /** ★ 取消回测 */
 export async function cancelBacktest(botId, jobId) {
   const { data } = await axios.post(

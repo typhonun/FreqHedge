@@ -1646,6 +1646,7 @@ class Backtesting:
                     trade_dir = self.check_for_trade_entry(row)
                     pair_tradedir_cache[pair] = trade_dir
                     self._capture_wallet(current_time, pair.split("/")[0], row[OPEN_IDX])
+                    self._capture_unrealized_pnl(current_time, pair, row[OPEN_IDX])
 
                 else:
                     # Detail candle - from cache.
@@ -1708,6 +1709,37 @@ class Backtesting:
         if total := self.wallets.get_total(currency):
             self.wallet_captures.append((current_time, currency, price, total))
 
+    def _capture_unrealized_pnl(self, current_time: datetime, pair: str, price: float) -> None:
+        """
+        Capture unrealized profit of open futures trades as an extra stake-currency
+        wallet row, so wallet_stats (high/low balance, drawdown, sharpe) reflects
+        mark-to-market equity instead of realized cash only.
+
+        Spot trades are skipped: their base currency holding is already valued in
+        the wallet at the captured price, adding trade PnL would double count.
+        """
+        if self.dataprovider.runmode != RunMode.BACKTEST:
+            return
+        open_trades = LocalTrade.bt_trades_open_pp.get(pair)
+        if not open_trades:
+            return
+        total_upnl = 0.0
+        for trade in open_trades:
+            if (
+                trade.trading_mode != TradingMode.FUTURES
+                or not trade.amount
+                or not trade.open_trade_value
+            ):
+                continue
+            try:
+                total_upnl += trade.calculate_profit(price).profit_abs
+            except Exception:
+                continue
+        if total_upnl:
+            self.wallet_captures.append(
+                (current_time, self.strategy.config["stake_currency"], 1.0, total_upnl)
+            )
+
     def backtest(
         self, processed: dict, start_date: datetime, end_date: datetime
     ) -> BacktestContentTypeIcomplete:
@@ -1754,6 +1786,15 @@ class Backtesting:
 
         self.handle_left_open(LocalTrade.bt_trades_open_pp, data=data)
         self.wallets.update()
+        # Final capture after forced exits so wallet stats include the last
+        # realized profits (the last candle capture can predate them).
+        # Use a distinct timestamp: wallet stats group by date and sum, so a
+        # same-timestamp stake snapshot would be double counted.
+        self._capture_wallet(
+            end_date + timedelta(microseconds=1),
+            self.strategy.config["stake_currency"],
+            1,
+        )
 
         results = trade_list_to_dataframe(LocalTrade.bt_trades)
         return {
