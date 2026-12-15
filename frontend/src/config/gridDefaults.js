@@ -70,7 +70,19 @@ export const GRID_DEFAULTS = Object.freeze({
   adaptive_range_smooth_factor: 0.7, // 平滑系数（0-1，越大越平滑）
 
   // ★ 趋势过滤（做空遇暴涨/做多遇暴跌时暂停加仓并拒绝新开仓）
-  trend_filter: { enabled: false },
+  //   ⚠️ 修改时请同步 backend/app/core/defaults.py 的 GRID_DEFAULTS
+  trend_filter: {
+    enabled: false,
+    // EMA 小/中/大周期排列结构过滤：4h 连续逆向排列时阻断加仓/开仓
+    ema_enable: false,
+    ema_fast: 20,              // 小周期 EMA
+    ema_mid: 50,               // 中周期 EMA（复位基准线）
+    ema_slow: 100,             // 大周期 EMA
+    ema_enter_bars: 2,         // 进入阻断需连续确认的已收盘 4h 根数
+    ema_exit_bars: 2,          // 解除阻断需连续确认的已收盘 4h 根数
+    ema_exit_atr_buffer: 0.5,  // 复位缓冲：收盘价需越过 EMA中轨 ± buffer×ATR(14,4h)
+    ema_max_block_hours: 72,   // 阻断超时强制复核（小时），0=不超时
+  },
 })
 
 export function getDefaultGridConfig() {

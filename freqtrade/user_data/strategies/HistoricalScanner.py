@@ -10,8 +10,43 @@ import pandas as pd
 
 
 SCAN_TIMEFRAME_SECONDS = 4 * 60 * 60
-SCAN_CANDLES = 90
+# 150 根 4h ≈ 25 天：保证 EMA100 有足够预热（与实盘 grid_scanner.limit=150 一致）
+SCAN_CANDLES = 150
 VOLUME_CANDLES = 6
+
+# EMA 小/中/大周期排列（与实盘 grid_scanner._EMA_* 及策略侧 trend_filter.ema_* 同参数）
+EMA_FAST = 20
+EMA_MID = 50
+EMA_SLOW = 100
+EMA_ALIGN_BONUS = 10.0
+EMA_ADVERSE_PENALTY = 5.0
+HEDGE_EMA_PENALTY = 15.0
+
+
+def _ema_stack(close) -> tuple[str, float]:
+    """EMA 小/中/大周期排列：返回 (stack, ema_mid_dev_pct)。
+    与实盘 GridScanner._ema_stack / 策略侧 _ema_stack_signal 排列定义逐字一致。"""
+    try:
+        c = pd.to_numeric(pd.Series(close), errors="coerce")
+        ema_f = c.ewm(span=EMA_FAST, adjust=False).mean()
+        ema_m = c.ewm(span=EMA_MID, adjust=False).mean()
+        ema_s = c.ewm(span=EMA_SLOW, adjust=False).mean()
+        fl, ml, sl, cl = (
+            float(ema_f.iloc[-1]), float(ema_m.iloc[-1]),
+            float(ema_s.iloc[-1]), float(c.iloc[-1]),
+        )
+        vals = (fl, ml, sl, cl)
+        if not all(np.isfinite(vals)) or ml <= 0:
+            return "mixed", 0.0
+        if fl > ml > sl and cl > fl:
+            stack = "bull"
+        elif fl < ml < sl and cl < fl:
+            stack = "bear"
+        else:
+            stack = "mixed"
+        return stack, round((cl / ml - 1.0) * 100.0, 3)
+    except Exception:
+        return "mixed", 0.0
 
 
 def load_snapshot_cache(path: Path) -> dict[str, list[str]]:
@@ -203,6 +238,8 @@ def _analyze(frame: pd.DataFrame) -> dict | None:
     )
     ema20 = float(close.ewm(span=20, adjust=False).mean().iloc[-1])
     ema20_dev = (price / ema20 - 1.0) * 100.0 if ema20 > 0 else 0.0
+    # EMA 小/中/大周期排列（与实盘 grid_scanner 同参数同定义）
+    ema_stack, ema50_dev = _ema_stack(close)
 
     recent = data.tail(24)
     high_range = float(recent["high"].max())
@@ -228,6 +265,8 @@ def _analyze(frame: pd.DataFrame) -> dict | None:
         "ret_6b_pct": float(ret_6b),
         "ret_12b_pct": float(ret_12b),
         "ema20_dev_pct": float(ema20_dev),
+        "ema_stack": ema_stack,
+        "ema50_dev_pct": float(ema50_dev),
         "base_score": float(base_score),
     }
 
@@ -247,6 +286,20 @@ def _factor_score(candidate: dict, direction: str) -> float | None:
         candidate["regime"] == "down" and direction == "SHORT"
     ):
         score += 20 + min(15, max(0, candidate["adx"] - 20) * 0.75)
+    # EMA 小中大周期排列：顺向加分，逆向弱排列扣分（强逆向已在硬过滤剔除）
+    stack = candidate.get("ema_stack")
+    ema50_dev = float(candidate.get("ema50_dev_pct", 0.0) or 0.0)
+    if direction == "SHORT":
+        if stack == "bear":
+            score += EMA_ALIGN_BONUS
+        elif stack == "mixed" and ema50_dev > 0:
+            score -= EMA_ADVERSE_PENALTY
+    else:
+        if stack == "bull":
+            score += EMA_ALIGN_BONUS
+        elif stack == "mixed" and ema50_dev < 0:
+            score -= EMA_ADVERSE_PENALTY
+
     position = candidate["range_pos"]
     if direction == "LONG":
         score += 15 if position <= 0.35 else 5 if position <= 0.55 else -15 if position > 0.70 else 0
@@ -287,6 +340,12 @@ def _select_factor_candidates(pool: list[dict], count: int, direction: str) -> l
     for item in pool:
         if item["regime"] not in regimes:
             continue
+        # EMA 小中大周期强排列硬过滤：做空避开已确立的多头趋势，做多反之
+        stack = item.get("ema_stack")
+        if direction == "SHORT" and stack == "bull":
+            continue
+        if direction == "LONG" and stack == "bear":
+            continue
         if direction == "LONG" and item["z_score"] > 1.5:
             continue
         if direction == "SHORT" and item["z_score"] < -1.5:
@@ -323,6 +382,9 @@ def _hedge_score(candidate: dict) -> float | None:
         score += 15
     score += max(0, 1.5 - abs(candidate["ema_slope_pct"])) * 15
     score += 20 if candidate["regime"] == "range" else -15
+    # EMA 小中大周期强排列（多头或空头）= 单边趋势，对冲双腿一亏一赚还付资金费
+    if candidate.get("ema_stack") in ("bull", "bear"):
+        score -= HEDGE_EMA_PENALTY
     score += max(0, 0.60 - candidate["hurst"]) * 60
     penalty = _extreme_penalty(candidate)
     return None if penalty is None else score - penalty
