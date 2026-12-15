@@ -300,7 +300,7 @@ class GridBotBase(DcaTpBotBase):
             return 300
 
     def _historical_grid_bounds(
-        self, dataframe: DataFrame, pair: str | None = None
+            self, dataframe: DataFrame, pair: str | None = None
     ) -> tuple[pd.Series, pd.Series]:
         """Return causal scanner bounds from completed candles preceding each row.
         启用自适应区间时，回测中基于历史ATR动态覆盖区间（因果、向量化）。
@@ -332,7 +332,7 @@ class GridBotBase(DcaTpBotBase):
         return base_lower, base_upper
 
     def _adaptive_bounds_series(
-        self, dataframe: DataFrame, pair: str
+            self, dataframe: DataFrame, pair: str
     ) -> tuple[pd.Series | None, pd.Series | None]:
         """回测用向量化自适应区间。
 
@@ -367,9 +367,9 @@ class GridBotBase(DcaTpBotBase):
             raw_upper = price * (1.0 + half)
 
             valid = (
-                atr_pct.notna() & np.isfinite(atr_pct) & (atr_pct > 0)
-                & price.notna() & np.isfinite(price) & (price > 0)
-                & width.notna() & np.isfinite(width)
+                    atr_pct.notna() & np.isfinite(atr_pct) & (atr_pct > 0)
+                    & price.notna() & np.isfinite(price) & (price > 0)
+                    & width.notna() & np.isfinite(width)
             )
             if not bool(valid.any()):
                 return None, None
@@ -390,9 +390,9 @@ class GridBotBase(DcaTpBotBase):
             sm_upper: dict[int, float] = {}
             prev_l = prev_u = None
             for b, rl, ru in zip(
-                firsts["bucket"].to_numpy(),
-                firsts["raw_lower"].to_numpy(),
-                firsts["raw_upper"].to_numpy(),
+                    firsts["bucket"].to_numpy(),
+                    firsts["raw_lower"].to_numpy(),
+                    firsts["raw_upper"].to_numpy(),
             ):
                 if prev_l is None or factor <= 0:
                     sl, su = float(rl), float(ru)
@@ -531,10 +531,10 @@ class GridBotBase(DcaTpBotBase):
             lower_value = float(lower.iloc[index])
             upper_value = float(upper.iloc[index])
             if (
-                np.isfinite(lower_value)
-                and np.isfinite(upper_value)
-                and lower_value > 0
-                and upper_value > lower_value
+                    np.isfinite(lower_value)
+                    and np.isfinite(upper_value)
+                    and lower_value > 0
+                    and upper_value > lower_value
             ):
                 return lower_value, upper_value
         except (KeyError, TypeError, ValueError, IndexError):
@@ -1217,7 +1217,7 @@ class GridBotBase(DcaTpBotBase):
             except (TypeError, ValueError):
                 continue
             if entry > 0 and qty > 0 and np.isfinite(entry) and (
-                best_idx is None or idx > best_idx
+                    best_idx is None or idx > best_idx
             ):
                 best_idx = idx
                 best_entry = entry
@@ -1474,23 +1474,23 @@ class GridBotBase(DcaTpBotBase):
             df = self._get_4h_frame(pair, current_time)
             if df is None or len(df) < 30:
                 return "fixed"  # 数据不足，回退到固定阈值
-            
+
             closes = df['close'].astype(float)
-            
+
             # 计算近 30 根的涨跌幅
             rets = []
             for i in range(1, min(31, len(closes))):
-                if closes[i-1] > 0:
-                    ret = (float(closes[i]) / float(closes[i-1]) - 1.0) * 100.0
+                if closes[i - 1] > 0:
+                    ret = (float(closes[i]) / float(closes[i - 1]) - 1.0) * 100.0
                     rets.append(ret)
-            
+
             if len(rets) < 10:
                 return "fixed"
-            
+
             rets = np.array(rets)
             std_ret = np.std(rets)
             mean_abs_ret = np.mean(np.abs(rets))
-            
+
             # 根据波动性选择模式
             # 低波动（平均涨跌幅 < 3%）：固定阈值
             # 中波动（3% - 8%）：ATR 倍数
@@ -1517,24 +1517,24 @@ class GridBotBase(DcaTpBotBase):
             df = self._get_4h_frame(pair, current_time)
             if df is None or len(df) < 15:
                 return 0.0
-            
+
             high = df['high'].astype(float)
             low = df['low'].astype(float)
             close = df['close'].astype(float)
-            
+
             # 计算 TR（真实波幅）
             tr1 = high - low
             tr2 = abs(high - close.shift(1))
             tr3 = abs(low - close.shift(1))
             tr = pd.concat([tr1, tr2, tr3], axis=1).max(axis=1)
-            
+
             # 14周期 ATR
             atr = tr.rolling(14).mean().iloc[-1]
             last_close = float(close.iloc[-1])
-            
+
             # ATR 转换为百分比
             atr_pct = (float(atr) / last_close * 100.0) if last_close > 0 else 0.0
-            
+
             existing_cache = self._trend_filter_4h_cache.get(pair, {})
             self._trend_filter_4h_cache[pair] = {
                 **existing_cache,
@@ -1584,29 +1584,29 @@ class GridBotBase(DcaTpBotBase):
             df = self._get_4h_frame(pair, current_time)
             if df is None or len(df) < 30:
                 return 0.0
-            
+
             closes = df['close'].astype(float)
-            
+
             # 计算近 30 根的涨跌幅
             rets = []
             for i in range(1, min(31, len(closes))):
-                if closes[i-1] > 0:
-                    ret = (float(closes[i]) / float(closes[i-1]) - 1.0) * 100.0
+                if closes[i - 1] > 0:
+                    ret = (float(closes[i]) / float(closes[i - 1]) - 1.0) * 100.0
                     rets.append(ret)
-            
+
             if len(rets) < 10:
                 return 0.0
-            
+
             rets = np.array(rets)
             mean_ret = np.mean(rets)
             std_ret = np.std(rets)
-            
+
             # 当前 6 根涨跌幅
             current_ret = (float(closes[-1]) / float(closes[-7]) - 1.0) * 100.0 if len(closes) >= 7 else 0.0
-            
+
             # Z-Score
             zscore = (current_ret - mean_ret) / std_ret if std_ret > 0 else 0.0
-            
+
             # 更新缓存
             existing_cache = self._trend_filter_4h_cache.get(pair, {})
             self._trend_filter_4h_cache[pair] = {
@@ -1680,7 +1680,7 @@ class GridBotBase(DcaTpBotBase):
         if mode == "fixed":
             # 固定阈值模式（主流币，波动稳定）
             pause_thresh = 15.0  # 15%
-            resume_thresh = 8.0   # 8%
+            resume_thresh = 8.0  # 8%
         elif mode == "atr":
             # ATR 倍数模式（中等波动币种）
             atr = self._get_4h_atr(pair, current_time)
@@ -1695,7 +1695,7 @@ class GridBotBase(DcaTpBotBase):
             # 默认固定阈值
             pause_thresh = 15.0
             resume_thresh = 8.0
-        
+
         return pause_thresh, resume_thresh, mode
 
     def _check_trend_pause(self, pair, current_time=None) -> tuple[bool, str]:
@@ -2101,7 +2101,7 @@ class GridBotBase(DcaTpBotBase):
         # 检查价格是否明显偏离原区间
         dyn_lower = self._get_float(trade, "grid_dyn_lower", 0.0)
         dyn_upper = self._get_float(trade, "grid_dyn_upper", 0.0)
-        
+
         if dyn_lower > 0 and dyn_upper > 0:
             # 如果价格仍在原区间内（5% 容差），仅更新加仓线，减仓线保持原位
             if dyn_lower * 0.95 <= current_rate <= dyn_upper * 1.05:
@@ -2111,7 +2111,7 @@ class GridBotBase(DcaTpBotBase):
                 )
                 self._update_add_price_only(trade, current_rate)
                 return True
-        
+
         # 价格已偏离原区间，重算整个网格（加仓线 + 减仓线 + 区间）
         logger.info(
             f"{GRID_TAG} 趋势和缓且价格偏离原区间，重算整个网格 | "
@@ -2332,8 +2332,8 @@ class GridBotBase(DcaTpBotBase):
                 add_base = self._grid_step_at_price(lower, upper, reduce_anchor) or step_rt
                 candidate = self._grid_next_add_price(trade, reduce_anchor, add_base)
                 would_immediate_add = (
-                    (not self._is_short and candidate >= filled_price)
-                    or (self._is_short and candidate <= filled_price)
+                        (not self._is_short and candidate >= filled_price)
+                        or (self._is_short and candidate <= filled_price)
                 )
                 add_anchor = filled_price if would_immediate_add else reduce_anchor
             else:
@@ -2428,8 +2428,8 @@ class GridBotBase(DcaTpBotBase):
         candidate_add = self._grid_next_add_price(trade, add_anchor, add_base)
         if executable_price > 0:
             would_immediate_add = (
-                (not self._is_short and candidate_add >= executable_price)
-                or (self._is_short and candidate_add <= executable_price)
+                    (not self._is_short and candidate_add >= executable_price)
+                    or (self._is_short and candidate_add <= executable_price)
             )
             if would_immediate_add:
                 add_anchor = float(executable_price)
@@ -2648,8 +2648,8 @@ class GridBotBase(DcaTpBotBase):
         dataframe = super().populate_indicators(dataframe, metadata)
         if self._is_backtesting() and self._smart_range_days():
             if (
-                "grid_lower_1d" in dataframe.columns
-                and "grid_upper_1d" in dataframe.columns
+                    "grid_lower_1d" in dataframe.columns
+                    and "grid_upper_1d" in dataframe.columns
             ):
                 return dataframe
             partial = [
@@ -2808,10 +2808,10 @@ class GridBotBase(DcaTpBotBase):
 
         pair = metadata.get("pair")
         if (
-            not self._is_backtesting()
-            and pair
-            and len(dataframe) > 1
-            and not self._data_is_stale(pair, dataframe.iloc[-1]["date"], dataframe)
+                not self._is_backtesting()
+                and pair
+                and len(dataframe) > 1
+                and not self._data_is_stale(pair, dataframe.iloc[-1]["date"], dataframe)
         ):
             self._update_flat_grid_trailing(dataframe, pair)
 
@@ -2838,15 +2838,15 @@ class GridBotBase(DcaTpBotBase):
         # 多因子/对冲为多币种场景，单一绝对触发价无法适配各币种价位，
         # 「触发价启动」仅手动单币模式有意义；兼容旧配置回退为网格触发
         if start_mode == "trigger" and (
-            g.get("scanner_enabled") or g.get("hedge_mode") or g.get("dynamic_whitelist")
+                g.get("scanner_enabled") or g.get("hedge_mode") or g.get("dynamic_whitelist")
         ):
             start_mode = "grid"
 
         valid_bounds = (
-            lower.notna()
-            & upper.notna()
-            & (lower > 0)
-            & (upper > lower)
+                lower.notna()
+                & upper.notna()
+                & (lower > 0)
+                & (upper > lower)
         )
         if not valid_bounds.any():
             return dataframe
@@ -2865,9 +2865,9 @@ class GridBotBase(DcaTpBotBase):
 
         if start_mode == "immediate":
             in_range = (
-                valid_bounds
-                & (dataframe['close'] >= lower)
-                & (dataframe['close'] <= upper)
+                    valid_bounds
+                    & (dataframe['close'] >= lower)
+                    & (dataframe['close'] <= upper)
             )
             if self._is_short:
                 dataframe.loc[in_range, col_short] = 1
@@ -2897,11 +2897,11 @@ class GridBotBase(DcaTpBotBase):
         idx_now = idx_now.clip(0, count - 1)
         idx_prev = idx_prev.clip(0, count - 1)
         valid_previous = (
-            prev_lower.notna()
-            & prev_upper.notna()
-            & (prev_lower > 0)
-            & (prev_upper > prev_lower)
-            & prev_close.notna()
+                prev_lower.notna()
+                & prev_upper.notna()
+                & (prev_lower > 0)
+                & (prev_upper > prev_lower)
+                & prev_close.notna()
         )
 
         if self._is_short:
@@ -2951,7 +2951,7 @@ class GridBotBase(DcaTpBotBase):
                     return False
             # ★ 门禁 1：动态白名单扫描/配置生效期间，或对冲联合止盈挂起期间，禁止新开仓
             if not self._is_backtesting() and self._dynamic_whitelist_enabled() and (
-                self._is_whitelist_scanning() or self._is_hedge_switch_pending()
+                    self._is_whitelist_scanning() or self._is_hedge_switch_pending()
             ):
                 logger.info(f"{GRID_TAG} [{pair}] 动态白名单扫描/生效中或对冲换币挂起，暂缓新开仓")
                 return False
@@ -2969,7 +2969,8 @@ class GridBotBase(DcaTpBotBase):
 
             # 杠杆设置：dry_run 尝试设置，实盘以交易所真实限制为准
             try:
-                if not self._is_backtesting() and hasattr(self, 'dp') and self.dp and hasattr(self.dp, 'exchange') and self.dp.exchange:
+                if not self._is_backtesting() and hasattr(self, 'dp') and self.dp and hasattr(self.dp,
+                                                                                              'exchange') and self.dp.exchange:
                     exchange = self.dp.exchange
                     target_lev = float(self.config.get('leverage', 5.0) or 5.0)
                     is_dry_run = bool(self.config.get("dry_run", False))
@@ -3063,7 +3064,7 @@ class GridBotBase(DcaTpBotBase):
                     current_time=current_time,
                     current_rate=rate,
                     proposed_leverage=1.0,
-                    max_leverage=real_max_leverage,   # ★ 关键：传真实上限，而不是 100.0
+                    max_leverage=real_max_leverage,  # ★ 关键：传真实上限，而不是 100.0
                     entry_tag=entry_tag,
                     side=side,
                 ) or 1.0)
@@ -3312,9 +3313,9 @@ class GridBotBase(DcaTpBotBase):
                             continue
                         slot_margin = (q * e) / lev if lev > 0 and e > 0 else q * e
                         is_dust = (
-                            (heal_min_qty > 0 and q < heal_min_qty)
-                            or (heal_total > 0 and q <= heal_total * 0.002)
-                            or (0 < slot_margin < 0.5)
+                                (heal_min_qty > 0 and q < heal_min_qty)
+                                or (heal_total > 0 and q <= heal_total * 0.002)
+                                or (0 < slot_margin < 0.5)
                         )
                         if is_dust and (dust_key is None or q < dust_qty):
                             dust_key, dust_qty, dust_entry = k, q, e
@@ -3374,7 +3375,7 @@ class GridBotBase(DcaTpBotBase):
                     # 否则会绕过 _trigger_dynamic_whitelist_scan 的门禁锁，
                     # 导致"平了又开"永远不换币。
                     if self._dynamic_whitelist_enabled() and (
-                        self._is_whitelist_scanning() or self._is_hedge_switch_pending()
+                            self._is_whitelist_scanning() or self._is_hedge_switch_pending()
                     ):
                         logger.info(
                             f"{GRID_TAG} [{trade.pair}] 动态白名单扫描/生效中或对冲换币挂起，暂缓网格重启"
@@ -3407,7 +3408,7 @@ class GridBotBase(DcaTpBotBase):
 
                     # ★ 保证金占用风控：超限时禁止重启首仓
                     if self._grid_margin_limit_block(
-                        trade.pair, trade, restart_price, buy_usdt
+                            trade.pair, trade, restart_price, buy_usdt
                     ):
                         return None
 
@@ -3703,11 +3704,11 @@ class GridBotBase(DcaTpBotBase):
 
                 if not exec_info["ok"]:
                     leaves_untradeable_tail = (
-                        exec_info["remaining_qty"] > 0
-                        and (
-                            exec_info["would_leave_unexitable_remainder"]
-                            or exec_info["would_leave_precision_remainder"]
-                        )
+                            exec_info["remaining_qty"] > 0
+                            and (
+                                    exec_info["would_leave_unexitable_remainder"]
+                                    or exec_info["would_leave_precision_remainder"]
+                            )
                     )
                     if len(positions) == 1 and leaves_untradeable_tail and trade_stake > 0:
                         self._pending_reduce.pop(trade.id, None)
@@ -3871,8 +3872,8 @@ class GridBotBase(DcaTpBotBase):
             # 仍越过加仓线才下单，避免陈旧行情在偏离加仓线的位置成交。
             add_price = executable_price
             should_add = (
-                (not self._is_short and add_price <= next_add_price)
-                or (self._is_short and add_price >= next_add_price)
+                    (not self._is_short and add_price <= next_add_price)
+                    or (self._is_short and add_price >= next_add_price)
             )
             if not should_add:
                 return None
@@ -3907,7 +3908,7 @@ class GridBotBase(DcaTpBotBase):
             buy_usdt_per = base_buy_usdt
             # Include the proposed order in the cap so one grid cannot overshoot it.
             if self._grid_margin_limit_block(
-                trade.pair, trade, add_price, buy_usdt_per
+                    trade.pair, trade, add_price, buy_usdt_per
             ):
                 return None
 
@@ -4084,7 +4085,7 @@ class GridBotBase(DcaTpBotBase):
                 # 动态白名单新币优先使用后端预取的专属区间
                 historical_bounds = self._historical_bounds_at(pair, current_time)
                 runtime_lower, runtime_upper = (
-                    historical_bounds or self._runtime_grid_bounds(trade.pair)
+                        historical_bounds or self._runtime_grid_bounds(trade.pair)
                 )
                 self._set(trade, "grid_dyn_lower", runtime_lower)
                 self._set(trade, "grid_dyn_upper", runtime_upper)
@@ -4215,12 +4216,12 @@ class GridBotBase(DcaTpBotBase):
                 self._clear_full_reduce_retry(trade)
                 self._set(trade, "grid_pending_reduce", [])
                 self._set(trade, "grid_deferred_reduce", [])
-                
+
                 # ★ 趋势过滤：减仓成交后标记（触发复位）
                 if self._get_bool(trade, "trend_paused", False):
                     self._set(trade, "reduced_since_pause", True)
                     logger.info(f"{GRID_TAG} 减仓触发，标记趋势过滤恢复 | Pair={trade.pair}")
-                
+
                 # ★ 尾仓整笔平仓前先按分格口径累加已实现盈亏，避免单币止盈少算
                 _rp = self._get_grid_positions(trade)
                 if _rp:
@@ -4346,16 +4347,16 @@ class GridBotBase(DcaTpBotBase):
                     closed_qty = s_qty * scale
                     remaining_qty = s_qty - closed_qty
                     gross = (s_entry - filled_price) * closed_qty if self._is_short else (
-                                                                                                    filled_price - s_entry) * closed_qty
+                                                                                                 filled_price - s_entry) * closed_qty
                     est_fee = (s_entry + filled_price) * closed_qty * (fee_rate / 2.0)
                     batch_realized_pnl += (gross - est_fee)
                     # 尘埃残量（低于交易所最小数量、或不足原格 0.5%）不再留账：
                     # 残渣格会被 deferred 机制反复并入减仓批次，最终触发
                     # "最近格覆盖全部持仓"护栏造成死锁。
                     is_dust = (
-                        remaining_qty <= 1e-12
-                        or (_rd_min_qty > 0 and remaining_qty < _rd_min_qty)
-                        or remaining_qty <= s_qty * 0.005
+                            remaining_qty <= 1e-12
+                            or (_rd_min_qty > 0 and remaining_qty < _rd_min_qty)
+                            or remaining_qty <= s_qty * 0.005
                     )
                     if is_dust:
                         positions.pop(str(idx), None)
@@ -4850,7 +4851,6 @@ class GridBotBase(DcaTpBotBase):
             logger.exception(f"{GRID_TAG} custom_exit 异常 | pair={pair}")
             return None
 
-
     # ============================================================
     # 工具函数
     # ============================================================
@@ -4985,7 +4985,7 @@ class GridBotBase(DcaTpBotBase):
                         position_amount = abs(float(getattr(trade, "amount", 0) or 0))
                         if position_amount > 0:
                             amount_step = 10.0 ** (
-                                math.floor(math.log10(position_amount)) - precision + 1
+                                    math.floor(math.log10(position_amount)) - precision + 1
                             )
                 else:
                     amount_step = 10.0 ** (-precision) if precision >= 0 else min_qty
@@ -5041,8 +5041,8 @@ class GridBotBase(DcaTpBotBase):
             )
         else:
             executable_qty = (
-                np.floor((converted_qty + amount_step * 1e-9) / amount_step)
-                * amount_step
+                    np.floor((converted_qty + amount_step * 1e-9) / amount_step)
+                    * amount_step
             )
         try:
             min_exit_stake = float(min_exit_stake or 0.0)
@@ -5253,7 +5253,6 @@ class GridBotBase(DcaTpBotBase):
             ConfigManager.set_bot_kv(self._grid_kv_key("pending_level"), None)
         except Exception:
             pass
-
 
 
 class GridBotLong(GridBotBase):
