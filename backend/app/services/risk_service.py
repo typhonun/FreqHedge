@@ -125,7 +125,7 @@ class RiskService:
         positions = PositionService.get_all_positions(bot_id=bot_id)
         if reason:
             if reason.startswith("combo_"):
-                from core.config_manager import ConfigManager
+                from app.core.config_manager import ConfigManager
 
             for pos in positions:
                 tid = pos.get("trade_id")
