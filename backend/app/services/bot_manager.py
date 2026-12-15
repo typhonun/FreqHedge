@@ -1,6 +1,7 @@
 # backend/app/services/bot_manager.py
 import sqlite3
 import json
+from contextlib import contextmanager
 from pathlib import Path
 import threading
 import socket
@@ -13,10 +14,25 @@ from app.core.strategy_registry import get_strategy
 DB_PATH = Path(DCATP_DB)
 
 
+@contextmanager
 def _conn():
-    conn = sqlite3.connect(DB_PATH)
+    """dcatp.db 连接：WAL 模式允许读写并发，busy_timeout 锁竞争时等待而非立即报错。
+
+    注意：sqlite3 连接的 with 只 commit 不 close，这里用 contextmanager 保证 finally 关闭，
+    避免写路径上连接泄漏持有事务锁导致 'database is locked'。
+    """
+    conn = sqlite3.connect(DB_PATH, timeout=30)
     conn.row_factory = sqlite3.Row
-    return conn
+    try:
+        conn.execute("PRAGMA busy_timeout=30000")
+        conn.execute("PRAGMA journal_mode=WAL")
+        yield conn
+        conn.commit()
+    except Exception:
+        conn.rollback()
+        raise
+    finally:
+        conn.close()
 
 
 _c = BOT_DEFAULTS["capital"]
