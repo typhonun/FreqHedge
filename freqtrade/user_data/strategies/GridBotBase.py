@@ -2345,6 +2345,12 @@ class GridBotBase(DcaTpBotBase):
             pass
         start_mode = str(g.get("start_mode", "grid")).lower()
         trigger_price = self._cfg_float(g, "trigger_price", 0.0)
+        # 多因子/对冲为多币种场景，单一绝对触发价无法适配各币种价位，
+        # 「触发价启动」仅手动单币模式有意义；兼容旧配置回退为网格触发
+        if start_mode == "trigger" and (
+            g.get("scanner_enabled") or g.get("hedge_mode") or g.get("dynamic_whitelist")
+        ):
+            start_mode = "grid"
 
         valid_bounds = (
             lower.notna()

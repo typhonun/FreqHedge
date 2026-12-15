@@ -365,7 +365,8 @@
             <div class="input-with-icon">
               <el-radio-group v-model="config.grid.start_mode">
                 <el-radio-button value="grid">网格触发</el-radio-button>
-                <el-radio-button value="trigger">触发价启动</el-radio-button>
+                <!-- 多因子/对冲为多币种场景，单一触发价无意义，仅手动模式可用 -->
+                <el-radio-button v-if="!isScanner" value="trigger">触发价启动</el-radio-button>
                 <el-radio-button value="immediate">立即启动</el-radio-button>
               </el-radio-group>
               <el-tooltip placement="top" effect="dark">
@@ -387,7 +388,7 @@
           </el-form-item>
         </div>
 
-        <div class="form-row" v-if="config.grid.start_mode === 'trigger'">
+        <div class="form-row" v-if="!isScanner && config.grid.start_mode === 'trigger'">
           <el-form-item label="触发价格" class="form-item-full">
             <div class="input-with-hint" style="flex-direction: row; align-items: center; gap: 12px;">
               <el-input-number
@@ -623,6 +624,18 @@ watch(
     }
   },
   { immediate: true, deep: true }
+)
+
+// 多因子/对冲模式不支持「触发价启动」（单一绝对价无法适配多币种），
+// 兼容旧配置：若值仍为 trigger，自动回退为网格触发
+watch(
+  () => [props.isScanner, props.config?.grid?.start_mode],
+  ([scanner, mode]) => {
+    if (scanner && mode === 'trigger' && props.config?.grid) {
+      props.config.grid.start_mode = 'grid'
+    }
+  },
+  { immediate: true }
 )
 const minNotionalFromApi = ref(10)
 let pairLimitsRequestId = 0
