@@ -1,7 +1,7 @@
 <template>
   <div class="grid-panel">
-    <!-- ★ 优化：取消全局的固定 label-width，让自适应和特定宽度结合 -->
-    <el-form size="small" class="compact-form" label-width="auto">
+    <!-- 统一固定 label 宽度，保证所有输入框纵向对齐 -->
+    <el-form size="small" class="compact-form" label-width="120px">
 
     <!-- ── 1. 价格区间 ── -->
     <div class="section-block">
@@ -31,20 +31,6 @@
         </div>
       </div>
 
-      <!-- 自适应区间配置（所有模式都可用） -->
-      <div class="adaptive-range-box">
-        <div class="form-row">
-          <el-form-item label="自适应区间" class="form-item-full" label-width="110px">
-            <div class="input-with-icon">
-              <el-switch v-model="config.grid.adaptive_range_enable" />
-              <el-tooltip placement="top" effect="dark" content="根据持仓交易对的波动率（ATR）自动调整网格区间：波动大时区间变宽，波动小时区间变窄">
-                <el-icon class="section-label__info"><InfoFilled /></el-icon>
-              </el-tooltip>
-            </div>
-          </el-form-item>
-        </div>
-      </div>
-
       <!-- 绝对价格输入框，启用自适应区间或多因子模式下隐藏 -->
       <div class="form-row" v-if="!isScanner && !config.grid.adaptive_range_enable">
         <el-form-item label="网格下限价" class="form-item-half">
@@ -53,6 +39,12 @@
         <el-form-item label="网格上限价" class="form-item-half">
           <el-input-number v-model="config.grid.upper_price" :min="0" :step="100" controls-position="right" class="num-input" :precision="priceInputPrecision" />
         </el-form-item>
+      </div>
+
+      <!-- 手动模式启用自适应区间时的提示（价格输入框已隐藏） -->
+      <div v-if="!isScanner && config.grid.adaptive_range_enable" class="inline-hint is-info">
+        <el-icon><InfoFilled /></el-icon>
+        自适应区间已启用：网格区间将按波动率（ATR）自动计算，详见「高级选项」
       </div>
     </div>
 
@@ -74,7 +66,7 @@
           </el-form-item>
 
           <!-- ★ 单独为此项设置更宽的 label，防止文字挤行 -->
-          <el-form-item label="最大持仓网格" class="form-item-half" label-width="100px">
+          <el-form-item label="最大持仓网格" class="form-item-half">
             <div class="input-with-icon">
               <el-input-number
                 v-model="config.grid.max_open_grids"
@@ -113,7 +105,7 @@
 
         <!-- 第三行：网格成交模式 -->
         <div class="form-row">
-          <el-form-item label="网格成交模式" class="form-item-full" label-width="120px">
+          <el-form-item label="网格成交模式" class="form-item-full">
             <div class="scalp-mode-box">
               <div class="input-with-icon">
                 <el-radio-group v-model="gridMode" size="small">
@@ -157,7 +149,7 @@
 
         <!-- 第四行：动态加仓步长 -->
         <div class="form-row">
-          <el-form-item label="动态加仓步长" class="form-item-half" label-width="120px">
+          <el-form-item label="动态加仓步长" class="form-item-half">
             <div class="input-with-icon">
               <el-switch v-model="config.grid.dynamic_step_enable" />
               <el-input-number
@@ -178,7 +170,7 @@
           </el-form-item>
 
           <!-- 加仓金额衰减（倒金字塔） -->
-          <el-form-item label="加仓金额衰减" class="form-item-half" label-width="120px">
+          <el-form-item label="加仓金额衰减" class="form-item-half">
             <div class="input-with-icon">
               <el-switch v-model="config.grid.add_size_decay_enable" />
               <el-input-number
@@ -201,7 +193,7 @@
 
         <!-- 第四行：加仓冷却 -->
         <div class="form-row">
-          <el-form-item label="加仓冷却时间" class="form-item-half" label-width="120px">
+          <el-form-item label="加仓冷却时间" class="form-item-half">
             <div class="input-with-icon">
               <el-input-number
                 v-model="config.grid.add_cooldown_minutes"
@@ -230,7 +222,7 @@
 
         <div class="form-row">
           <!-- 单交易对最大保证金占用率 -->
-          <el-form-item label="单交易对占用率" class="form-item-half" label-width="120px">
+          <el-form-item label="单交易对占用率" class="form-item-half">
             <div class="input-with-icon">
               <el-switch v-model="config.grid.pair_margin_limit_enable" />
               <el-input-number
@@ -251,7 +243,7 @@
           </el-form-item>
 
           <!-- 所有持仓最大保证金占用比例（仅多因子模式：手动模式单币无需总量限制） -->
-          <el-form-item v-if="isScanner && !isHedgeMode" label="全部持仓占用率" class="form-item-half" label-width="120px">
+          <el-form-item v-if="isScanner && !isHedgeMode" label="全部持仓占用率" class="form-item-half">
             <div class="input-with-icon">
               <el-switch v-model="config.grid.total_margin_limit_enable" />
               <el-input-number
@@ -284,7 +276,7 @@
 
         <div class="form-row">
           <!-- 单交易对整体止盈开关（仅多因子筛选模式显示，手动模式由机器人风控止盈兜底） -->
-          <el-form-item v-if="isScanner && !isHedgeMode" label="单币止盈" class="form-item-half" label-width="110px">
+          <el-form-item v-if="isScanner && !isHedgeMode" label="单币止盈" class="form-item-half">
             <div class="input-with-icon">
               <el-switch v-model="config.grid.pair_tp_enabled" />
               <el-tooltip
@@ -298,7 +290,7 @@
           </el-form-item>
 
           <!-- 做多：跌破下沿止损 -->
-          <el-form-item v-if="direction === 'long'" label="跌破下沿止损" class="form-item-half" label-width="110px">
+          <el-form-item v-if="direction === 'long'" label="跌破下沿止损" class="form-item-half">
             <div class="input-with-icon">
               <el-switch v-model="config.grid.stop_below_lower" />
               <el-tooltip placement="top" effect="dark" content="价格跌破下沿时，清空所有持仓并停止机器人">
@@ -308,7 +300,7 @@
           </el-form-item>
 
           <!-- 做空：突破上沿止损 -->
-          <el-form-item v-else label="突破上沿止损" class="form-item-half" label-width="110px">
+          <el-form-item v-else label="突破上沿止损" class="form-item-half">
             <div class="input-with-icon">
               <el-switch v-model="config.grid.stop_above_upper" />
               <el-tooltip placement="top" effect="dark" content="价格突破上沿时，清空所有持仓并停止机器人">
@@ -362,7 +354,7 @@
         </div>
       </div>
 
-      <!-- ── 4. 启动模式 ── -->
+      <!-- ── 5. 启动模式 ── -->
       <div class="section-block">
         <div class="section-header">
           <div class="section-title">启动模式</div>
@@ -418,14 +410,15 @@
         </div>
       </div>
 
-      <!-- ── 5. 高级选项 ── -->
+      <!-- ── 6. 高级选项 ── -->
       <div class="section-block">
         <div class="section-header">
           <div class="section-title">高级选项</div>
         </div>
 
+        <!-- 行1（所有模式）：入场行为 + 自适应区间 -->
         <div class="form-row">
-          <el-form-item label="网格平仓后入场" class="form-item-half" label-width="110px">
+          <el-form-item label="网格平仓后入场" class="form-item-half">
             <div class="input-with-icon">
               <el-switch v-model="config.grid.restart_after_all_tp" />
               <el-tooltip placement="top" effect="dark" content="当所有网格仓位全部止盈平仓后，如果价格继续上涨/下跌，不等待回落，直接以当前价再次买入首仓">
@@ -434,8 +427,19 @@
             </div>
           </el-form-item>
 
-          <!-- 动态白名单开关（仅多因子模式显示） -->
-          <el-form-item v-if="isScanner && !isHedgeMode" label="动态白名单" class="form-item-half" label-width="110px">
+          <el-form-item label="自适应区间" class="form-item-half">
+            <div class="input-with-icon">
+              <el-switch v-model="config.grid.adaptive_range_enable" />
+              <el-tooltip placement="top" effect="dark" content="根据持仓交易对的波动率（ATR）自动调整网格区间：波动大时区间变宽，波动小时区间变窄。启用后手动模式的上下限价输入框失效">
+                <el-icon class="section-label__info"><InfoFilled /></el-icon>
+              </el-tooltip>
+            </div>
+          </el-form-item>
+        </div>
+
+        <!-- 行2（多因子非对冲）：动态白名单 + 刷新间隔 -->
+        <div v-if="isScanner && !isHedgeMode" class="form-row">
+          <el-form-item label="动态白名单" class="form-item-half">
             <div class="input-with-icon">
               <el-switch v-model="config.grid.dynamic_whitelist" />
               <el-tooltip placement="top" effect="dark" content="平仓后或按设定间隔自动重新扫描，选择最优交易对替换白名单">
@@ -443,11 +447,25 @@
               </el-tooltip>
             </div>
           </el-form-item>
+
+          <el-form-item label="刷新间隔(h)" class="form-item-half">
+            <div class="input-with-icon">
+              <el-input-number
+                v-model="config.grid.dynamic_whitelist_interval_hours"
+                :min="0" :max="24" :step="1" :precision="0"
+                controls-position="right" class="num-input"
+                :disabled="!config.grid.dynamic_whitelist"
+              />
+              <el-tooltip placement="top" effect="dark" content="定时重新扫描换币的间隔（小时），默认 2h；设为 0 则仅在平仓时触发">
+                <el-icon class="section-label__info"><InfoFilled /></el-icon>
+              </el-tooltip>
+            </div>
+          </el-form-item>
         </div>
 
-        <!-- 对冲模式：联合止盈换币（combo_tp 触发后是否自动换币） -->
+        <!-- 行3（对冲）：联合止盈换币 -->
         <div v-if="isScanner && isHedgeMode" class="form-row">
-          <el-form-item label="联合止盈换币" class="form-item-half" label-width="110px">
+          <el-form-item label="联合止盈换币" class="form-item-half">
             <div class="input-with-icon">
               <el-switch v-model="config.grid.hedge_joint_switch" />
               <el-tooltip placement="top" effect="dark" content="开启：组合风控「联合止盈」达标统一平仓后，重新扫描并同步切换对冲币；关闭：不自动换币">
@@ -457,27 +475,10 @@
           </el-form-item>
         </div>
 
-        <!-- 动态白名单刷新间隔（仅多因子 + 开启动态白名单 + 非对冲模式时显示；对冲仅联合止盈触发，无定时刷新） -->
-        <div v-if="isScanner && config.grid.dynamic_whitelist && !isHedgeMode" class="form-row">
-          <el-form-item label="刷新间隔(h)" class="form-item-half" label-width="110px">
-            <div class="input-with-icon">
-              <el-input-number
-                v-model="config.grid.dynamic_whitelist_interval_hours"
-                :min="0" :max="24" :step="1" :precision="0"
-                controls-position="right" class="num-input"
-              />
-              <el-tooltip placement="top" effect="dark" content="定时重新扫描换币的间隔（小时），默认 2h；设为 0 则仅在平仓时触发">
-                <el-icon class="section-label__info"><InfoFilled /></el-icon>
-              </el-tooltip>
-            </div>
-          </el-form-item>
-        </div>
-
+        <!-- 行4（所有模式）：区间追踪 -->
         <div class="form-row">
-          <!-- 向上追踪 -->
-          <el-form-item label="向上追踪" class="form-item-half" label-width="130px">
+          <el-form-item label="向上追踪" class="form-item-half">
             <div class="input-with-icon">
-              <!-- 删掉 :disabled -->
               <el-switch v-model="config.grid.trailing_up" />
               <el-tooltip placement="top" effect="dark" content="当前周期收盘价涨破网格上沿后，每根 K 线向上平移一格，直到区间重新包住价格">
                 <el-icon class="section-label__info"><InfoFilled /></el-icon>
@@ -485,10 +486,8 @@
             </div>
           </el-form-item>
 
-          <!-- 向下追踪 -->
-          <el-form-item label="向下追踪" class="form-item-half" label-width="130px">
+          <el-form-item label="向下追踪" class="form-item-half">
             <div class="input-with-icon">
-              <!-- 删掉 :disabled -->
               <el-switch v-model="config.grid.trailing_down" />
               <el-tooltip placement="top" effect="dark" content="当前周期收盘价跌破网格下沿后，每根 K 线向下平移一格，直到区间重新包住价格">
                 <el-icon class="section-label__info"><InfoFilled /></el-icon>
@@ -497,9 +496,9 @@
           </el-form-item>
         </div>
 
-        <!-- 趋势过滤 -->
+        <!-- 行5（所有模式）：趋势过滤 -->
         <div class="form-row">
-          <el-form-item label="趋势过滤" class="form-item-half" label-width="130px">
+          <el-form-item label="趋势过滤" class="form-item-half">
             <div class="input-with-icon">
               <el-switch v-model="config.grid.trend_filter.enabled" />
               <el-tooltip placement="top" effect="dark">
@@ -514,7 +513,7 @@
         </div>
       </div>
 
-      <!-- ── 6. 网格预览（可折叠） ── -->
+      <!-- ── 7. 网格预览（可折叠） ── -->
       <div v-if="gridPreview" class="grid-preview-wrapper">
         <div class="grid-preview-header" @click="showGridPreview = !showGridPreview">
           <div class="grid-preview-title">
@@ -1454,15 +1453,6 @@ const pairTpHintText = computed(() => {
   color: var(--el-text-color-placeholder);
   font-variant-numeric: tabular-nums;
   margin-left: 8px;
-}
-
-/* 自适应区间配置框 */
-.adaptive-range-box {
-  margin-top: 12px;
-  padding: 12px;
-  background-color: var(--el-fill-color-light);
-  border-radius: 6px;
-  border: 1px solid var(--el-border-color-lighter);
 }
 
 /* ★ 统一的行内图标布局 */
