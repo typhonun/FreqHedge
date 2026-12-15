@@ -511,6 +511,19 @@
               </el-tooltip>
             </div>
           </el-form-item>
+          <el-form-item v-if="config.grid.trend_filter?.enabled" label="EMA结构过滤" class="form-item-half">
+            <div class="input-with-icon">
+              <el-switch v-model="config.grid.trend_filter.ema_enable" />
+              <el-tooltip placement="top" effect="dark">
+                <template #content>
+                  4h EMA20/50/100 小中大周期排列结构过滤<br/>
+                  做空遇多头排列/做多遇空头排列时阻断加仓与开仓<br/>
+                  连续2根确认进入，收盘价收复EMA50±0.5×ATR连续2根解除
+                </template>
+                <el-icon class="section-label__info"><InfoFilled /></el-icon>
+              </el-tooltip>
+            </div>
+          </el-form-item>
         </div>
       </div>
 
@@ -613,6 +626,18 @@ watch(
       grid.trend_filter = {
         enabled: false,
       }
+    }
+    // EMA 结构过滤子参数兜底（旧配置可能缺失）
+    if (grid?.trend_filter) {
+      const tf = grid.trend_filter
+      if (tf.ema_enable === undefined) tf.ema_enable = false
+      if (tf.ema_fast === undefined) tf.ema_fast = 20
+      if (tf.ema_mid === undefined) tf.ema_mid = 50
+      if (tf.ema_slow === undefined) tf.ema_slow = 100
+      if (tf.ema_enter_bars === undefined) tf.ema_enter_bars = 2
+      if (tf.ema_exit_bars === undefined) tf.ema_exit_bars = 2
+      if (tf.ema_exit_atr_buffer === undefined) tf.ema_exit_atr_buffer = 0.5
+      if (tf.ema_max_block_hours === undefined) tf.ema_max_block_hours = 72
     }
     // 初始化自适应区间默认值
     if (grid && grid.adaptive_range_enable) {

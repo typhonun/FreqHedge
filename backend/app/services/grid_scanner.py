@@ -36,13 +36,24 @@ class GridScanner:
     _SOFT_SCORE_RET_THRESHOLD = 8.0   # 涨跌幅超过 8% 才开始扣分
     _SOFT_SCORE_EMA_THRESHOLD = 6.0   # EMA 偏离超过 6% 才开始扣分
 
+    # EMA 小/中/大周期排列（与策略侧 trend_filter.ema_* 及 HistoricalScanner 同参数）
+    _EMA_FAST = 20
+    _EMA_MID = 50
+    _EMA_SLOW = 100
+    # 顺向排列加分 / 逆向弱排列扣分
+    _EMA_ALIGN_BONUS = 10.0
+    _EMA_ADVERSE_PENALTY = 5.0
+    # 对冲打分：强单边排列（多头或空头）扣分
+    _HEDGE_EMA_PENALTY = 15.0
+
     def __init__(self):
         self.exchange = ccxt.binance({
             'enableRateLimit': True,
             'options': {'defaultType': 'future'}
         })
         self.timeframe = '4h'
-        self.limit = 90
+        # 150 根 4h ≈ 25 天：保证 EMA100 有足够预热（策略侧同参数 20/50/100）
+        self.limit = 150
         self._cache_lock = threading.Lock()
         self._range_cache = {}
         self._mcap_cache = {'ts': 0.0, 'data': None}
@@ -273,6 +284,33 @@ class GridScanner:
     _SCORE_STRICT = 55.0
     _SCORE_MIN = 35.0
 
+    @classmethod
+    def _ema_stack(cls, close):
+        """EMA 小/中/大周期排列：返回 (stack, ema_mid_dev_pct)。
+        stack ∈ {'bull','bear','mixed'}；ema_mid_dev_pct = 价格相对 EMA中轨 的偏离%。
+        与策略侧 _ema_stack_signal 的排列定义逐字一致（span 20/50/100，adjust=False）。"""
+        try:
+            c = pd.to_numeric(pd.Series(close), errors='coerce')
+            ema_f = c.ewm(span=cls._EMA_FAST, adjust=False).mean()
+            ema_m = c.ewm(span=cls._EMA_MID, adjust=False).mean()
+            ema_s = c.ewm(span=cls._EMA_SLOW, adjust=False).mean()
+            fl, ml, sl, cl = (
+                float(ema_f.iloc[-1]), float(ema_m.iloc[-1]),
+                float(ema_s.iloc[-1]), float(c.iloc[-1]),
+            )
+            vals = (fl, ml, sl, cl)
+            if not all(np.isfinite(vals)) or ml <= 0:
+                return 'mixed', 0.0
+            if fl > ml > sl and cl > fl:
+                stack = 'bull'
+            elif fl < ml < sl and cl < fl:
+                stack = 'bear'
+            else:
+                stack = 'mixed'
+            return stack, round((cl / ml - 1.0) * 100.0, 3)
+        except Exception:
+            return 'mixed', 0.0
+
     def _position_score(self, range_pos, direction):
         """
         小周期相对位置赋分：
@@ -339,6 +377,21 @@ class GridScanner:
             adx = float(c.get('adx', 0.0) or 0.0)
             score += 20.0 + min(15.0, max(0.0, adx - 20.0) * 0.75)
 
+        # EMA 小中大周期排列：顺向加分，逆向弱排列扣分
+        # （强逆向排列已在 _select_candidates 硬过滤剔除，到不了这里）
+        stack = c.get('ema_stack')
+        ema50_dev = float(c.get('ema50_dev_pct', 0.0) or 0.0)
+        if direction == 'SHORT':
+            if stack == 'bear':
+                score += self._EMA_ALIGN_BONUS
+            elif stack == 'mixed' and ema50_dev > 0:
+                score -= self._EMA_ADVERSE_PENALTY
+        else:
+            if stack == 'bull':
+                score += self._EMA_ALIGN_BONUS
+            elif stack == 'mixed' and ema50_dev < 0:
+                score -= self._EMA_ADVERSE_PENALTY
+
         score += self._position_score(float(c.get('range_pos', 0.5) or 0.5), direction)
 
         f_delta, f_veto = self._funding_score(c.get('funding_rate'), direction)
@@ -393,6 +446,12 @@ class GridScanner:
         scored = []
         for c in pool:
             if c.get('regime') not in allowed_regimes:
+                continue
+            # EMA 小中大周期强排列硬过滤：做空避开已确立的多头趋势，做多反之
+            stack = c.get('ema_stack')
+            if direction == 'SHORT' and stack == 'bull':
+                continue
+            if direction == 'LONG' and stack == 'bear':
                 continue
             # Z-Score 过度延伸保护：多头不追 z>1.5 的过热币，空头不追 z<-1.5 的超跌币
             z = float(c.get('z_score', 0.0) or 0.0)
@@ -517,6 +576,9 @@ class GridScanner:
                 else 0.0
             )
 
+            # EMA 小/中/大周期排列（与策略侧 trend_filter.ema_* 同参数同定义）
+            ema_stack, ema50_dev_pct = self._ema_stack(df['close'])
+
             # 波动/震荡适配基础分（均值回归因子只对震荡市有意义，故 clamp 非负）
             base_score = (min(30, atr_pct * 3)
                           + max(0.0, (0.5 - hurst)) * 80
@@ -542,6 +604,8 @@ class GridScanner:
                 'ret_6b_pct': round(ret_6b_pct, 2),
                 'ret_12b_pct': round(ret_12b_pct, 2),
                 'ema20_dev_pct': round(ema20_dev_pct, 2),
+                'ema_stack': ema_stack,
+                'ema50_dev_pct': ema50_dev_pct,
             }
         except Exception:
             return None
@@ -660,6 +724,9 @@ class GridScanner:
             score += 20.0
         elif regime in ('up', 'down'):
             score -= 15.0
+        # EMA 小中大周期强排列（多头或空头）= 单边趋势，对冲双腿一亏一赚还付资金费
+        if c.get('ema_stack') in ('bull', 'bear'):
+            score -= self._HEDGE_EMA_PENALTY
         # 低 Hurst（均值回归）：0.5 -> 6 分，0.4 -> 12 分，封顶 ~36 分
         score += max(0.0, (0.60 - hurst)) * 60.0
 

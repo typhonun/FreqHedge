@@ -75,6 +75,7 @@ class GridBotBase(DcaTpBotBase):
         self._trend_filter_4h_frame_cache = {}  # {pair: {'bucket': int, 'frame': DataFrame}}
         self._trend_data_warned = set()  # {pair} 4h 数据缺失告警限频
         self._trend_entry_block_logged = set()  # {pair} 入场趋势拦截限频日志
+        self._ema_data_warned = set()  # {pair} EMA 过滤数据不足告警限频
 
         # 自适应区间状态
         self._adaptive_range_cache = {}  # {pair: {'bucket': int, 'lower': float, 'upper': float}}
@@ -196,7 +197,11 @@ class GridBotBase(DcaTpBotBase):
             f"({self._cfg_float(g, 'pair_margin_ratio', 10.0):.1f}%) | "
             f"全部占用率={'开' if g.get('total_margin_limit_enable') else '关'}"
             f"({self._cfg_float(g, 'total_margin_ratio', 0.0):.1f}%) | "
-            f"max_open_grids={self._cfg_int(g, 'max_open_grids', 0)}"
+            f"max_open_grids={self._cfg_int(g, 'max_open_grids', 0)} | "
+            f"EMA结构过滤={'开' if tf_cfg.get('ema_enable') else '关'}"
+            f"({self._cfg_int(tf_cfg, 'ema_fast', 20)}/"
+            f"{self._cfg_int(tf_cfg, 'ema_mid', 50)}/"
+            f"{self._cfg_int(tf_cfg, 'ema_slow', 100)}@4h)"
         )
 
         # 启动时若网格边界缺失且启用 smart_range_mode，立即后台预取各币区间
@@ -466,7 +471,9 @@ class GridBotBase(DcaTpBotBase):
             grid_cfg = cfg.get("grid", cfg) if isinstance(cfg, dict) else {}
             trend_cfg = grid_cfg.get("trend_filter", {}) if isinstance(grid_cfg, dict) else {}
             need_4h = bool(
-                (isinstance(trend_cfg, dict) and trend_cfg.get("enabled", False))
+                (isinstance(trend_cfg, dict) and (
+                    trend_cfg.get("enabled", False) or trend_cfg.get("ema_enable", False)
+                ))
                 or (isinstance(grid_cfg, dict) and grid_cfg.get("adaptive_range_enable", False))
             )
             if need_4h:
@@ -1655,6 +1662,154 @@ class GridBotBase(DcaTpBotBase):
             else:
                 return ret_6b > -resume_thresh
 
+    # ============================================================
+    # EMA 小/中/大周期排列结构过滤（4h 已收盘 K 线，实盘回测同口径）
+    # ============================================================
+    def _ema_filter_enabled(self) -> bool:
+        g = self._grid_cfg()
+        tf = g.get("trend_filter") or {}
+        return bool(tf.get("ema_enable", False))
+
+    def _ema_filter_params(self):
+        """返回 (fast, mid, slow, enter_bars, exit_bars, atr_buffer, max_block_hours)"""
+        g = self._grid_cfg()
+        tf = g.get("trend_filter") or {}
+        fast = max(2, self._cfg_int(tf, "ema_fast", 20))
+        mid = max(fast + 1, self._cfg_int(tf, "ema_mid", 50))
+        slow = max(mid + 1, self._cfg_int(tf, "ema_slow", 100))
+        enter = max(1, self._cfg_int(tf, "ema_enter_bars", 2))
+        exit_bars = max(1, self._cfg_int(tf, "ema_exit_bars", 2))
+        buffer = max(0.0, self._cfg_float(tf, "ema_exit_atr_buffer", 0.5))
+        max_hours = max(0.0, self._cfg_float(tf, "ema_max_block_hours", 72.0))
+        return fast, mid, slow, enter, exit_bars, buffer, max_hours
+
+    def _ema_stack_signal(self, pair, current_time=None):
+        """EMA 多周期排列信号。返回 dict 或 None（未启用/数据不足，fail-open）。
+
+        字段：
+          stack         最后一根已收盘 4h 的排列 'bull'/'bear'/'mixed'
+          adverse_enter 最近 enter_bars 根连续满足逆向排列（做空=bull / 做多=bear）
+          exit_ready    最近 exit_bars 根连续满足复位条件
+                        （做空：收盘 < EMA中轨 - buffer×ATR；做多镜像）
+          enter_bars    进入确认所需连续根数（日志用）
+          candle_ts     最后一根已收盘 4h 时间戳（状态迁移按 K 线绑定）
+        """
+        if not self._ema_filter_enabled():
+            return None
+        fast, mid, slow, enter_bars, exit_bars, buffer, _ = self._ema_filter_params()
+        df = self._get_4h_frame(pair, current_time)
+        k = max(enter_bars, exit_bars, 3)
+        if df is None or len(df) < slow + k + 2 or "close" not in df:
+            if pair not in self._ema_data_warned:
+                self._ema_data_warned.add(pair)
+                logger.warning(
+                    f"{GRID_TAG} [{pair}] EMA结构过滤已启用但 4h 数据不足"
+                    f"（需>{slow + k + 2} 根已收盘K线），该过滤暂不生效"
+                )
+            return None
+        try:
+            close = df["close"].astype(float)
+            ema_f = close.ewm(span=fast, adjust=False).mean()
+            ema_m = close.ewm(span=mid, adjust=False).mean()
+            ema_s = close.ewm(span=slow, adjust=False).mean()
+            high = df["high"].astype(float)
+            low = df["low"].astype(float)
+            tr = pd.concat(
+                [high - low, (high - close.shift()).abs(), (low - close.shift()).abs()],
+                axis=1,
+            ).max(axis=1)
+            atr = tr.rolling(14).mean()
+
+            f_t = ema_f.iloc[-k:]
+            m_t = ema_m.iloc[-k:]
+            s_t = ema_s.iloc[-k:]
+            c_t = close.iloc[-k:]
+            a_t = atr.iloc[-k:]
+
+            bull_rows = (f_t > m_t) & (m_t > s_t) & (c_t > f_t)
+            bear_rows = (f_t < m_t) & (m_t < s_t) & (c_t < f_t)
+            adverse_rows = bull_rows if self._is_short else bear_rows
+            if self._is_short:
+                exit_rows = c_t < (m_t - buffer * a_t)
+            else:
+                exit_rows = c_t > (m_t + buffer * a_t)
+
+            def _all_last(rows, n):
+                seg = rows.iloc[-n:]
+                return bool(seg.notna().all() and seg.all())
+
+            last_bull = bool(bull_rows.iloc[-1]) if len(bull_rows) else False
+            last_bear = bool(bear_rows.iloc[-1]) if len(bear_rows) else False
+            return {
+                "stack": "bull" if last_bull else ("bear" if last_bear else "mixed"),
+                "adverse_enter": _all_last(adverse_rows, enter_bars),
+                "exit_ready": _all_last(exit_rows, exit_bars),
+                "enter_bars": enter_bars,
+                "candle_ts": str(df["date"].iloc[-1]),
+            }
+        except Exception:
+            return None
+
+    def _update_ema_block(self, trade, current_time=None) -> bool:
+        """EMA 结构过滤状态机，返回 True 表示当前应阻断加仓/重启。
+
+        - 进入：最近 enter_bars 根已收盘 4h 连续逆向排列 → 置位 ema_blocked
+        - 解除：最近 exit_bars 根连续收盘价越过 EMA中轨±ATR缓冲，
+                或阻断超过 ema_max_block_hours 强制复核
+        - 状态迁移按 candle_ts（最后一根已收盘 4h）绑定，同 K 线内不重复迁移；
+          解除后需先见到一根非逆向 K 线（ema_rearm）才允许再次阻断，防缠绕抖动；
+          减仓成交不复位本标志。
+        """
+        sig = self._ema_stack_signal(trade.pair, current_time)
+        if sig is None:
+            return self._get_bool(trade, "ema_blocked", False)
+        _, _, _, _, _, _, max_hours = self._ema_filter_params()
+        now_ts = current_time.timestamp() if current_time is not None else time.time()
+        blocked = self._get_bool(trade, "ema_blocked", False)
+
+        # 超时兜底：阻断超上限强制复核（同 K 线内也生效）
+        if blocked and max_hours > 0:
+            since = self._get_float(trade, "ema_blocked_since", 0.0)
+            if since > 0 and (now_ts - since) >= max_hours * 3600.0:
+                logger.info(
+                    f"{GRID_TAG} [{trade.pair}] EMA结构阻断超时{max_hours:.0f}h，强制复核"
+                )
+                self._set(trade, "ema_blocked", False)
+                self._set(trade, "ema_blocked_since", 0.0)
+                self._set(trade, "ema_rearm", False)
+                blocked = False
+
+        candle_key = str(sig.get("candle_ts") or "")
+        if candle_key and str(self._get(trade, "ema_last_candle", "")) == candle_key:
+            return blocked
+        self._set(trade, "ema_last_candle", candle_key)
+
+        if blocked:
+            if sig.get("exit_ready"):
+                logger.info(
+                    f"{GRID_TAG} [{trade.pair}] EMA结构过滤解除 | "
+                    f"收盘价连续{self._ema_filter_params()[4]}根收复EMA中轨±ATR缓冲"
+                )
+                self._set(trade, "ema_blocked", False)
+                self._set(trade, "ema_blocked_since", 0.0)
+                self._set(trade, "ema_rearm", False)
+                blocked = False
+        else:
+            adverse = bool(sig.get("adverse_enter"))
+            if not adverse:
+                self._set(trade, "ema_rearm", True)
+            elif self._get_bool(trade, "ema_rearm", True):
+                self._set(trade, "ema_blocked", True)
+                self._set(trade, "ema_blocked_since", now_ts)
+                stack_cn = "多头" if self._is_short else "空头"
+                side_cn = "空仓加仓/开仓" if self._is_short else "多仓加仓/开仓"
+                logger.warning(
+                    f"{GRID_TAG} [{trade.pair}] 4h EMA小中大周期呈{stack_cn}排列"
+                    f"（连续{sig.get('enter_bars')}根已收盘K线确认），阻断{side_cn}"
+                )
+                blocked = True
+        return blocked
+
     def _check_trend_resume_and_recalc(self, trade, current_rate, current_time=None) -> bool:
         """检查趋势是否和缓，如果是则智能重算网格"""
         if not self._is_trend_settled(trade.pair, current_time):
@@ -2069,15 +2224,25 @@ class GridBotBase(DcaTpBotBase):
         return 0.0
 
     def _grid_allocated_funds(self) -> float:
-        """分配给本机器人的可用资金：优先取配置的 dry_run_wallet（=机器人分配资金），
-        缺失时回退钱包总额。"""
+        """占用率分母：机器人可用资金，取「配置分配资金 dry_run_wallet」与
+        「当前钱包净值」的较小值——
+        - 亏损后净值下降 → 上限随净值收紧，防止按初始资金虚高额度继续加仓；
+        - 盈利或多 bot 共用交易所账户时不超过配置的分配资金，避免分母被账户总额撑大；
+        - 钱包数据不可用（启动初期/异常）时回退配置资金。
+        实盘读真实钱包、回测读模拟钱包，同一函数同一口径。"""
         try:
             v = float((self.config or {}).get("dry_run_wallet", 0) or 0)
-            if v > 0 and np.isfinite(v):
-                return v
+            if not np.isfinite(v) or v <= 0:
+                v = 0.0
         except Exception:
-            pass
-        return self._collateral_total()
+            v = 0.0
+        try:
+            equity = self._collateral_total()
+        except Exception:
+            equity = 0.0
+        if equity > 0 and np.isfinite(equity):
+            return min(v, equity) if v > 0 else equity
+        return v
 
     def _trade_margin_usdt(self, trade, price=None) -> float:
         """单个交易的保证金占用（USDT）。优先用 freqtrade 维护的 stake_amount，
@@ -2127,13 +2292,10 @@ class GridBotBase(DcaTpBotBase):
         日志仅在命中集合变化时输出，防止每根 K 线刷屏。"""
         g = self._grid_cfg()
         pair_en = bool(g.get("pair_margin_limit_enable", False))
-        # 全部持仓占用率仅多因子模式有意义：手动模式单币运行（无 smart_range_mode），
-        # 与单交易对限制重复，直接忽略
-        total_en = (
-            bool(g.get("total_margin_limit_enable", False))
-            and bool(g.get("smart_range_mode"))
-            and not bool(g.get("hedge_mode"))
-        )
+        # 全部持仓占用率以显式开关为准，不再隐式依赖 smart_range_mode/hedge_mode：
+        # 实盘每个 bot 是独立进程，只能统计本进程持仓（对冲两腿各自计量）；
+        # 手动单币模式下与单对限制口径重叠但无害。
+        total_en = bool(g.get("total_margin_limit_enable", False))
         key = pair or (getattr(trade, "pair", "") or "")
         if not (pair_en or total_en):
             self._margin_limit_active.pop(key, None)
@@ -2667,6 +2829,21 @@ class GridBotBase(DcaTpBotBase):
                 return False
             self._trend_entry_block_logged.discard(f"trend_entry_{pair}")
 
+            # ★ EMA 结构过滤（入场侧）：与加仓共用同一 4h 排列判定，
+            #   最近 enter_bars 根已收盘 4h 连续逆向排列时拒绝开新仓。
+            if self._ema_filter_enabled():
+                ema_sig = self._ema_stack_signal(pair, current_time)
+                if ema_sig and ema_sig.get("adverse_enter"):
+                    ema_log_key = f"ema_entry_{pair}"
+                    if ema_log_key not in self._trend_entry_block_logged:
+                        stack_cn = "多头" if self._is_short else "空头"
+                        logger.warning(
+                            f"{GRID_TAG} [{pair}] 4h EMA小中大周期呈{stack_cn}排列，拒绝开仓"
+                        )
+                        self._trend_entry_block_logged.add(ema_log_key)
+                    return False
+                self._trend_entry_block_logged.discard(f"ema_entry_{pair}")
+
             self._last_candle_str[pair] = candle_str
             return True
         except Exception:
@@ -2753,6 +2930,12 @@ class GridBotBase(DcaTpBotBase):
                     logger.warning(f"{GRID_TAG} {reason} | Pair={trade.pair}")
                 # 暂停只限制加仓/重启，不能 return，否则止盈减仓也会被一起冻结。
                 trend_blocked = self._get_bool(trade, "trend_paused", False)
+
+            # ★ EMA 多周期排列结构过滤：独立于动量暂停的持久化闸门，
+            #   做空遇 4h 多头排列 / 做多遇空头排列时阻断加仓与重启；
+            #   减仓分支不受影响（本标志只在下方加仓/重启处生效）。
+            if self._ema_filter_enabled() and self._update_ema_block(trade, current_time):
+                trend_blocked = True
 
             g = self._grid_cfg()
 
