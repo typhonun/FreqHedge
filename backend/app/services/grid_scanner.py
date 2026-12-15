@@ -26,11 +26,21 @@ class GridScanner:
     _SHORT_MAX_RET_6B = 20.0     # 近 6 根 4h（约 24h）累计涨幅超过此值，禁止做空
     _SHORT_MAX_RET_12B = 35.0    # 近 12 根 4h（约 48h）累计涨幅超过此值，禁止做空
     _SHORT_MAX_EMA20_DEV = 12.0  # 价格高出 EMA20 超过此比例，禁止做空
+    _SHORT_MAX_EMA20_ATR_DEV = 3.0  # 价格高出 EMA20 超过 3×ATR(4h)，禁止做空（乖离爆点）
 
     # 做多防暴跌硬过滤阈值（仅长周期，极端情况才拦截）
     _LONG_MIN_RET_6B = -20.0     # 近 6 根 4h（约 24h）累计跌幅超过此值，禁止做多
     _LONG_MIN_RET_12B = -35.0    # 近 12 根 4h（约 48h）累计跌幅超过此值，禁止做多
     _LONG_MIN_EMA20_DEV = -12.0  # 价格低于 EMA20 超过此比例，禁止做多
+    _LONG_MIN_EMA20_ATR_DEV = -3.0  # 价格低于 EMA20 超过 3×ATR(4h)，禁止做多（乖离爆点）
+
+    # 乖离爆点软扣分触发阈值（×ATR(4h)，超过才开始扣分）
+    _SOFT_SCORE_EMA_ATR_THRESHOLD = 2.0
+
+    # 拥挤侧资金费率（逼空/轧空风险，与持有成本费率正交）：
+    # 做空怕 funding 为正（多头拥挤付费），做多怕 funding 为负（空头拥挤付费）
+    _SQUEEZE_FUNDING_VETO = 0.0005  # 0.05% / 8h 直接否决
+    _SQUEEZE_FUNDING_WARN = 0.0002  # 0.02% / 8h 开始线性扣分，最大 -20
 
     # 软扣分触发阈值（超过此值才开始扣分，避免正常波动也被扣分）
     _SOFT_SCORE_RET_THRESHOLD = 8.0   # 涨跌幅超过 8% 才开始扣分
@@ -354,6 +364,27 @@ class GridScanner:
         penalty = min(30.0, (bad - self._FUNDING_WARN) / (self._FUNDING_VETO - self._FUNDING_WARN) * 30.0)
         return -penalty, False
 
+    def _squeeze_funding_score(self, funding_rate, direction):
+        """
+        拥挤侧资金费率惩罚（逼空/轧空风险，与 _funding_score 的持有成本正交）：
+        做空时 funding 为正 = 多头拥挤付费，逼空燃料，越高越伤；
+        做多时 funding 为负 = 空头拥挤付费，轧空燃料，越负越伤。
+        返回 (score_delta, vetoed)
+        """
+        if funding_rate is None:
+            return 0.0, False
+        bad = funding_rate if direction == 'SHORT' else -funding_rate
+        if bad <= 0:
+            return 0.0, False
+        if bad >= self._SQUEEZE_FUNDING_VETO:
+            return -999.0, True
+        if bad <= self._SQUEEZE_FUNDING_WARN:
+            return 0.0, False
+        # 0.02%~0.05% 之间线性扣分，最大 -20
+        penalty = min(20.0, (bad - self._SQUEEZE_FUNDING_WARN)
+                      / (self._SQUEEZE_FUNDING_VETO - self._SQUEEZE_FUNDING_WARN) * 20.0)
+        return -penalty, False
+
     def _extreme_score(self, bar_range, bar_ret, cum_ret):
         """极端行情：触发否决阈值返回 None（应剔除），否则返回扣分值"""
         if (bar_range >= self._EXTREME_VETO['bar_range']
@@ -399,6 +430,12 @@ class GridScanner:
         if f_veto:
             return None
 
+        # 拥挤侧资金费率（逼空/轧空风险）：与持有成本费率独立判定
+        s_delta, s_veto = self._squeeze_funding_score(c.get('funding_rate'), direction)
+        score += s_delta
+        if s_veto:
+            return None
+
         e_penalty = self._extreme_score(
             float(c.get('bar_range_pct', 0.0) or 0.0),
             float(c.get('bar_ret_pct', 0.0) or 0.0),
@@ -411,6 +448,7 @@ class GridScanner:
         # 动量偏离软扣分（分段式，仅对接近硬阈值的标的扣分，避免正常波动也被扣）
         ret_6b = float(c.get('ret_6b_pct', 0.0) or 0.0)
         ema_dev = float(c.get('ema20_dev_pct', 0.0) or 0.0)
+        ema_atr_dev = float(c.get('ema20_atr_dev', 0.0) or 0.0)
 
         if direction == 'SHORT':
             # 做空：涨幅越大扣分越多，但只在超过阈值后才开始扣
@@ -420,6 +458,10 @@ class GridScanner:
             if ema_dev > self._SOFT_SCORE_EMA_THRESHOLD:
                 excess = ema_dev - self._SOFT_SCORE_EMA_THRESHOLD
                 score -= min(6.0, excess * 0.6)  # 最大扣 6 分
+            # 乖离爆点（EMA20 偏离 ×ATR 归一化）：价格被甩离均线越远越伤
+            if ema_atr_dev > self._SOFT_SCORE_EMA_ATR_THRESHOLD:
+                excess = ema_atr_dev - self._SOFT_SCORE_EMA_ATR_THRESHOLD
+                score -= min(8.0, excess * 4.0)  # 最大扣 8 分
         else:
             # 做多：跌幅越大扣分越多
             if ret_6b < -self._SOFT_SCORE_RET_THRESHOLD:
@@ -428,6 +470,9 @@ class GridScanner:
             if ema_dev < -self._SOFT_SCORE_EMA_THRESHOLD:
                 excess = abs(ema_dev + self._SOFT_SCORE_EMA_THRESHOLD)
                 score -= min(6.0, excess * 0.6)
+            if ema_atr_dev < -self._SOFT_SCORE_EMA_ATR_THRESHOLD:
+                excess = abs(ema_atr_dev + self._SOFT_SCORE_EMA_ATR_THRESHOLD)
+                score -= min(8.0, excess * 4.0)
 
         return score
 
@@ -470,18 +515,23 @@ class GridScanner:
             ret_6b = float(c.get('ret_6b_pct', 0.0) or 0.0)
             ret_12b = float(c.get('ret_12b_pct', 0.0) or 0.0)
             ema_dev = float(c.get('ema20_dev_pct', 0.0) or 0.0)
+            ema_atr_dev = float(c.get('ema20_atr_dev', 0.0) or 0.0)
 
             if direction == 'SHORT':
-                # 做空：仅拦截极端暴涨/严重超买
+                # 做空：仅拦截极端暴涨/严重超买/乖离爆点
                 if ret_6b >= self._SHORT_MAX_RET_6B or ret_12b >= self._SHORT_MAX_RET_12B:
                     continue
                 if ema_dev >= self._SHORT_MAX_EMA20_DEV:
                     continue
+                if ema_atr_dev >= self._SHORT_MAX_EMA20_ATR_DEV:
+                    continue
             elif direction == 'LONG':
-                # 做多：仅拦截极端暴跌/严重超卖
+                # 做多：仅拦截极端暴跌/严重超卖/乖离爆点
                 if ret_6b <= self._LONG_MIN_RET_6B or ret_12b <= self._LONG_MIN_RET_12B:
                     continue
                 if ema_dev <= self._LONG_MIN_EMA20_DEV:
+                    continue
+                if ema_atr_dev <= self._LONG_MIN_EMA20_ATR_DEV:
                     continue
 
             score = self._candidate_score(c, direction)
@@ -567,12 +617,18 @@ class GridScanner:
                 else ret_6b_pct
             )
 
-            # 相对 EMA20 的偏离度（%）
+            # 相对 EMA20 的偏离度（%）与 ATR 归一化乖离（×ATR(4h)，乖离爆点）
             ema20_series = df['close'].ewm(span=20, adjust=False).mean()
             ema20_last = float(ema20_series.iloc[-1]) if len(ema20_series) > 0 else float(price)
             ema20_dev_pct = (
                 (float(price) / ema20_last - 1.0) * 100.0
                 if ema20_last > 0
+                else 0.0
+            )
+            atr_abs = float(tr.rolling(14).mean().iloc[-1]) if len(tr) >= 14 else 0.0
+            ema20_atr_dev = (
+                (float(price) - ema20_last) / atr_abs
+                if atr_abs > 0 and np.isfinite(atr_abs)
                 else 0.0
             )
 
@@ -604,6 +660,7 @@ class GridScanner:
                 'ret_6b_pct': round(ret_6b_pct, 2),
                 'ret_12b_pct': round(ret_12b_pct, 2),
                 'ema20_dev_pct': round(ema20_dev_pct, 2),
+                'ema20_atr_dev': round(ema20_atr_dev, 3),
                 'ema_stack': ema_stack,
                 'ema50_dev_pct': ema50_dev_pct,
             }

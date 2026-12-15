@@ -22,6 +22,16 @@ EMA_ALIGN_BONUS = 10.0
 EMA_ADVERSE_PENALTY = 5.0
 HEDGE_EMA_PENALTY = 15.0
 
+# 乖离爆点（EMA20 偏离 ×ATR(4h) 归一化）：与实盘 grid_scanner 同阈值
+SHORT_MAX_EMA20_ATR_DEV = 3.0
+LONG_MIN_EMA20_ATR_DEV = -3.0
+SOFT_SCORE_EMA_ATR_THRESHOLD = 2.0
+
+# 拥挤侧资金费率（逼空/轧空风险，与实盘 grid_scanner._squeeze_funding_score 同阈值）：
+# 做空怕 funding 为正（多头拥挤付费），做多怕 funding 为负（空头拥挤付费）
+SQUEEZE_FUNDING_VETO = 0.0005  # 0.05% / 8h 直接否决
+SQUEEZE_FUNDING_WARN = 0.0002  # 0.02% / 8h 开始线性扣分，最大 -20
+
 
 def _ema_stack(close) -> tuple[str, float]:
     """EMA 小/中/大周期排列：返回 (stack, ema_mid_dev_pct)。
@@ -238,6 +248,8 @@ def _analyze(frame: pd.DataFrame) -> dict | None:
     )
     ema20 = float(close.ewm(span=20, adjust=False).mean().iloc[-1])
     ema20_dev = (price / ema20 - 1.0) * 100.0 if ema20 > 0 else 0.0
+    # EMA20 的 ATR 归一化乖离（×ATR(4h)，乖离爆点；与实盘 grid_scanner 同口径）
+    ema20_atr_dev = (price - ema20) / float(atr) if atr and atr > 0 else 0.0
     # EMA 小/中/大周期排列（与实盘 grid_scanner 同参数同定义）
     ema_stack, ema50_dev = _ema_stack(close)
 
@@ -265,6 +277,7 @@ def _analyze(frame: pd.DataFrame) -> dict | None:
         "ret_6b_pct": float(ret_6b),
         "ret_12b_pct": float(ret_12b),
         "ema20_dev_pct": float(ema20_dev),
+        "ema20_atr_dev": float(ema20_atr_dev),
         "ema_stack": ema_stack,
         "ema50_dev_pct": float(ema50_dev),
         "base_score": float(base_score),
@@ -312,6 +325,14 @@ def _factor_score(candidate: dict, direction: str) -> float | None:
             return None
         if adverse > 0.0002:
             score -= min(30, (adverse - 0.0002) / 0.0008 * 30)
+        # 拥挤侧资金费率（逼空/轧空风险，与实盘 _squeeze_funding_score 同阈值）：
+        # 做空怕 funding 为正（多头拥挤付费），做多怕 funding 为负（空头拥挤付费）
+        crowded = funding if direction == "SHORT" else -funding
+        if crowded >= SQUEEZE_FUNDING_VETO:
+            return None
+        if crowded > SQUEEZE_FUNDING_WARN:
+            score -= min(20, (crowded - SQUEEZE_FUNDING_WARN)
+                         / (SQUEEZE_FUNDING_VETO - SQUEEZE_FUNDING_WARN) * 20)
     penalty = _extreme_penalty(candidate)
     if penalty is None:
         return None
@@ -321,16 +342,21 @@ def _factor_score(candidate: dict, direction: str) -> float | None:
     # 仅超过阈值后才开始扣分，做多防暴跌 / 做空防暴涨）
     ret_6b = float(candidate.get("ret_6b_pct", 0.0) or 0.0)
     ema_dev = float(candidate.get("ema20_dev_pct", 0.0) or 0.0)
+    ema_atr_dev = float(candidate.get("ema20_atr_dev", 0.0) or 0.0)
     if direction == "SHORT":
         if ret_6b > 8.0:
             score -= min(8.0, (ret_6b - 8.0) * 0.8)
         if ema_dev > 6.0:
             score -= min(6.0, (ema_dev - 6.0) * 0.6)
+        if ema_atr_dev > SOFT_SCORE_EMA_ATR_THRESHOLD:
+            score -= min(8.0, (ema_atr_dev - SOFT_SCORE_EMA_ATR_THRESHOLD) * 4.0)
     else:
         if ret_6b < -8.0:
             score -= min(8.0, abs(ret_6b + 8.0) * 0.8)
         if ema_dev < -6.0:
             score -= min(6.0, abs(ema_dev + 6.0) * 0.6)
+        if ema_atr_dev < -SOFT_SCORE_EMA_ATR_THRESHOLD:
+            score -= min(8.0, abs(ema_atr_dev + SOFT_SCORE_EMA_ATR_THRESHOLD) * 4.0)
     return score
 
 
@@ -359,11 +385,14 @@ def _select_factor_candidates(pool: list[dict], count: int, direction: str) -> l
         ret_6b = float(item.get("ret_6b_pct", 0.0) or 0.0)
         ret_12b = float(item.get("ret_12b_pct", 0.0) or 0.0)
         ema_dev = float(item.get("ema20_dev_pct", 0.0) or 0.0)
+        ema_atr_dev = float(item.get("ema20_atr_dev", 0.0) or 0.0)
         if direction == "SHORT":
-            if ret_6b >= 20.0 or ret_12b >= 35.0 or ema_dev >= 12.0:
+            if (ret_6b >= 20.0 or ret_12b >= 35.0 or ema_dev >= 12.0
+                    or ema_atr_dev >= SHORT_MAX_EMA20_ATR_DEV):
                 continue
         else:
-            if ret_6b <= -20.0 or ret_12b <= -35.0 or ema_dev <= -12.0:
+            if (ret_6b <= -20.0 or ret_12b <= -35.0 or ema_dev <= -12.0
+                    or ema_atr_dev <= LONG_MIN_EMA20_ATR_DEV):
                 continue
         score = _factor_score(item, direction)
         if score is not None and score >= 35:

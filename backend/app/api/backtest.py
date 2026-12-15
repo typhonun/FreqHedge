@@ -1007,30 +1007,41 @@ def _grid_ema_filter_enabled(bot: dict) -> bool:
     return bool(isinstance(trend_cfg, dict) and trend_cfg.get("ema_enable", False))
 
 
+def _grid_daily_filter_enabled(bot: dict) -> bool:
+    """网格策略的日线趋势过滤是否开启；EMA50@1d 需要约 90 天预热。"""
+    if (bot.get("strategyType") or "dca") != "grid":
+        return False
+    grid = _grid_grid_config(bot)
+    trend_cfg = grid.get("trend_filter")
+    return bool(isinstance(trend_cfg, dict) and trend_cfg.get("daily_enable", False))
+
+
 def _grid_range_warmup_days(bot: dict, side: str | None = None) -> int:
     # 多因子筛选回测需 150 根已收盘 4h（≈25 天）供 EMA100 预热，与实盘 limit=150 一致
     scanner_warmup = 26 if _scanner_config(bot, side) else 0
     # 趋势过滤依赖 4h 指标（动量窗口约 30~50 根 ≈ 5~9 天；EMA100 需 ≈17 天），
-    # 预留足够预热保证回测开局指标可用
+    # 日线 EMA50 需 ≈90 天预热，预留足够预热保证回测开局指标可用
     if _grid_ema_filter_enabled(bot):
         trend_warmup = 20
     else:
         trend_warmup = 15 if _grid_trend_filter_enabled(bot) else 0
+    daily_warmup = 90 if _grid_daily_filter_enabled(bot) else 0
     if (bot.get("strategyType") or "dca") != "grid":
-        return max(scanner_warmup, trend_warmup)
+        return max(scanner_warmup, trend_warmup, daily_warmup)
     grid_config = bot.get("gridConfig") or {}
     if isinstance(grid_config, str):
         try:
             grid_config = json.loads(grid_config)
         except json.JSONDecodeError:
-            return max(scanner_warmup, trend_warmup)
+            return max(scanner_warmup, trend_warmup, daily_warmup)
     grid = grid_config.get("grid", {}) if isinstance(grid_config, dict) else {}
     if not isinstance(grid, dict):
-        return max(scanner_warmup, trend_warmup)
+        return max(scanner_warmup, trend_warmup, daily_warmup)
     mode_days = {"aggressive": 7, "moderate": 30, "conservative": 90}
     return max(
         scanner_warmup,
         trend_warmup,
+        daily_warmup,
         mode_days.get(str(grid.get("smart_range_mode", "")).lower(), 0),
     )
 

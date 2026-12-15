@@ -82,6 +82,21 @@ export const GRID_DEFAULTS = Object.freeze({
     ema_exit_bars: 2,          // 解除阻断需连续确认的已收盘 4h 根数
     ema_exit_atr_buffer: 0.5,  // 复位缓冲：收盘价需越过 EMA中轨 ± buffer×ATR(14,4h)
     ema_max_block_hours: 72,   // 阻断超时强制复核（小时），0=不超时
+    // 多窗口动量（Tier1 快拉 / Tier2 慢阴涨），与主模式 OR 取严，复位=暂停阈值一半
+    fast_window_enable: false,  // 快窗口：4h 单根 / 12h
+    fast_bar_pct: 6.0,          // 4h 单根逆向涨跌幅暂停阈值（%）
+    fast_3b_pct: 12.0,          // 12h 逆向涨跌幅暂停阈值（%）
+    slow_window_enable: false,  // 慢窗口：5日 / 7日累计收益
+    slow_30b_pct: 12.0,         // 5日逆向累计涨跌幅暂停阈值（%）
+    slow_42b_pct: 15.0,         // 7日逆向累计涨跌幅暂停阈值（%）
+    // 日线级趋势过滤：1d EMA 快/中周期排列，捕捉数周级慢趋势
+    daily_enable: false,
+    daily_ema_fast: 20,         // 日线小周期 EMA
+    daily_ema_mid: 50,          // 日线中周期 EMA（复位基准线）
+    daily_enter_bars: 2,        // 进入阻断需连续确认的已收盘日 K 根数
+    daily_exit_bars: 2,         // 解除阻断需连续确认的已收盘日 K 根数
+    daily_exit_atr_buffer: 0.5, // 复位缓冲：收盘价需越过 EMA中轨 ± buffer×ATR(14,1d)
+    daily_max_block_hours: 0,   // 阻断超时强制复核（小时），0=不超时
   },
 })
 

@@ -71,11 +71,13 @@ class GridBotBase(DcaTpBotBase):
         self._stale_data_logged = {}  # {(pair, bucket): True} 行情过期限频日志
 
         # 趋势过滤状态
-        self._trend_filter_4h_cache = {}  # {pair: {'bucket': int, 'atr'/'ret_6b'/'ret_6b_zscore': float}}
+        self._trend_filter_4h_cache = {}  # {pair: {'bucket': int, 'atr'/'ret_6b'/'ret_6b_zscore'/'wrets': ...}}
         self._trend_filter_4h_frame_cache = {}  # {pair: {'bucket': int, 'frame': DataFrame}}
+        self._trend_filter_1d_frame_cache = {}  # {pair: {'bucket': int, 'frame': DataFrame}} 日线趋势过滤
         self._trend_data_warned = set()  # {pair} 4h 数据缺失告警限频
         self._trend_entry_block_logged = set()  # {pair} 入场趋势拦截限频日志
         self._ema_data_warned = set()  # {pair} EMA 过滤数据不足告警限频
+        self._daily_data_warned = set()  # {pair} 日线趋势过滤数据不足告警限频
 
         # 自适应区间状态
         self._adaptive_range_cache = {}  # {pair: {'bucket': int, 'lower': float, 'upper': float}}
@@ -201,7 +203,10 @@ class GridBotBase(DcaTpBotBase):
             f"EMA结构过滤={'开' if tf_cfg.get('ema_enable') else '关'}"
             f"({self._cfg_int(tf_cfg, 'ema_fast', 20)}/"
             f"{self._cfg_int(tf_cfg, 'ema_mid', 50)}/"
-            f"{self._cfg_int(tf_cfg, 'ema_slow', 100)}@4h)"
+            f"{self._cfg_int(tf_cfg, 'ema_slow', 100)}@4h) | "
+            f"日线趋势过滤={'开' if tf_cfg.get('daily_enable') else '关'}"
+            f"({self._cfg_int(tf_cfg, 'daily_ema_fast', 20)}/"
+            f"{self._cfg_int(tf_cfg, 'daily_ema_mid', 50)}@1d)"
         )
 
         # 启动时若网格边界缺失且启用 smart_range_mode，立即后台预取各币区间
@@ -479,6 +484,10 @@ class GridBotBase(DcaTpBotBase):
             if need_4h:
                 whitelist = (self.config.get("exchange", {}) or {}).get("pair_whitelist", [])
                 pairs.extend((pair, "4h") for pair in whitelist)
+            # 日线趋势过滤：实盘同样需要 1d 数据（EMA20/50 排列判定）
+            if isinstance(trend_cfg, dict) and trend_cfg.get("daily_enable", False):
+                whitelist = (self.config.get("exchange", {}) or {}).get("pair_whitelist", [])
+                pairs.extend((pair, "1d") for pair in whitelist)
         except Exception:
             pass
         return list(dict.fromkeys(pairs))
@@ -1399,6 +1408,40 @@ class GridBotBase(DcaTpBotBase):
         except Exception:
             return None
 
+    def _get_1d_frame(self, pair, current_time=None):
+        """返回 1d analyzed dataframe（仅已收盘日 K 线），口径与 _get_4h_frame 一致：
+        回测按 current_time 截断、实盘剔除末根形成中 K 线，两侧只用已收盘日线。"""
+        df, _ = self.dp.get_analyzed_dataframe(pair, "1d")
+        if df is None or df.empty:
+            return None
+        if "date" not in df:
+            return df
+        bucket = self._trend_cache_bucket(current_time)
+        cached = self._trend_filter_1d_frame_cache.get(pair)
+        if cached is not None and cached.get("bucket") == bucket:
+            return cached.get("frame")
+        try:
+            if self._is_backtesting():
+                if current_time is None:
+                    return df
+                ts = pd.Timestamp(current_time)
+            else:
+                ts = pd.Timestamp(current_time) if current_time is not None else pd.Timestamp.now(tz="UTC")
+            ts = ts.tz_localize("UTC") if ts.tzinfo is None else ts.tz_convert("UTC")
+            dates = df["date"]
+            if not isinstance(dates.dtype, pd.DatetimeTZDtype):
+                dates = pd.to_datetime(dates, utc=True, errors="coerce")
+            limit = ts - pd.Timedelta(days=1)
+            idx = int(dates.searchsorted(limit, side="right"))
+            closed = df.iloc[:idx] if idx > 0 else None
+            self._trend_filter_1d_frame_cache[pair] = {
+                "bucket": bucket,
+                "frame": closed,
+            }
+            return closed
+        except Exception:
+            return None
+
     def _trend_cache_bucket(self, current_time=None) -> int:
         """指标缓存桶：实盘按 15 分钟真实时间；回测按当前 4h K 线分桶，
         避免回测在同一真实时间内跨越多个模拟时点复用旧指标。"""
@@ -1575,6 +1618,61 @@ class GridBotBase(DcaTpBotBase):
         except Exception:
             return 0.0
 
+    def _get_4h_window_rets(self, pair, current_time=None) -> dict:
+        """4h 收益率多窗口 {bars: pct}，实盘缓存 15 分钟 / 回测按 4h K 线缓存。
+
+        bars 为回看根数：1=4h、3=12h、6=24h、30=5天、42=7天。
+        数据不足的窗口直接缺省（调用方按未命中处理）。
+        """
+        bucket = self._trend_cache_bucket(current_time)
+        cache = self._trend_filter_4h_cache.get(pair, {})
+
+        if bucket >= 0 and cache.get("bucket") == bucket and "wrets" in cache:
+            return cache.get("wrets", {})
+
+        try:
+            df = self._get_4h_frame(pair, current_time)
+            if df is None or df.empty:
+                return {}
+
+            closes = df['close'].astype(float).values
+            wrets = {}
+            for bars in (1, 3, 6, 30, 42):
+                if len(closes) > bars and float(closes[-bars - 1]) > 0:
+                    wrets[bars] = (float(closes[-1]) / float(closes[-bars - 1]) - 1.0) * 100.0
+
+            existing_cache = self._trend_filter_4h_cache.get(pair, {})
+            self._trend_filter_4h_cache[pair] = {
+                **existing_cache,
+                "bucket": bucket,
+                "wrets": wrets,
+            }
+            return wrets
+        except Exception:
+            return {}
+
+    def _multi_window_params(self) -> dict:
+        """多窗口动量阈值配置（暂停阈值%，复位阈值=暂停阈值一半）"""
+        tf = (self._grid_cfg().get("trend_filter") or {})
+        return {
+            "fast": bool(tf.get("fast_window_enable", False)),
+            "fast_bar": float(tf.get("fast_bar_pct", 6.0)),
+            "fast_3b": float(tf.get("fast_3b_pct", 12.0)),
+            "slow": bool(tf.get("slow_window_enable", False)),
+            "slow_30b": float(tf.get("slow_30b_pct", 12.0)),
+            "slow_42b": float(tf.get("slow_42b_pct", 15.0)),
+        }
+
+    @staticmethod
+    def _mw_checks(mw: dict):
+        """返回 [(bars, pause_thresh, label)]，按启用的窗口层展开"""
+        checks = []
+        if mw.get("fast"):
+            checks += [(1, mw["fast_bar"], "4h单根"), (3, mw["fast_3b"], "12h")]
+        if mw.get("slow"):
+            checks += [(30, mw["slow_30b"], "5日"), (42, mw["slow_42b"], "7日")]
+        return checks
+
     def _get_dynamic_threshold(self, pair, current_time=None) -> tuple[float, float, str]:
         """根据模式计算动态阈值（暂停阈值，复位阈值，模式名称）"""
         mode = self._auto_select_trend_mode(pair, current_time)
@@ -1639,10 +1737,28 @@ class GridBotBase(DcaTpBotBase):
             if not self._is_short and ret_6b <= -pause_thresh:
                 return True, f"4h跌幅{ret_6b:.1f}%超阈值{pause_thresh:.1f}%（模式：{mode}），暂停加多"
 
+        # 多窗口动量（Tier1 快拉 / Tier2 慢阴涨）：与主模式 OR 取严，
+        # 覆盖 24h 动量的两个盲区——数小时逼空与日均个位数阴涨。
+        mw = self._multi_window_params()
+        checks = self._mw_checks(mw)
+        if checks:
+            wrets = self._get_4h_window_rets(pair, current_time)
+            for bars, thresh, label in checks:
+                ret = wrets.get(bars)
+                if ret is None:
+                    continue
+                adverse = ret if self._is_short else -ret
+                if adverse >= thresh:
+                    side = "加空" if self._is_short else "加多"
+                    return True, (
+                        f"{label}逆向波动{adverse:.1f}%超多窗口阈值{thresh:.1f}%，"
+                        f"暂停{side}（多窗口）"
+                    )
+
         return False, ""
 
     def _is_trend_settled(self, pair, current_time=None) -> bool:
-        """检查趋势是否和缓（指标回落到复位阈值以下）"""
+        """检查趋势是否和缓（所有启用指标均回落到复位阈值以下）"""
         pause_thresh, resume_thresh, mode = self._get_dynamic_threshold(pair, current_time)
 
         if mode == "zscore":
@@ -1650,17 +1766,35 @@ class GridBotBase(DcaTpBotBase):
             zscore = self._get_4h_ret_6b_zscore(pair, current_time)
 
             if self._is_short:
-                return zscore < resume_thresh
+                settled = zscore < resume_thresh
             else:
-                return zscore > -resume_thresh
+                settled = zscore > -resume_thresh
         else:
             # 固定阈值或 ATR 模式
             ret_6b = self._get_4h_ret_6b(pair, current_time)
 
             if self._is_short:
-                return ret_6b < resume_thresh
+                settled = ret_6b < resume_thresh
             else:
-                return ret_6b > -resume_thresh
+                settled = ret_6b > -resume_thresh
+
+        if not settled:
+            return False
+
+        # 多窗口复位：所有启用窗口都须低于各自复位阈值（暂停阈值一半），
+        # 否则任一窗口仍处逆向高位时不得解除暂停。
+        mw = self._multi_window_params()
+        checks = self._mw_checks(mw)
+        if checks:
+            wrets = self._get_4h_window_rets(pair, current_time)
+            for bars, thresh, _label in checks:
+                ret = wrets.get(bars)
+                if ret is None:
+                    continue
+                adverse = ret if self._is_short else -ret
+                if adverse >= thresh * 0.5:
+                    return False
+        return True
 
     # ============================================================
     # EMA 小/中/大周期排列结构过滤（4h 已收盘 K 线，实盘回测同口径）
@@ -1806,6 +1940,155 @@ class GridBotBase(DcaTpBotBase):
                 logger.warning(
                     f"{GRID_TAG} [{trade.pair}] 4h EMA小中大周期呈{stack_cn}排列"
                     f"（连续{sig.get('enter_bars')}根已收盘K线确认），阻断{side_cn}"
+                )
+                blocked = True
+        return blocked
+
+    # ============================================================
+    # 日线级趋势过滤（1d 已收盘 K 线，实盘回测同口径）
+    #   定位：EMA20/50 两线排列，捕捉数周级慢趋势（阴涨/阴跌），
+    #   与 4h 动量/EMA 排列互补——4h 层管"正在拉盘"，日线层管"趋势已确立"。
+    # ============================================================
+    def _daily_filter_enabled(self) -> bool:
+        g = self._grid_cfg()
+        tf = g.get("trend_filter") or {}
+        return bool(tf.get("daily_enable", False))
+
+    def _daily_filter_params(self):
+        """返回 (fast, mid, enter_bars, exit_bars, atr_buffer, max_block_hours)"""
+        g = self._grid_cfg()
+        tf = g.get("trend_filter") or {}
+        fast = max(2, self._cfg_int(tf, "daily_ema_fast", 20))
+        mid = max(fast + 1, self._cfg_int(tf, "daily_ema_mid", 50))
+        enter = max(1, self._cfg_int(tf, "daily_enter_bars", 2))
+        exit_bars = max(1, self._cfg_int(tf, "daily_exit_bars", 2))
+        buffer = max(0.0, self._cfg_float(tf, "daily_exit_atr_buffer", 0.5))
+        max_hours = max(0.0, self._cfg_float(tf, "daily_max_block_hours", 0.0))
+        return fast, mid, enter, exit_bars, buffer, max_hours
+
+    def _daily_stack_signal(self, pair, current_time=None):
+        """日线 EMA 排列信号。返回 dict 或 None（未启用/数据不足，fail-open）。
+
+        字段与 _ema_stack_signal 同构：
+          stack         最后一根已收盘 1d 的排列 'bull'/'bear'/'mixed'
+                        （bull: EMA快>EMA中 且 close>EMA快；bear 镜像）
+          adverse_enter 最近 enter_bars 根连续满足逆向排列
+          exit_ready    最近 exit_bars 根连续满足复位条件
+                        （做空：收盘 < EMA中轨 - buffer×ATR；做多镜像）
+          enter_bars    进入确认所需连续根数（日志用）
+          candle_ts     最后一根已收盘 1d 时间戳（状态迁移按 K 线绑定）
+        """
+        if not self._daily_filter_enabled():
+            return None
+        fast, mid, enter_bars, exit_bars, buffer, _ = self._daily_filter_params()
+        df = self._get_1d_frame(pair, current_time)
+        k = max(enter_bars, exit_bars, 3)
+        if df is None or len(df) < mid + k + 2 or "close" not in df:
+            if pair not in self._daily_data_warned:
+                self._daily_data_warned.add(pair)
+                logger.warning(
+                    f"{GRID_TAG} [{pair}] 日线趋势过滤已启用但 1d 数据不足"
+                    f"（需>{mid + k + 2} 根已收盘K线），该过滤暂不生效"
+                )
+            return None
+        try:
+            close = df["close"].astype(float)
+            ema_f = close.ewm(span=fast, adjust=False).mean()
+            ema_m = close.ewm(span=mid, adjust=False).mean()
+            high = df["high"].astype(float)
+            low = df["low"].astype(float)
+            tr = pd.concat(
+                [high - low, (high - close.shift()).abs(), (low - close.shift()).abs()],
+                axis=1,
+            ).max(axis=1)
+            atr = tr.rolling(14).mean()
+
+            f_t = ema_f.iloc[-k:]
+            m_t = ema_m.iloc[-k:]
+            c_t = close.iloc[-k:]
+            a_t = atr.iloc[-k:]
+
+            bull_rows = (f_t > m_t) & (c_t > f_t)
+            bear_rows = (f_t < m_t) & (c_t < f_t)
+            adverse_rows = bull_rows if self._is_short else bear_rows
+            if self._is_short:
+                exit_rows = c_t < (m_t - buffer * a_t)
+            else:
+                exit_rows = c_t > (m_t + buffer * a_t)
+
+            def _all_last(rows, n):
+                seg = rows.iloc[-n:]
+                return bool(seg.notna().all() and seg.all())
+
+            last_bull = bool(bull_rows.iloc[-1]) if len(bull_rows) else False
+            last_bear = bool(bear_rows.iloc[-1]) if len(bear_rows) else False
+            return {
+                "stack": "bull" if last_bull else ("bear" if last_bear else "mixed"),
+                "adverse_enter": _all_last(adverse_rows, enter_bars),
+                "exit_ready": _all_last(exit_rows, exit_bars),
+                "enter_bars": enter_bars,
+                "candle_ts": str(df["date"].iloc[-1]),
+            }
+        except Exception:
+            return None
+
+    def _update_daily_block(self, trade, current_time=None) -> bool:
+        """日线趋势过滤状态机，返回 True 表示当前应阻断加仓/重启。
+
+        与 _update_ema_block 同一模式，状态键独立（daily_*）：
+        - 进入：最近 enter_bars 根已收盘 1d 连续逆向排列 → 置位 daily_blocked
+        - 解除：最近 exit_bars 根连续收盘价越过 EMA中轨±ATR缓冲，
+                或阻断超过 daily_max_block_hours（0=不超时）强制复核
+        - 状态迁移按 candle_ts（最后一根已收盘 1d）绑定，同 K 线内不重复迁移；
+          解除后需先见到一根非逆向日 K（daily_rearm）才允许再次阻断；
+          减仓成交不复位本标志。
+        """
+        sig = self._daily_stack_signal(trade.pair, current_time)
+        if sig is None:
+            return self._get_bool(trade, "daily_blocked", False)
+        _, _, _, _, _, max_hours = self._daily_filter_params()
+        now_ts = current_time.timestamp() if current_time is not None else time.time()
+        blocked = self._get_bool(trade, "daily_blocked", False)
+
+        # 超时兜底：阻断超上限强制复核（同 K 线内也生效；0=不超时）
+        if blocked and max_hours > 0:
+            since = self._get_float(trade, "daily_blocked_since", 0.0)
+            if since > 0 and (now_ts - since) >= max_hours * 3600.0:
+                logger.info(
+                    f"{GRID_TAG} [{trade.pair}] 日线趋势阻断超时{max_hours:.0f}h，强制复核"
+                )
+                self._set(trade, "daily_blocked", False)
+                self._set(trade, "daily_blocked_since", 0.0)
+                self._set(trade, "daily_rearm", False)
+                blocked = False
+
+        candle_key = str(sig.get("candle_ts") or "")
+        if candle_key and str(self._get(trade, "daily_last_candle", "")) == candle_key:
+            return blocked
+        self._set(trade, "daily_last_candle", candle_key)
+
+        if blocked:
+            if sig.get("exit_ready"):
+                logger.info(
+                    f"{GRID_TAG} [{trade.pair}] 日线趋势过滤解除 | "
+                    f"收盘价连续{self._daily_filter_params()[3]}根收复EMA中轨±ATR缓冲"
+                )
+                self._set(trade, "daily_blocked", False)
+                self._set(trade, "daily_blocked_since", 0.0)
+                self._set(trade, "daily_rearm", False)
+                blocked = False
+        else:
+            adverse = bool(sig.get("adverse_enter"))
+            if not adverse:
+                self._set(trade, "daily_rearm", True)
+            elif self._get_bool(trade, "daily_rearm", True):
+                self._set(trade, "daily_blocked", True)
+                self._set(trade, "daily_blocked_since", now_ts)
+                stack_cn = "多头" if self._is_short else "空头"
+                side_cn = "空仓加仓/开仓" if self._is_short else "多仓加仓/开仓"
+                logger.warning(
+                    f"{GRID_TAG} [{trade.pair}] 日线EMA快中周期呈{stack_cn}排列"
+                    f"（连续{sig.get('enter_bars')}根已收盘日K确认），阻断{side_cn}"
                 )
                 blocked = True
         return blocked
@@ -2844,6 +3127,21 @@ class GridBotBase(DcaTpBotBase):
                     return False
                 self._trend_entry_block_logged.discard(f"ema_entry_{pair}")
 
+            # ★ 日线趋势过滤（入场侧）：与加仓共用同一 1d 排列判定，
+            #   最近 enter_bars 根已收盘日 K 连续逆向排列时拒绝开新仓。
+            if self._daily_filter_enabled():
+                daily_sig = self._daily_stack_signal(pair, current_time)
+                if daily_sig and daily_sig.get("adverse_enter"):
+                    daily_log_key = f"daily_entry_{pair}"
+                    if daily_log_key not in self._trend_entry_block_logged:
+                        stack_cn = "多头" if self._is_short else "空头"
+                        logger.warning(
+                            f"{GRID_TAG} [{pair}] 日线EMA快中周期呈{stack_cn}排列，拒绝开仓"
+                        )
+                        self._trend_entry_block_logged.add(daily_log_key)
+                    return False
+                self._trend_entry_block_logged.discard(f"daily_entry_{pair}")
+
             self._last_candle_str[pair] = candle_str
             return True
         except Exception:
@@ -2935,6 +3233,12 @@ class GridBotBase(DcaTpBotBase):
             #   做空遇 4h 多头排列 / 做多遇空头排列时阻断加仓与重启；
             #   减仓分支不受影响（本标志只在下方加仓/重启处生效）。
             if self._ema_filter_enabled() and self._update_ema_block(trade, current_time):
+                trend_blocked = True
+
+            # ★ 日线级趋势过滤：独立于 4h 动量/EMA 排列的持久化闸门，
+            #   做空遇日线多头排列 / 做多遇日线空头排列时阻断加仓与重启；
+            #   捕捉数周级慢趋势，减仓分支不受影响。
+            if self._daily_filter_enabled() and self._update_daily_block(trade, current_time):
                 trend_blocked = True
 
             g = self._grid_cfg()

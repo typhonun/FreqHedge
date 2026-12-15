@@ -497,28 +497,30 @@
           </el-form-item>
         </div>
 
-        <!-- 行5（所有模式）：趋势过滤 -->
+        <!-- 行5（所有模式）：趋势过滤合并为「动量/结构」两组开关 -->
         <div class="form-row">
           <el-form-item label="趋势过滤" class="form-item-half">
             <div class="input-with-icon">
-              <el-switch v-model="config.grid.trend_filter.enabled" />
+              <el-switch v-model="trendMomentumOn" />
               <el-tooltip placement="top" effect="dark">
                 <template #content>
-                  做空时遇暴涨/做多时遇暴跌暂停加仓，避免无脑接刀<br/>
-                  后端自动根据币种波动特性选择判断模式（固定阈值/ATR倍数/Z-Score）
+                  动量过滤：做空遇暴涨/做多遇暴跌暂停加仓，拒绝开新仓<br/>
+                  含 24h 动量（按币种波动自适应阈值）+ 快窗口（4h/12h 逼空）<br/>
+                  + 慢窗口（5日/7日 阴涨），复位阈值均为暂停值一半
                 </template>
                 <el-icon class="section-label__info"><InfoFilled /></el-icon>
               </el-tooltip>
             </div>
           </el-form-item>
-          <el-form-item v-if="config.grid.trend_filter?.enabled" label="EMA结构过滤" class="form-item-half">
+          <el-form-item label="结构过滤" class="form-item-half">
             <div class="input-with-icon">
-              <el-switch v-model="config.grid.trend_filter.ema_enable" />
+              <el-switch v-model="trendStructOn" />
               <el-tooltip placement="top" effect="dark">
                 <template #content>
-                  4h EMA20/50/100 小中大周期排列结构过滤<br/>
+                  结构过滤：4h EMA20/50/100 + 日线 EMA20/50 排列<br/>
                   做空遇多头排列/做多遇空头排列时阻断加仓与开仓<br/>
-                  连续2根确认进入，收盘价收复EMA50±0.5×ATR连续2根解除
+                  连续确认进入，收盘价收复EMA中轨±0.5×ATR连续确认解除<br/>
+                  日线层捕捉数周级慢趋势，回测需约90天数据预热
                 </template>
                 <el-icon class="section-label__info"><InfoFilled /></el-icon>
               </el-tooltip>
@@ -616,6 +618,39 @@ const props = defineProps({
 
 const isHedgeMode = computed(() => props.hedgeMode)
 
+// 趋势过滤合并开关（动量层）：底层仍写 enabled/fast_window_enable/slow_window_enable
+// 三个独立 key——后端判定逻辑不变，实盘/回测口径一致；开关只做聚合映射。
+// 关闭时只关总开关 enabled（子 key 保留但不生效）；开启时一并打开快/慢窗口。
+const trendMomentumOn = computed({
+  get() {
+    return !!props.config?.grid?.trend_filter?.enabled
+  },
+  set(v) {
+    const tf = props.config?.grid?.trend_filter
+    if (!tf) return
+    tf.enabled = !!v
+    if (v) {
+      tf.fast_window_enable = true
+      tf.slow_window_enable = true
+    }
+  },
+})
+
+// 结构过滤合并开关（结构层）：聚合 ema_enable + daily_enable 两个底层 key。
+// 任一开启则显示为开；切换时两个 key 同步置位/复位。
+const trendStructOn = computed({
+  get() {
+    const tf = props.config?.grid?.trend_filter
+    return !!(tf && (tf.ema_enable || tf.daily_enable))
+  },
+  set(v) {
+    const tf = props.config?.grid?.trend_filter
+    if (!tf) return
+    tf.ema_enable = !!v
+    tf.daily_enable = !!v
+  },
+})
+
 const emit = defineEmits(['timeframe-change', 'min-capital-change'])
 
 // 确保趋势过滤配置对象存在（使用 watch 监听并初始化）
@@ -638,6 +673,19 @@ watch(
       if (tf.ema_exit_bars === undefined) tf.ema_exit_bars = 2
       if (tf.ema_exit_atr_buffer === undefined) tf.ema_exit_atr_buffer = 0.5
       if (tf.ema_max_block_hours === undefined) tf.ema_max_block_hours = 72
+      if (tf.fast_window_enable === undefined) tf.fast_window_enable = false
+      if (tf.fast_bar_pct === undefined) tf.fast_bar_pct = 6.0
+      if (tf.fast_3b_pct === undefined) tf.fast_3b_pct = 12.0
+      if (tf.slow_window_enable === undefined) tf.slow_window_enable = false
+      if (tf.slow_30b_pct === undefined) tf.slow_30b_pct = 12.0
+      if (tf.slow_42b_pct === undefined) tf.slow_42b_pct = 15.0
+      if (tf.daily_enable === undefined) tf.daily_enable = false
+      if (tf.daily_ema_fast === undefined) tf.daily_ema_fast = 20
+      if (tf.daily_ema_mid === undefined) tf.daily_ema_mid = 50
+      if (tf.daily_enter_bars === undefined) tf.daily_enter_bars = 2
+      if (tf.daily_exit_bars === undefined) tf.daily_exit_bars = 2
+      if (tf.daily_exit_atr_buffer === undefined) tf.daily_exit_atr_buffer = 0.5
+      if (tf.daily_max_block_hours === undefined) tf.daily_max_block_hours = 0
     }
     // 初始化自适应区间默认值
     if (grid && grid.adaptive_range_enable) {
