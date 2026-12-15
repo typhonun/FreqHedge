@@ -278,35 +278,184 @@ class GridBotBase(DcaTpBotBase):
     def _historical_grid_bounds(
         self, dataframe: DataFrame, pair: str | None = None
     ) -> tuple[pd.Series, pd.Series]:
-        """Return causal scanner bounds from completed candles preceding each row."""
+        """Return causal scanner bounds from completed candles preceding each row.
+        启用自适应区间时，回测中基于历史ATR动态覆盖区间（因果、向量化）。
+        """
         days = self._smart_range_days()
+
+        # ---- 基准区间（与原逻辑一致）----
         if not (self._is_backtesting() and days and "low" in dataframe and "high" in dataframe):
             lower, upper = self._runtime_grid_bounds(pair)
-            return (
-                pd.Series(lower, index=dataframe.index, dtype=float),
-                pd.Series(upper, index=dataframe.index, dtype=float),
+            base_lower = pd.Series(lower, index=dataframe.index, dtype=float)
+            base_upper = pd.Series(upper, index=dataframe.index, dtype=float)
+        elif "grid_lower_1d" in dataframe and "grid_upper_1d" in dataframe:
+            base_lower = dataframe["grid_lower_1d"]
+            base_upper = dataframe["grid_upper_1d"]
+        else:
+            window = max(1, math.ceil(days * 86400 / self._timeframe_seconds()))
+            base_lower = dataframe["low"].rolling(window=window, min_periods=window).min().shift(1) * 0.99
+            base_upper = dataframe["high"].rolling(window=window, min_periods=window).max().shift(1) * 1.01
+
+        # ---- ★ 自适应区间覆盖（仅回测；实盘走 _runtime_grid_bounds）----
+        # 实盘语义：自适应算出有效区间则覆盖基准，否则回退基准。
+        # 这里用 fillna 实现同样语义：自适应 NaN 的行沿用基准区间。
+        if self._is_backtesting() and self._is_adaptive_range_enabled() and pair and "date" in dataframe:
+            ad_lower, ad_upper = self._adaptive_bounds_series(dataframe, pair)
+            if ad_lower is not None:
+                base_lower = ad_lower.fillna(base_lower)
+                base_upper = ad_upper.fillna(base_upper)
+
+        return base_lower, base_upper
+
+    def _adaptive_bounds_series(
+        self, dataframe: DataFrame, pair: str
+    ) -> tuple[pd.Series | None, pd.Series | None]:
+        """回测用向量化自适应区间。
+
+        与实盘 _calculate_adaptive_range 语义对齐：
+        - 价格：当前行 close（决策时点已知，与触发价逻辑一致）
+        - ATR%：4h 已收盘 K 线（avail = candle_date + 4h），merge_asof 向后取值
+        - 宽度：atr_pct * multiplier * 24 / 100，clip 到 [min_pct, max_pct]
+        - 平滑：按 15min 模拟桶分桶（对齐实盘 _adaptive_range_bucket 的 900s
+          粒度），桶内首个有效行为代表，桶间按 smooth_factor 做 EMA
+        - 无法计算的行返回 NaN，由调用方回退基准区间
+        """
+        try:
+            if dataframe is None or dataframe.empty or "date" not in dataframe:
+                return None, None
+
+            dates = pd.to_datetime(dataframe["date"], utc=True)
+            if not dates.is_monotonic_increasing:
+                return None, None
+            price = pd.to_numeric(dataframe["close"], errors="coerce")
+
+            atr_pct = self._adaptive_atr_pct_series(pair, dates)
+            if atr_pct is None:
+                return None, None
+
+            width = atr_pct * self._adaptive_range_multiplier() * 24.0 / 100.0
+            width = width.clip(
+                lower=self._adaptive_range_min_pct(),
+                upper=self._adaptive_range_max_pct(),
             )
+            half = width / 2.0
+            raw_lower = price * (1.0 - half)
+            raw_upper = price * (1.0 + half)
 
-        if "grid_lower_1d" in dataframe and "grid_upper_1d" in dataframe:
-            return dataframe["grid_lower_1d"], dataframe["grid_upper_1d"]
+            valid = (
+                atr_pct.notna() & np.isfinite(atr_pct) & (atr_pct > 0)
+                & price.notna() & np.isfinite(price) & (price > 0)
+                & width.notna() & np.isfinite(width)
+            )
+            if not bool(valid.any()):
+                return None, None
 
-        window = max(1, math.ceil(days * 86400 / self._timeframe_seconds()))
-        lower = dataframe["low"].rolling(window=window, min_periods=window).min().shift(1) * 0.99
-        upper = dataframe["high"].rolling(window=window, min_periods=window).max().shift(1) * 1.01
-        return lower, upper
+            # 15min 模拟桶（实盘桶 = time.time()//900；回测用模拟时间同粒度）
+            epoch = pd.Timestamp("1970-01-01", tz="UTC")
+            bucket = ((dates - epoch) // pd.Timedelta(minutes=15)).fillna(-1).astype("int64")
+
+            work = pd.DataFrame({
+                "bucket": bucket[valid].to_numpy(),
+                "raw_lower": raw_lower[valid].to_numpy(),
+                "raw_upper": raw_upper[valid].to_numpy(),
+            })
+            firsts = work.drop_duplicates(subset="bucket", keep="first")
+
+            factor = self._adaptive_range_smooth_factor() if self._adaptive_range_smooth() else 0.0
+            sm_lower: dict[int, float] = {}
+            sm_upper: dict[int, float] = {}
+            prev_l = prev_u = None
+            for b, rl, ru in zip(
+                firsts["bucket"].to_numpy(),
+                firsts["raw_lower"].to_numpy(),
+                firsts["raw_upper"].to_numpy(),
+            ):
+                if prev_l is None or factor <= 0:
+                    sl, su = float(rl), float(ru)
+                else:
+                    sl = prev_l * factor + rl * (1.0 - factor)
+                    su = prev_u * factor + ru * (1.0 - factor)
+                sm_lower[int(b)] = sl
+                sm_upper[int(b)] = su
+                prev_l, prev_u = sl, su
+
+            lower_map = pd.Series(sm_lower, dtype=float)
+            upper_map = pd.Series(sm_upper, dtype=float)
+            lower_series = bucket.map(lower_map).astype(float)
+            upper_series = bucket.map(upper_map).astype(float)
+            lower_series.index = dataframe.index
+            upper_series.index = dataframe.index
+            return lower_series, upper_series
+        except Exception as e:
+            logger.warning(f"{GRID_TAG} 自适应区间(回测)计算失败 | pair={pair} | error={e}")
+            return None, None
+
+    def _adaptive_atr_pct_series(self, pair: str, dates: pd.Series):
+        """4h ATR% 序列（向量化）：
+        - TR/ATR14/close 公式与 _get_4h_atr 完全一致
+        - 4h K 线在 close 时刻（date+4h）才可用，merge_asof 向后取值，
+          与实盘 _get_4h_frame 的截断口径（仅已收盘 4h K 线）一致
+        """
+        try:
+            df4, _ = self.dp.get_analyzed_dataframe(pair, "4h")
+            if df4 is None or df4.empty or len(df4) < 15:
+                return None
+            df4 = df4[["date", "high", "low", "close"]].copy()
+            df4["date"] = pd.to_datetime(df4["date"], utc=True)
+            df4 = (
+                df4.dropna(subset=["date", "high", "low", "close"])
+                .sort_values("date")
+            )
+            if df4.empty:
+                return None
+
+            high = df4["high"].astype(float)
+            low = df4["low"].astype(float)
+            close = df4["close"].astype(float)
+            tr = pd.concat(
+                [high - low, (high - close.shift(1)).abs(), (low - close.shift(1)).abs()],
+                axis=1,
+            ).max(axis=1)
+            atr_pct = tr.rolling(14).mean() / close * 100.0
+
+            src = pd.DataFrame({
+                "avail": df4["date"] + pd.Timedelta(hours=4),
+                "atr_pct": atr_pct.to_numpy(),
+            }).dropna(subset=["avail", "atr_pct"]).sort_values("avail")
+            if src.empty:
+                return None
+
+            valid_mask = dates.notna()
+            if not bool(valid_mask.any()):
+                return None
+            left = pd.DataFrame({"d": dates[valid_mask].reset_index(drop=True)})
+            merged = pd.merge_asof(
+                left, src.reset_index(drop=True),
+                left_on="d", right_on="avail", direction="backward",
+            )
+            out = pd.Series(np.nan, index=dates.index, dtype=float)
+            out.loc[valid_mask] = merged["atr_pct"].to_numpy()
+            return out
+        except Exception as e:
+            logger.warning(f"{GRID_TAG} 自适应ATR序列计算失败 | pair={pair} | error={e}")
+            return None
 
     def informative_pairs(self):
         pairs = super().informative_pairs()
         if self._is_backtesting() and self._smart_range_days():
             whitelist = (self.config.get("exchange", {}) or {}).get("pair_whitelist", [])
             pairs.extend((pair, "1d") for pair in whitelist)
-        # ★ 趋势过滤：启用时加载 4h 数据。实盘与回测必须一致，
-        #   回测同样依赖 4h 指标做暂停/恢复判定，不能跳过。
+        # ★ 趋势过滤/自适应区间：启用时加载 4h 数据。实盘与回测必须一致，
+        #   回测同样依赖 4h 指标做暂停/恢复判定与 ATR 区间计算，不能跳过。
         try:
             cfg = self.get_runtime_config() or {}
             grid_cfg = cfg.get("grid", cfg) if isinstance(cfg, dict) else {}
             trend_cfg = grid_cfg.get("trend_filter", {}) if isinstance(grid_cfg, dict) else {}
-            if trend_cfg.get("enabled", False):
+            need_4h = bool(
+                (isinstance(trend_cfg, dict) and trend_cfg.get("enabled", False))
+                or (isinstance(grid_cfg, dict) and grid_cfg.get("adaptive_range_enable", False))
+            )
+            if need_4h:
                 whitelist = (self.config.get("exchange", {}) or {}).get("pair_whitelist", [])
                 pairs.extend((pair, "4h") for pair in whitelist)
         except Exception:
@@ -314,22 +463,24 @@ class GridBotBase(DcaTpBotBase):
         return list(dict.fromkeys(pairs))
 
     def _historical_bounds_at(self, pair: str, current_time) -> tuple[float, float] | None:
-        if not self._is_backtesting() or not self._smart_range_days():
+        if not self._is_backtesting():
+            return None
+        adaptive = self._is_adaptive_range_enabled()
+        if not (self._smart_range_days() or adaptive):
             return None
         dataframe, _ = self.dp.get_analyzed_dataframe(pair, self.timeframe)
         if dataframe is None or dataframe.empty:
             return None
 
-        lower_column = (
-            "grid_lower_1d"
-            if "grid_lower_1d" in dataframe and "grid_upper_1d" in dataframe
-            else "grid_lower_bound"
-        )
-        upper_column = (
-            "grid_upper_1d"
-            if "grid_lower_1d" in dataframe and "grid_upper_1d" in dataframe
-            else "grid_upper_bound"
-        )
+        # ★ 自适应区间启用时，grid_lower_bound/grid_upper_bound 列已是
+        #   _historical_grid_bounds 的自适应叠加结果，必须优先于 1d 滚动列，
+        #   否则 confirm/order_filled 会绕过自适应区间；列缺失时走下方重算。
+        if adaptive:
+            lower_column, upper_column = "grid_lower_bound", "grid_upper_bound"
+        elif "grid_lower_1d" in dataframe and "grid_upper_1d" in dataframe:
+            lower_column, upper_column = "grid_lower_1d", "grid_upper_1d"
+        else:
+            lower_column, upper_column = "grid_lower_bound", "grid_upper_bound"
         if lower_column not in dataframe or upper_column not in dataframe:
             lower, upper = self._historical_grid_bounds(dataframe, pair)
         else:
@@ -514,7 +665,9 @@ class GridBotBase(DcaTpBotBase):
         if not (lower > 0 and upper > lower):
             self._maybe_fetch_grid_bounds()
 
-        # ★ 自适应区间：实盘模式下，启用时覆盖原有区间
+        # ★ 自适应区间：仅实盘模式覆盖原有区间。
+        # 回测的因果版由 _historical_grid_bounds/_adaptive_bounds_series 按行计算，
+        # 此处没有 current_time 上下文，回测调用会造成未来函数，必须跳过。
         if not self._is_backtesting() and self._is_adaptive_range_enabled() and pair:
             adaptive_bounds = self._calculate_adaptive_range(pair)
             if adaptive_bounds and adaptive_bounds[0] > 0 and adaptive_bounds[1] > adaptive_bounds[0]:
@@ -578,17 +731,19 @@ class GridBotBase(DcaTpBotBase):
         return self._trend_cache_bucket(current_time)
 
     def _calculate_adaptive_range(self, pair, current_time=None) -> tuple[float, float] | None:
-        """计算自适应区间（基于ATR百分比）"""
+        """计算自适应区间（基于ATR百分比）
+        回测时使用current_time确保因果性
+        """
         if not self._is_adaptive_range_enabled():
             return None
 
         try:
-            # 1. 获取当前价格
-            current_price = self._get_current_price(pair)
+            # 1. 获取当前价格（回测时截断到current_time之前）
+            current_price = self._get_current_price(pair, current_time)
             if current_price <= 0:
                 return None
 
-            # 2. 获取4h ATR百分比（复用趋势过滤的缓存）
+            # 2. 获取4h ATR百分比（复用趋势过滤的缓存，回测时已截断）
             atr_pct = self._get_4h_atr(pair, current_time)
             if atr_pct <= 0:
                 return None
@@ -658,12 +813,31 @@ class GridBotBase(DcaTpBotBase):
 
         return smoothed_lower, smoothed_upper
 
-    def _get_current_price(self, pair) -> float:
-        """获取当前价格（使用最新K线收盘价）"""
+    def _get_current_price(self, pair, current_time=None) -> float:
+        """获取当前价格（使用最新K线收盘价）
+        回测时使用current_time截断数据，避免未来函数
+        """
         try:
             df, _ = self.dp.get_analyzed_dataframe(pair, self.timeframe)
             if df is None or df.empty:
                 return 0.0
+
+            # 回测时截断到current_time之前的数据
+            if self._is_backtesting() and current_time is not None and "date" in df:
+                try:
+                    ts = pd.Timestamp(current_time)
+                    ts = ts.tz_localize("UTC") if ts.tzinfo is None else ts.tz_convert("UTC")
+                    dates = df["date"]
+                    if not isinstance(dates.dtype, pd.DatetimeTZDtype):
+                        dates = pd.to_datetime(dates, utc=True, errors="coerce")
+                    limit = ts - pd.Timedelta(seconds=self._timeframe_seconds())
+                    idx = int(dates.searchsorted(limit, side="right"))
+                    df = df.iloc[:idx] if idx > 0 else None
+                    if df is None or df.empty:
+                        return 0.0
+                except Exception:
+                    pass
+
             # 使用最后一根K线的收盘价
             return float(df['close'].iloc[-1])
         except Exception:
@@ -2626,6 +2800,20 @@ class GridBotBase(DcaTpBotBase):
                 if restart:
                     if self._get_bool(trade, "grid_stopped", False):
                         return None
+
+                    # ★ 回测：历史白名单门禁（对齐实盘 _is_pair_in_whitelist 校验）。
+                    #   _historical_pair_allowed 对已开仓 pair 恒真（开仓豁免），
+                    #   重启决策需直接查历史白名单集合。
+                    if self._is_backtesting() and self._historical_scanner_enabled():
+                        try:
+                            self._update_historical_universe(current_time)
+                            if trade.pair not in (self._historical_universe_whitelist or set()):
+                                logger.info(
+                                    f"{GRID_TAG} [{trade.pair}] 已不在历史白名单中，跳过重启"
+                                )
+                                return None
+                        except Exception:
+                            pass
 
                     # ★ 修复：动态白名单扫描/生效期间禁止同 pair 重启，
                     # 否则会绕过 _trigger_dynamic_whitelist_scan 的门禁锁，
