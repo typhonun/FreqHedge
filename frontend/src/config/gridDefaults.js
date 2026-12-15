@@ -68,6 +68,9 @@ export const GRID_DEFAULTS = Object.freeze({
   adaptive_range_multiplier: 1.0,   // 区间宽度倍数调整
   adaptive_range_smooth: true,      // 平滑处理开关
   adaptive_range_smooth_factor: 0.7, // 平滑系数（0-1，越大越平滑）
+
+  // ★ 趋势过滤（做空遇暴涨/做多遇暴跌时暂停加仓并拒绝新开仓）
+  trend_filter: { enabled: false },
 })
 
 export function getDefaultGridConfig() {
