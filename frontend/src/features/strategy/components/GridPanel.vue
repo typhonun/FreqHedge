@@ -512,7 +512,7 @@
               </el-tooltip>
             </div>
           </el-form-item>
-          <el-form-item label="结构过滤" class="form-item-half">
+          <el-form-item label="EMA 结构过滤" class="form-item-half">
             <div class="input-with-icon">
               <el-switch v-model="trendStructOn" />
               <el-tooltip placement="top" effect="dark">
