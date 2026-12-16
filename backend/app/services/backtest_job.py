@@ -152,6 +152,21 @@ class BacktestJob:
 JOBS: Dict[str, BacktestJob] = {}
 JOBS_LOCK = threading.Lock()
 
+# 任务结束回调（如下游数据保留清理），由 backtest.py 注册
+JOB_FINISHED_HOOKS: list = []
+
+
+def register_job_finished_hook(fn) -> None:
+    JOB_FINISHED_HOOKS.append(fn)
+
+
+def _notify_job_finished(job: "BacktestJob") -> None:
+    for hook in list(JOB_FINISHED_HOOKS):
+        try:
+            hook(job)
+        except Exception:
+            pass
+
 
 def get_job(job_id: str) -> Optional[BacktestJob]:
     with JOBS_LOCK:
@@ -402,6 +417,7 @@ def run_job_async(job: BacktestJob, cmd: list, cwd: str, parse_result_fn):
                     path.unlink(missing_ok=True)
                 except OSError as exc:
                     job.append_log(f"\n[cleanup] {path}: {exc}\n")
+            _notify_job_finished(job)
             job.elapsed = time.time() - job.started_at
 
     t = threading.Thread(target=_worker, daemon=True)
@@ -563,6 +579,7 @@ def run_pipeline_async(job: BacktestJob, pipeline_fn):
                     path.unlink(missing_ok=True)
                 except OSError as exc:
                     job.append_log(f"\n[cleanup] {path}: {exc}\n")
+            _notify_job_finished(job)
             job.finished_at = time.time()
             job.elapsed = job.finished_at - job.started_at
 

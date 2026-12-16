@@ -12,6 +12,7 @@ import subprocess
 import sys
 import tempfile
 import re
+import threading
 import time
 import zipfile
 import pandas as pd
@@ -864,6 +865,28 @@ def _preflight_backtest_config(
         {"pair": pair, "reason": reason}
         for pair, reason in excluded_reasons.items()
     ]
+    # 登记回测实际使用的数据文件，供保留策略判断"近期使用"。
+    # universe 中未入选的对只需要 4h 筛选数据；入选对需要交易周期 + 4h/1d + 资金费。
+    try:
+        data_dir = _get_data_dir(exchange_name, trading_mode)
+        mark_tf = str(timeframe or config.get("timeframe") or "").lower()
+        trade_tfs = sorted({t for t in (mark_tf, "4h", "1d") if t})
+        stems = _usage_stems_for(
+            filtered_whitelist,
+            trade_tfs,
+            data_dir,
+            include_funding=trading_mode == "futures",
+        )
+        whitelist_set = set(filtered_whitelist)
+        universe_extra = [
+            pair
+            for pair in (scanner_universe or [])
+            if isinstance(pair, str) and pair not in whitelist_set
+        ]
+        stems.extend(_usage_stems_for(universe_extra, ["4h"], data_dir))
+        _note_data_usage(data_dir, stems)
+    except Exception as exc:
+        print(f"[data-usage] 回测登记失败（不影响回测）: {exc}")
     return validated_config, excluded, cleanup_paths
 
 
@@ -2721,6 +2744,227 @@ def _cleanup_old_results(results_dir: Path, keep: int = 10):
 
 
 # ══════════════════════════════════════════════════════════════
+# ★ 历史数据保留策略
+#   - user_data/data/ 下的 feather 文件按"最近使用时间"清理：
+#     登记于 _usage.json，未登记的按文件 mtime 兜底。
+#   - backtest_results/historical_scanner/ 快照/manifest/selections
+#     超期删除（缺失时均会自动重算，fail-safe）。
+#   - 仅在没有任何 pending/running 回测/下载任务时执行，
+#     避免删除正在被 freqtrade 读取/写入的数据文件。
+# ══════════════════════════════════════════════════════════════
+
+_DATA_USAGE_NAME = "_usage.json"
+_DATA_RETENTION_DAYS = int(os.getenv("DCATP_DATA_RETENTION_DAYS", "30") or 30)
+_SCANNER_CACHE_RETENTION_DAYS = int(
+    os.getenv("DCATP_SCANNER_CACHE_RETENTION_DAYS", "30") or 30
+)
+_CLEANUP_SCHEDULED = False
+_CLEANUP_LOCK = threading.Lock()
+
+
+def _data_usage_path(data_dir: Path) -> Path:
+    return data_dir / _DATA_USAGE_NAME
+
+
+def _load_data_usage(data_dir: Path) -> dict:
+    try:
+        data = json.loads(_data_usage_path(data_dir).read_text(encoding="utf-8"))
+        files = data.get("files")
+        return files if isinstance(files, dict) else {}
+    except (OSError, json.JSONDecodeError):
+        return {}
+
+
+def _note_data_usage(data_dir: Path, stems: list[str]) -> None:
+    """登记数据文件的最近使用时间（文件名去掉 .feather 后的 stem）。"""
+    if not stems:
+        return
+    usage = _load_data_usage(data_dir)
+    now = time.time()
+    for stem in stems:
+        if isinstance(stem, str) and stem:
+            usage[stem] = now
+    try:
+        tmp = _data_usage_path(data_dir).with_suffix(".tmp")
+        tmp.write_text(
+            json.dumps({"version": 1, "files": usage}, separators=(",", ":")),
+            encoding="utf-8",
+        )
+        os.replace(tmp, _data_usage_path(data_dir))
+    except OSError as exc:
+        print(f"[data-usage] 写入失败 {data_dir}: {exc}")
+
+
+def _usage_stems_for(
+    pairs: list[str],
+    timeframes: list[str],
+    data_dir: Path,
+    include_funding: bool = False,
+) -> list[str]:
+    stems = [
+        _download_artifact_path(pair, tf, data_dir).stem
+        for pair in pairs
+        for tf in timeframes
+    ]
+    if include_funding:
+        for pair in pairs:
+            stems.append(
+                _download_artifact_path(
+                    pair, FUNDING_RATE_TIMEFRAME, data_dir, "funding_rate"
+                ).stem
+            )
+            stems.append(
+                _download_artifact_path(
+                    pair, LEGACY_FUNDING_RATE_TIMEFRAME, data_dir, "funding_rate"
+                ).stem
+            )
+            stems.append(
+                _download_artifact_path(
+                    pair, MARK_PRICE_TIMEFRAME, data_dir, "mark"
+                ).stem
+            )
+    return stems
+
+
+def _cleanup_market_data(data_dir: Path, retention_days: int) -> dict:
+    """删除 data_dir 下闲置超过 retention_days 的 feather/.bak 文件。"""
+    stats = {"deleted": 0, "freed": 0}
+    if retention_days <= 0 or not data_dir.is_dir():
+        return stats
+    cutoff = time.time() - retention_days * 86400
+    usage = _load_data_usage(data_dir)
+    existing_stems = set()
+
+    for path in data_dir.glob("*.feather"):
+        stem = path.name[: -len(".feather")]
+        existing_stems.add(stem)
+        last_used = usage.get(stem)
+        if last_used is None:
+            try:
+                last_used = path.stat().st_mtime
+            except OSError:
+                continue
+        if last_used >= cutoff:
+            continue
+        try:
+            stats["freed"] += path.stat().st_size
+            path.unlink()
+            stats["deleted"] += 1
+        except OSError as exc:
+            print(f"[data-cleanup] 删除失败 {path}: {exc}")
+
+    for path in data_dir.glob("*.bak"):
+        try:
+            if path.stat().st_mtime >= cutoff:
+                continue
+            stats["freed"] += path.stat().st_size
+            path.unlink()
+            stats["deleted"] += 1
+        except OSError as exc:
+            print(f"[data-cleanup] 删除失败 {path}: {exc}")
+
+    # 修剪 usage 中已不存在文件的记录，避免无限膨胀
+    if usage:
+        pruned = {k: v for k, v in usage.items() if k in existing_stems}
+        if len(pruned) != len(usage):
+            try:
+                tmp = _data_usage_path(data_dir).with_suffix(".tmp")
+                tmp.write_text(
+                    json.dumps(
+                        {"version": 1, "files": pruned}, separators=(",", ":")
+                    ),
+                    encoding="utf-8",
+                )
+                os.replace(tmp, _data_usage_path(data_dir))
+            except OSError:
+                pass
+    return stats
+
+
+def _cleanup_scanner_cache(retention_days: int) -> dict:
+    """删除 historical_scanner 下超期的 manifest/snapshot/selection 文件。"""
+    stats = {"deleted": 0, "freed": 0}
+    if retention_days <= 0:
+        return stats
+    root = (
+        FREQTRADE_DIR / "user_data" / "backtest_results" / "historical_scanner"
+    )
+    if not root.is_dir():
+        return stats
+    cutoff = time.time() - retention_days * 86400
+    for path in root.iterdir():
+        if not path.is_file():
+            continue
+        if path.suffix not in (".json", ".jsonl", ".tmp"):
+            continue
+        try:
+            if path.stat().st_mtime >= cutoff:
+                continue
+            stats["freed"] += path.stat().st_size
+            path.unlink()
+            stats["deleted"] += 1
+        except OSError as exc:
+            print(f"[scanner-cache-cleanup] 删除失败 {path}: {exc}")
+    return stats
+
+
+def _jobs_active() -> bool:
+    return any(
+        job["status"] in ("pending", "running") for job in list_jobs()
+    )
+
+
+def run_retention_cleanups() -> None:
+    """空闲时执行数据目录与 scanner 缓存清理（可重复调用，内部有锁）。"""
+    global _CLEANUP_SCHEDULED
+    if _CLEANUP_SCHEDULED or _jobs_active():
+        return
+    with _CLEANUP_LOCK:
+        if _CLEANUP_SCHEDULED or _jobs_active():
+            return
+        _CLEANUP_SCHEDULED = True
+        try:
+            data_root = FREQTRADE_DIR / "user_data" / "data"
+            total_deleted = total_freed = 0
+            if data_root.is_dir():
+                for data_dir in data_root.glob("*/*"):
+                    if not data_dir.is_dir():
+                        continue
+                    if _jobs_active():
+                        break
+                    stats = _cleanup_market_data(data_dir, _DATA_RETENTION_DAYS)
+                    total_deleted += stats["deleted"]
+                    total_freed += stats["freed"]
+            scanner_stats = _cleanup_scanner_cache(_SCANNER_CACHE_RETENTION_DAYS)
+            total_deleted += scanner_stats["deleted"]
+            total_freed += scanner_stats["freed"]
+            if total_deleted:
+                print(
+                    f"[retention] 清理 {total_deleted} 个文件，"
+                    f"释放 {total_freed / 1024 / 1024:.2f} MB"
+                )
+        except Exception as exc:
+            print(f"[retention] 清理失败（不影响运行）: {exc}")
+        finally:
+            _CLEANUP_SCHEDULED = False
+
+
+def schedule_retention_cleanup(delay: float = 10.0) -> None:
+    """延迟触发清理：等待在跑任务结束后执行；仍有任务则放弃（下次任务结束再试）。"""
+    def _worker():
+        if delay:
+            time.sleep(delay)
+        # 最多等 10 分钟让在跑任务结束
+        for _ in range(120):
+            if not _jobs_active():
+                run_retention_cleanups()
+                return
+            time.sleep(5)
+
+    threading.Thread(target=_worker, daemon=True).start()
+
+
+# ══════════════════════════════════════════════════════════════
 # ★ 结果解析（多版本字段兼容）
 # ══════════════════════════════════════════════════════════════
 def _safe_float(v, default=0.0) -> float:
@@ -4037,6 +4281,13 @@ def _make_download_tasks(
         }
         task["baseline"] = _task_file_signature(task, data_dir)
         tasks.append(task)
+    _note_data_usage(
+        data_dir,
+        [
+            _download_artifact_path(pair, tf, data_dir, candle_type).stem
+            for pair, tf, candle_type in specs
+        ],
+    )
     return tasks
 
 
@@ -4634,6 +4885,16 @@ async def download_data_start(bot_id: int, req: DownloadDataRequest):
             "timerange": req_timerange,
             "excluded_pairs": excluded_pairs,
         }
+        # 数据已覆盖说明这些文件仍被需要，刷新使用时间避免被保留策略误删
+        _note_data_usage(
+            data_dir,
+            _usage_stems_for(
+                pairs,
+                tf_list,
+                data_dir,
+                include_funding=trading_mode == "futures",
+            ),
+        )
         return {
             "job_id": job.job_id,
             "status": job.status,
@@ -5592,3 +5853,8 @@ async def backtest_cancel(bot_id: int, job_id: str):
         raise HTTPException(404, "job not found")
     job.cancel()
     return {"success": True, "job_id": job_id, "status": job.status}
+
+# 任务结束后调度数据保留清理（等待在跑任务全部结束后执行）
+backtest_job.register_job_finished_hook(
+    lambda job: schedule_retention_cleanup()
+)

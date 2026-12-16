@@ -47,6 +47,12 @@ async def lifespan(app: FastAPI):
     except Exception as e:
         print(f"[startup] cleanup_stale_drafts failed: {e}")
 
+    # 历史数据保留清理：启动后空闲时执行（内部会等待在跑任务结束）
+    try:
+        backtest.schedule_retention_cleanup(delay=15)
+    except Exception as e:
+        print(f"[startup] retention cleanup schedule failed: {e}")
+
     threading.Thread(
         target=RiskService.monitor,
         daemon=True
