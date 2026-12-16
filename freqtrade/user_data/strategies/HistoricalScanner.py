@@ -194,6 +194,162 @@ def historical_funding_rates(
     return rates
 
 
+# ── 预计算向量化：每币一次性构建 numpy 时间序列视图，cutoff 定位走 searchsorted ──
+# 视图与 _closed_history / historical_volume_ranks / historical_mcap_ranks /
+# historical_funding_rates 的过滤口径逐条对齐；_analyze 仍按原 150 根窗口计算，
+# 因此选币结果与逐 cutoff pandas 路径完全一致。
+
+
+def _cutoff_datetime64(as_of) -> "np.datetime64":
+    """与 _closed_history 相同的 cutoff 归一化，返回 naive UTC datetime64[ns]。"""
+    cutoff = pd.Timestamp(as_of)
+    if cutoff.tzinfo is None:
+        cutoff = cutoff.tz_localize("UTC")
+    else:
+        cutoff = cutoff.tz_convert("UTC")
+    return cutoff.tz_localize(None).to_datetime64()
+
+
+def prepare_scan_views(
+    frames: dict[str, pd.DataFrame],
+    timeframe_seconds: int = SCAN_TIMEFRAME_SECONDS,
+    need_volume: bool = True,
+) -> dict[str, dict]:
+    """把每币 frame 预计算为 numpy 视图（仅 date 有效行，与 _closed_history 过滤一致）。
+
+    closed_at = date + timeframe_seconds（naive UTC），与原 pandas tz-aware 比较等价。
+    """
+    views = {}
+    for symbol, frame in frames.items():
+        if frame is None or frame.empty or "date" not in frame:
+            continue
+        dates = frame["date"]
+        if isinstance(dates.dtype, pd.DatetimeTZDtype):
+            dates = dates.dt.tz_convert("UTC").dt.tz_localize(None)
+        else:
+            dates = pd.to_datetime(dates, utc=True, errors="coerce").dt.tz_localize(None)
+        valid = dates.notna().to_numpy()
+        if not valid.any():
+            continue
+        sub = frame.loc[valid]
+        view = {
+            "sub": sub,
+            "closed_at": (
+                dates[valid] + pd.to_timedelta(timeframe_seconds, unit="s")
+            ).to_numpy(),
+        }
+        if "close" in sub.columns:
+            view["close"] = pd.to_numeric(
+                sub["close"], errors="coerce"
+            ).to_numpy(dtype="float64", na_value=np.nan)
+            if need_volume and "volume" in sub.columns:
+                volume = pd.to_numeric(
+                    sub["volume"], errors="coerce"
+                ).to_numpy(dtype="float64", na_value=np.nan)
+                view["quote_volume"] = view["close"] * volume
+        views[symbol] = view
+    return views
+
+
+def _ts_last_index(view: dict, cutoff64, timeframe_seconds: int):
+    """最后一根 closed_at <= cutoff 的下标；2×tf 内无收盘（新鲜度检查）返回 None。"""
+    closed_at = view["closed_at"]
+    i = int(np.searchsorted(closed_at, cutoff64, side="right")) - 1
+    if i < 0:
+        return None
+    if closed_at[i] < cutoff64 - np.timedelta64(2 * timeframe_seconds, "s"):
+        return None
+    return i
+
+
+def _ts_history_slice(view: dict, cutoff64, timeframe_seconds: int):
+    """返回 (start, end) iloc 区间，对应 _closed_history(frame, as_of).tail(SCAN_CANDLES)。"""
+    i = _ts_last_index(view, cutoff64, timeframe_seconds)
+    if i is None:
+        return None
+    start = max(0, i + 1 - SCAN_CANDLES)
+    return start, i + 1
+
+
+def historical_volume_ranks_prepared(views: dict, as_of) -> list[str]:
+    """prepare_scan_views 版本的 historical_volume_ranks（同排序与过滤口径）。"""
+    cutoff64 = _cutoff_datetime64(as_of)
+    vols = []
+    for symbol, view in views.items():
+        rng = _ts_history_slice(view, cutoff64, SCAN_TIMEFRAME_SECONDS)
+        if rng is None or "quote_volume" not in view:
+            continue
+        start, end = rng
+        if end - start < VOLUME_CANDLES:
+            continue
+        w = view["quote_volume"][end - VOLUME_CANDLES:end]
+        if np.isnan(w).any():
+            continue
+        recent = float(w.sum())
+        if not np.isfinite(recent):
+            continue
+        vols.append((symbol, recent))
+    vols.sort(key=lambda item: (-item[1], item[0]))
+    return [symbol for symbol, _ in vols]
+
+
+def historical_mcap_ranks_prepared(
+    views: dict, as_of, supplies: dict[str, float]
+) -> dict[str, int]:
+    """prepare_scan_views 版本的 historical_mcap_ranks（同排序与过滤口径）。"""
+    if not supplies:
+        return {}
+    cutoff64 = _cutoff_datetime64(as_of)
+    mcaps = []
+    for symbol, view in views.items():
+        supply = supplies.get(symbol)
+        if supply is None:
+            continue
+        try:
+            supply = float(supply)
+        except (TypeError, ValueError):
+            continue
+        if not np.isfinite(supply) or supply <= 0:
+            continue
+        rng = _ts_history_slice(view, cutoff64, SCAN_TIMEFRAME_SECONDS)
+        if rng is None or "close" not in view:
+            continue
+        price = float(view["close"][rng[1] - 1])
+        if not np.isfinite(price) or price <= 0:
+            continue
+        mcaps.append((symbol, price * supply))
+    mcaps.sort(key=lambda item: (-item[1], item[0]))
+    return {symbol: idx for idx, (symbol, _) in enumerate(mcaps, start=1)}
+
+
+def historical_funding_rates_prepared(
+    views: dict, as_of, timeframe_seconds: int = 8 * 60 * 60
+) -> dict[str, float]:
+    """prepare_scan_views 版本的 historical_funding_rates（同口径）。"""
+    cutoff64 = _cutoff_datetime64(as_of)
+    rates = {}
+    for symbol, view in views.items():
+        i = _ts_last_index(view, cutoff64, timeframe_seconds)
+        if i is None or "close" not in view:
+            continue
+        try:
+            rate = float(view["close"][i])
+            if np.isfinite(rate):
+                rates[symbol] = rate
+        except (TypeError, ValueError):
+            continue
+    return rates
+
+
+def prepared_history(view: dict, as_of) -> pd.DataFrame:
+    """视图版本的 _closed_history(frame, as_of)：返回等价的 150 根窗口 DataFrame。"""
+    cutoff64 = _cutoff_datetime64(as_of)
+    rng = _ts_history_slice(view, cutoff64, SCAN_TIMEFRAME_SECONDS)
+    if rng is None:
+        return pd.DataFrame()
+    return view["sub"].iloc[rng[0]:rng[1]]
+
+
 def _hurst(values: np.ndarray) -> float:
     try:
         lags = np.arange(2, min(20, len(values) // 2))
@@ -471,6 +627,7 @@ def select_historical_candidates(
     funding_rates: dict[str, float] | None = None,
     mcap_top_n: int = 0,
     mcap_supplies: dict[str, float] | None = None,
+    prepared: dict[str, dict] | None = None,
 ) -> list[str]:
     """Apply historical volume TopN then scanner factor scoring using closed 4h bars.
 
@@ -478,12 +635,21 @@ def select_historical_candidates(
     after the volume cut, only symbols whose proxy market-cap rank
     (last closed price x circulating supply, ranked within this universe)
     is <= ``mcap_top_n`` survive. ``mcap_top_n=0`` disables the gate.
+
+    ``prepared``：prepare_scan_views 预计算视图，提供时走 searchsorted 快速路径，
+    结果与逐币 _closed_history 路径一致；缺省时保持原 pandas 路径。
     """
-    ranked_symbols = historical_volume_ranks(frames, as_of)
+    if prepared is not None:
+        ranked_symbols = historical_volume_ranks_prepared(prepared, as_of)
+    else:
+        ranked_symbols = historical_volume_ranks(frames, as_of)
     if volume_top_n > 0:
         ranked_symbols = ranked_symbols[:volume_top_n]
     if mcap_top_n > 0 and mcap_supplies:
-        mcap_ranks = historical_mcap_ranks(frames, as_of, mcap_supplies)
+        if prepared is not None:
+            mcap_ranks = historical_mcap_ranks_prepared(prepared, as_of, mcap_supplies)
+        else:
+            mcap_ranks = historical_mcap_ranks(frames, as_of, mcap_supplies)
         ranked_symbols = [
             symbol
             for symbol in ranked_symbols
@@ -492,7 +658,10 @@ def select_historical_candidates(
 
     pool = []
     for symbol in ranked_symbols:
-        history = _closed_history(frames[symbol], as_of)
+        if prepared is not None and symbol in prepared:
+            history = prepared_history(prepared[symbol], as_of)
+        else:
+            history = _closed_history(frames[symbol], as_of)
         candidate = _analyze(history)
         if candidate is None:
             continue

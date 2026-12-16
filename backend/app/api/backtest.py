@@ -1449,8 +1449,11 @@ _SCANNER_WORKER_FRAMES = None
 _SCANNER_WORKER_FUNDING_1H = None
 _SCANNER_WORKER_FUNDING_8H = None
 _SCANNER_WORKER_PARAMS = None
-_SCANNER_WORKER_HFR = None
+_SCANNER_WORKER_HFR_PREPARED = None
 _SCANNER_WORKER_SELECT = None
+_SCANNER_WORKER_VIEWS = None
+_SCANNER_WORKER_FV1H = None
+_SCANNER_WORKER_FV8H = None
 
 
 def _scanner_worker_init(
@@ -1462,20 +1465,44 @@ def _scanner_worker_init(
 ) -> None:
     global _SCANNER_WORKER_FRAMES, _SCANNER_WORKER_FUNDING_1H
     global _SCANNER_WORKER_FUNDING_8H, _SCANNER_WORKER_PARAMS
-    global _SCANNER_WORKER_HFR, _SCANNER_WORKER_SELECT
+    global _SCANNER_WORKER_SELECT
+    global _SCANNER_WORKER_HFR_PREPARED
+    global _SCANNER_WORKER_VIEWS, _SCANNER_WORKER_FV1H, _SCANNER_WORKER_FV8H
     if str(FREQTRADE_DIR) not in sys.path:
         sys.path.insert(0, str(FREQTRADE_DIR))
     from user_data.strategies.HistoricalScanner import (
-        historical_funding_rates,
+        historical_funding_rates_prepared,
+        prepare_scan_views,
         select_historical_candidates,
     )
 
-    _SCANNER_WORKER_HFR = historical_funding_rates if include_funding else None
+    _SCANNER_WORKER_HFR_PREPARED = (
+        historical_funding_rates_prepared if include_funding else None
+    )
     _SCANNER_WORKER_SELECT = select_historical_candidates
     _SCANNER_WORKER_FRAMES, _SCANNER_WORKER_FUNDING_1H, _SCANNER_WORKER_FUNDING_8H = (
         _load_scanner_market_data(
             pairs, Path(data_dir), candle_type, include_funding
         )
+    )
+    _SCANNER_WORKER_VIEWS = prepare_scan_views(_SCANNER_WORKER_FRAMES)
+    _SCANNER_WORKER_FV1H = (
+        prepare_scan_views(
+            _SCANNER_WORKER_FUNDING_1H,
+            timeframe_seconds=_tf_to_seconds(FUNDING_RATE_TIMEFRAME),
+            need_volume=False,
+        )
+        if include_funding
+        else {}
+    )
+    _SCANNER_WORKER_FV8H = (
+        prepare_scan_views(
+            _SCANNER_WORKER_FUNDING_8H,
+            timeframe_seconds=_tf_to_seconds(LEGACY_FUNDING_RATE_TIMEFRAME),
+            need_volume=False,
+        )
+        if include_funding
+        else {}
     )
     _SCANNER_WORKER_PARAMS = params
 
@@ -1486,17 +1513,17 @@ def _scanner_worker_select(task: tuple[str, str]) -> tuple[str, list[str]]:
     as_of = pd.Timestamp(as_of_iso)
     params = _SCANNER_WORKER_PARAMS
     rates = {}
-    if _SCANNER_WORKER_HFR is not None:
+    if _SCANNER_WORKER_HFR_PREPARED is not None:
         rates.update(
-            _SCANNER_WORKER_HFR(
-                _SCANNER_WORKER_FUNDING_8H,
+            _SCANNER_WORKER_HFR_PREPARED(
+                _SCANNER_WORKER_FV8H,
                 as_of,
                 timeframe_seconds=_tf_to_seconds(LEGACY_FUNDING_RATE_TIMEFRAME),
             )
         )
         rates.update(
-            _SCANNER_WORKER_HFR(
-                _SCANNER_WORKER_FUNDING_1H,
+            _SCANNER_WORKER_HFR_PREPARED(
+                _SCANNER_WORKER_FV1H,
                 as_of,
                 timeframe_seconds=_tf_to_seconds(FUNDING_RATE_TIMEFRAME),
             )
@@ -1511,6 +1538,7 @@ def _scanner_worker_select(task: tuple[str, str]) -> tuple[str, list[str]]:
         funding_rates=rates,
         mcap_top_n=params["mcap_top_n"],
         mcap_supplies=params["mcap_supplies"],
+        prepared=_SCANNER_WORKER_VIEWS,
     )
     return cutoff, selected
 
@@ -1544,12 +1572,18 @@ def _precompute_historical_scanner(
     if str(bot.get("tradingMode") or "futures").lower() == "futures":
         from user_data.strategies.HistoricalScanner import (
             historical_funding_rates,
+            historical_funding_rates_prepared,
+            prepare_scan_views,
             select_historical_candidates,
         )
     else:
-        from user_data.strategies.HistoricalScanner import select_historical_candidates
+        from user_data.strategies.HistoricalScanner import (
+            prepare_scan_views,
+            select_historical_candidates,
+        )
 
         historical_funding_rates = None
+        historical_funding_rates_prepared = None
 
     data_dir = _get_data_dir(
         "binance", str(bot.get("tradingMode") or "futures").lower()
@@ -1563,6 +1597,26 @@ def _precompute_historical_scanner(
             400,
             "筛选阶段没有可用的 4h 历史数据，请先检查交易所下载日志和候选市场数据覆盖。",
         )
+    # 向量化预计算视图：每币一次性构建，逐 cutoff 走 searchsorted（结果与 pandas 路径一致）
+    scan_views = prepare_scan_views(frames)
+    funding_views_1h = (
+        prepare_scan_views(
+            funding_frames_1h,
+            timeframe_seconds=_tf_to_seconds(FUNDING_RATE_TIMEFRAME),
+            need_volume=False,
+        )
+        if historical_funding_rates is not None
+        else {}
+    )
+    funding_views_8h = (
+        prepare_scan_views(
+            funding_frames_8h,
+            timeframe_seconds=_tf_to_seconds(LEGACY_FUNDING_RATE_TIMEFRAME),
+            need_volume=False,
+        )
+        if historical_funding_rates is not None
+        else {}
+    )
 
     scanner = _scanner_config(bot, side) or {}
     settings = _scanner_filter_settings(bot, side) or {}
@@ -1639,17 +1693,17 @@ def _precompute_historical_scanner(
 
     def _compute_selection(as_of: pd.Timestamp) -> list[str]:
         rates = {}
-        if historical_funding_rates is not None:
+        if historical_funding_rates_prepared is not None:
             rates.update(
-                historical_funding_rates(
-                    funding_frames_8h,
+                historical_funding_rates_prepared(
+                    funding_views_8h,
                     as_of,
                     timeframe_seconds=_tf_to_seconds(LEGACY_FUNDING_RATE_TIMEFRAME),
                 )
             )
             rates.update(
-                historical_funding_rates(
-                    funding_frames_1h,
+                historical_funding_rates_prepared(
+                    funding_views_1h,
                     as_of,
                     timeframe_seconds=_tf_to_seconds(FUNDING_RATE_TIMEFRAME),
                 )
@@ -1664,6 +1718,7 @@ def _precompute_historical_scanner(
             funding_rates=rates,
             mcap_top_n=mcap_top_n,
             mcap_supplies=mcap_supplies,
+            prepared=scan_views,
         )
 
     if pending:
