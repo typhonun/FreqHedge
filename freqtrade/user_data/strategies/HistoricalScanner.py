@@ -122,6 +122,48 @@ def historical_volume_ranks(frames: dict[str, pd.DataFrame], as_of) -> list[str]
     return [symbol for symbol, _ in volumes]
 
 
+def historical_mcap_ranks(
+    frames: dict[str, pd.DataFrame],
+    as_of,
+    supplies: dict[str, float],
+) -> dict[str, int]:
+    """Rank symbols by proxy market cap = last closed 4h close x circulating supply.
+
+    ``supplies`` is keyed by exchange pair symbol (e.g. "BTC/USDT:USDT").
+    The ranking domain is the whole candidate universe, so ``mcap_top_n``
+    means "top N by proxy market cap within the perp universe" rather than
+    the global CoinGecko rank used by the live scanner.
+    Symbols without supply or price data are absent (treated as rank infinity).
+    """
+    if not supplies:
+        return {}
+    mcaps = []
+    for symbol, frame in frames.items():
+        supply = supplies.get(symbol)
+        if supply is None:
+            continue
+        try:
+            supply = float(supply)
+        except (TypeError, ValueError):
+            continue
+        if not np.isfinite(supply) or supply <= 0:
+            continue
+        history = _closed_history(frame, as_of)
+        if history.empty:
+            continue
+        try:
+            price = float(
+                pd.to_numeric(history["close"], errors="coerce").iloc[-1]
+            )
+        except (TypeError, ValueError, IndexError):
+            continue
+        if not np.isfinite(price) or price <= 0:
+            continue
+        mcaps.append((symbol, price * supply))
+    mcaps.sort(key=lambda item: (-item[1], item[0]))
+    return {symbol: idx for idx, (symbol, _) in enumerate(mcaps, start=1)}
+
+
 def historical_funding_rates(
     frames: dict[str, pd.DataFrame], as_of, timeframe_seconds: int = 8 * 60 * 60
 ) -> dict[str, float]:
@@ -427,11 +469,26 @@ def select_historical_candidates(
     direction: str,
     hedge: bool = False,
     funding_rates: dict[str, float] | None = None,
+    mcap_top_n: int = 0,
+    mcap_supplies: dict[str, float] | None = None,
 ) -> list[str]:
-    """Apply historical volume TopN then scanner factor scoring using closed 4h bars."""
+    """Apply historical volume TopN then scanner factor scoring using closed 4h bars.
+
+    ``mcap_top_n``/``mcap_supplies`` mirror the live scanner's market-cap gate:
+    after the volume cut, only symbols whose proxy market-cap rank
+    (last closed price x circulating supply, ranked within this universe)
+    is <= ``mcap_top_n`` survive. ``mcap_top_n=0`` disables the gate.
+    """
     ranked_symbols = historical_volume_ranks(frames, as_of)
     if volume_top_n > 0:
         ranked_symbols = ranked_symbols[:volume_top_n]
+    if mcap_top_n > 0 and mcap_supplies:
+        mcap_ranks = historical_mcap_ranks(frames, as_of, mcap_supplies)
+        ranked_symbols = [
+            symbol
+            for symbol in ranked_symbols
+            if (mcap_ranks.get(symbol) or 10 ** 9) <= mcap_top_n
+        ]
 
     pool = []
     for symbol in ranked_symbols:

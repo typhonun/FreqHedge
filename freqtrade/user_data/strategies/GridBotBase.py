@@ -229,7 +229,13 @@ class GridBotBase(DcaTpBotBase):
             )
             return float(max_leverage)
 
-        logger.info(f"{GRID_TAG} 杠杆设置 | Pair={pair} | 目标={target}x | 交易所上限={max_leverage}x | 实际={target}x")
+        # 只在每个交易对首次设置杠杆时打印，避免每笔订单都刷屏
+        logged = getattr(self, "_leverage_logged_pairs", None)
+        if logged is None:
+            logged = self._leverage_logged_pairs = set()
+        if pair not in logged:
+            logged.add(pair)
+            logger.info(f"{GRID_TAG} 杠杆设置 | Pair={pair} | 目标={target}x | 交易所上限={max_leverage}x | 实际={target}x")
         return float(target)
 
     # ============================================================

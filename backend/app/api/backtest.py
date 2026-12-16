@@ -452,13 +452,118 @@ def _require_futures_backtest(bot: dict) -> None:
         )
 
 
+_MCAP_SUPPLY_CACHE_PATH = (
+    FREQTRADE_DIR / "user_data" / "data" / "coingecko_supplies.json"
+)
+_MCAP_SUPPLY_CACHE_TTL = timedelta(hours=24)
+
+
+def _coingecko_symbol_candidates(base: str) -> list[str]:
+    """币安 base -> CoinGecko symbol 候选，与实盘 GridScanner._coingecko_symbols 同规则。"""
+    base = str(base or "").upper()
+    candidates = [base]
+    stripped = re.sub(r"^(\d+M|1000)", "", base)
+    if stripped and stripped != base:
+        candidates.append(stripped)
+    return candidates
+
+
+def _fetch_circulating_supplies() -> dict[str, float] | None:
+    """拉取 CoinGecko circulating_supply {CG_SYMBOL: float}，磁盘缓存 24h。
+
+    历史市值代理 = 历史价 x 当前流通供应量；供应量日级变化，24h 缓存足够。
+    失败返回 None（调用方决定报错或降级）。
+    """
+    try:
+        cached = json.loads(_MCAP_SUPPLY_CACHE_PATH.read_text(encoding="utf-8"))
+        fetched_at = datetime.fromisoformat(
+            str(cached.get("fetched_at", "")).replace("Z", "+00:00")
+        )
+        if fetched_at.tzinfo is None:
+            fetched_at = fetched_at.replace(tzinfo=timezone.utc)
+        supplies = cached.get("supplies")
+        if (
+            datetime.now(timezone.utc) - fetched_at < _MCAP_SUPPLY_CACHE_TTL
+            and isinstance(supplies, dict)
+            and supplies
+        ):
+            return {
+                str(key).upper(): float(value)
+                for key, value in supplies.items()
+            }
+    except (OSError, ValueError, json.JSONDecodeError):
+        pass
+    try:
+        import requests
+
+        resp = requests.get(
+            "https://api.coingecko.com/api/v3/coins/markets",
+            params={
+                "vs_currency": "usd",
+                "order": "market_cap_desc",
+                "per_page": 250,
+                "page": 1,
+                "sparkline": "false",
+            },
+            timeout=15,
+        )
+        resp.raise_for_status()
+        supplies = {}
+        for coin in resp.json():
+            sym = str(coin.get("symbol") or "").upper()
+            supply = coin.get("circulating_supply")
+            if not sym or supply is None:
+                continue
+            try:
+                value = float(supply)
+            except (TypeError, ValueError):
+                continue
+            if value > 0:
+                supplies.setdefault(sym, value)
+        if not supplies:
+            return None
+        _MCAP_SUPPLY_CACHE_PATH.parent.mkdir(parents=True, exist_ok=True)
+        _MCAP_SUPPLY_CACHE_PATH.write_text(
+            json.dumps(
+                {
+                    "fetched_at": datetime.now(timezone.utc).isoformat(),
+                    "supplies": supplies,
+                }
+            ),
+            encoding="utf-8",
+        )
+        return supplies
+    except Exception:
+        return None
+
+
+def _pair_mcap_supplies(
+    pairs: list[str], supplies: dict[str, float]
+) -> dict[str, float]:
+    """币安 pair -> circulating supply；查不到的 pair 不进映射（选币时按排名 ∞ 排除）。"""
+    result = {}
+    for pair in pairs:
+        base = str(pair).split("/")[0].split(":")[0]
+        for cand in _coingecko_symbol_candidates(base):
+            supply = supplies.get(cand)
+            if supply is not None:
+                result[pair] = supply
+                break
+    return result
+
+
 def _require_historic_market_cap_support(bot: dict, side: str) -> None:
+    """市值 TopN 已启用时，确保历史市值代理数据（流通供应量）可用。
+
+    回测使用「已收盘价 x 当前流通供应量」在永续全集内排名，与实盘
+    CoinGecko 全球榜语义不同（永续内 proxy TopN），manifest 中有标注。
+    """
     settings = _scanner_filter_settings(bot, side)
-    if settings and settings["mcap_top_n"] > 0:
+    if settings and settings["mcap_top_n"] > 0 and _fetch_circulating_supplies() is None:
         raise HTTPException(
             400,
-            "严格回测不支持启用市值 TopN：当前未配置历史市值数据源。"
-            "请将市值 TopN 设为 0（关闭市值过滤）后再回测；不会使用当前市值排名替代历史排名。",
+            "历史市值代理数据（CoinGecko 流通供应量）获取失败，无法应用市值 TopN 过滤。"
+            "请稍后重试或将市值 TopN 设为 0。",
         )
 
 
@@ -1163,6 +1268,15 @@ def _scanner_manifest_context(
                 data_signature.append([path.name, stat.st_size, stat.st_mtime_ns])
             except OSError:
                 data_signature.append([path.name, None, None])
+    if settings.get("mcap_top_n"):
+        # 市值代理依赖流通供应量缓存，文件更新需使快照 manifest 失效重算
+        try:
+            stat = _MCAP_SUPPLY_CACHE_PATH.stat()
+            data_signature.append(
+                [_MCAP_SUPPLY_CACHE_PATH.name, stat.st_size, stat.st_mtime_ns]
+            )
+        except OSError:
+            data_signature.append([_MCAP_SUPPLY_CACHE_PATH.name, None, None])
     identity = {
         "version": 2,
         "bot_id": bot_id,
@@ -1216,6 +1330,76 @@ def _load_scanner_manifest(
     ):
         return None
     return manifest
+
+
+def _funding_data_signature(pairs: list[str], data_dir: Path, include_funding: bool) -> list:
+    """资金费率 feather 文件指纹：funding 参与选币打分，数据更新须使快照复用失效。"""
+    if not include_funding:
+        return []
+    signature = []
+    for pair in pairs:
+        stem = _pair_to_filename(pair)
+        for tf in (LEGACY_FUNDING_RATE_TIMEFRAME, FUNDING_RATE_TIMEFRAME):
+            path = data_dir / f"{stem}-{tf}-funding_rate.feather"
+            try:
+                stat = path.stat()
+                signature.append([path.name, stat.st_size, stat.st_mtime_ns])
+            except OSError:
+                signature.append([path.name, None, None])
+    return signature
+
+
+def _selection_store_path(selection_identity: dict) -> Path:
+    """跨 timerange 的按 cutoff 选币结果存储路径。
+
+    identity 只含选币相关字段（scanner/filters/方向/数量/数据指纹），
+    不含 timerange/bot_id/策略参数——改区间或策略配置可复用，
+    数据文件更新则整体失效重算。
+    """
+    key = hashlib.sha256(
+        json.dumps(selection_identity, sort_keys=True, default=str).encode("utf-8")
+    ).hexdigest()[:24]
+    return (
+        FREQTRADE_DIR
+        / "user_data"
+        / "backtest_results"
+        / "historical_scanner"
+        / f"selections_{key}.json"
+    )
+
+
+def _load_selection_store(path: Path, selection_identity: dict) -> dict:
+    try:
+        store = json.loads(path.read_text(encoding="utf-8"))
+    except (OSError, json.JSONDecodeError):
+        return {}
+    if store.get("version") != 3 or store.get("identity") != selection_identity:
+        return {}
+    cutoffs = store.get("cutoffs")
+    if not isinstance(cutoffs, dict):
+        return {}
+    return {
+        str(cutoff): [str(pair) for pair in pairs if isinstance(pair, str)]
+        for cutoff, pairs in cutoffs.items()
+        if isinstance(pairs, list)
+    }
+
+
+def _save_selection_store(path: Path, selection_identity: dict, cutoffs: dict) -> None:
+    path.parent.mkdir(parents=True, exist_ok=True)
+    temporary = path.with_suffix(".tmp")
+    temporary.write_text(
+        json.dumps(
+            {
+                "version": 3,
+                "identity": selection_identity,
+                "cutoffs": cutoffs,
+            },
+            separators=(",", ":"),
+        ),
+        encoding="utf-8",
+    )
+    os.replace(temporary, path)
 
 
 def _precompute_historical_scanner(
@@ -1317,6 +1501,38 @@ def _precompute_historical_scanner(
     if target_count <= 0:
         target_count = max(1, int(bot.get("maxOpenTrades", 1) or 1))
 
+    mcap_top_n = int(settings.get("mcap_top_n", 0) or 0)
+    mcap_supplies = None
+    if mcap_top_n > 0:
+        supplies = _fetch_circulating_supplies()
+        if supplies is None:
+            raise HTTPException(
+                400,
+                "历史市值代理数据（CoinGecko 流通供应量）获取失败，无法应用市值 TopN 过滤。"
+                "请稍后重试或将市值 TopN 设为 0。",
+            )
+        mcap_supplies = _pair_mcap_supplies(pairs, supplies)
+
+    selection_identity = {
+        "version": 3,
+        "side": identity["side"],
+        "trading_mode": identity["trading_mode"],
+        "scanner": identity["scanner"],
+        "filters": identity["filters"],
+        "pairs": sorted(pairs),
+        "data": identity["data"],
+        "funding_data": _funding_data_signature(
+            pairs, data_dir, historical_funding_rates is not None
+        ),
+        "direction": direction,
+        "hedge": hedge,
+        "target_count": target_count,
+        "volume_top_n": settings.get("volume_top_n", 200),
+        "mcap_top_n": mcap_top_n,
+    }
+    selection_store_path = _selection_store_path(selection_identity)
+    stored_cutoffs = _load_selection_store(selection_store_path, selection_identity)
+
     start_text, end_text = _parse_timerange(prepared_timerange or timerange)
     start = datetime.strptime(start_text, "%Y%m%d").replace(tzinfo=timezone.utc)
     end = datetime.strptime(end_text, "%Y%m%d").replace(
@@ -1339,33 +1555,39 @@ def _precompute_historical_scanner(
         as_of = pd.Timestamp(cursor)
         cutoff = as_of.floor("4h").isoformat()
         if cutoff not in selection_cache:
-            rates = {}
-            if historical_funding_rates is not None:
-                rates.update(
-                    historical_funding_rates(
-                        funding_frames_8h,
-                        as_of,
-                        timeframe_seconds=_tf_to_seconds(
-                            LEGACY_FUNDING_RATE_TIMEFRAME
-                        ),
+            if cutoff in stored_cutoffs:
+                selected = list(stored_cutoffs[cutoff])
+            else:
+                rates = {}
+                if historical_funding_rates is not None:
+                    rates.update(
+                        historical_funding_rates(
+                            funding_frames_8h,
+                            as_of,
+                            timeframe_seconds=_tf_to_seconds(
+                                LEGACY_FUNDING_RATE_TIMEFRAME
+                            ),
+                        )
                     )
-                )
-                rates.update(
-                    historical_funding_rates(
-                        funding_frames_1h,
-                        as_of,
-                        timeframe_seconds=_tf_to_seconds(FUNDING_RATE_TIMEFRAME),
+                    rates.update(
+                        historical_funding_rates(
+                            funding_frames_1h,
+                            as_of,
+                            timeframe_seconds=_tf_to_seconds(FUNDING_RATE_TIMEFRAME),
+                        )
                     )
+                selected = select_historical_candidates(
+                    frames,
+                    as_of,
+                    volume_top_n=settings.get("volume_top_n", 200),
+                    target_count=target_count,
+                    direction=direction,
+                    hedge=hedge,
+                    funding_rates=rates,
+                    mcap_top_n=mcap_top_n,
+                    mcap_supplies=mcap_supplies,
                 )
-            selected = select_historical_candidates(
-                frames,
-                as_of,
-                volume_top_n=settings.get("volume_top_n", 200),
-                target_count=target_count,
-                direction=direction,
-                hedge=hedge,
-                funding_rates=rates,
-            )
+                stored_cutoffs[cutoff] = selected
             selection_cache[cutoff] = selected
             selected_union.update(selected)
         selected = selection_cache[cutoff]
@@ -1384,6 +1606,8 @@ def _precompute_historical_scanner(
             400,
             "所选回测区间内多因子筛选没有选出可交易对，无法准备交易周期数据。",
         )
+
+    _save_selection_store(selection_store_path, selection_identity, stored_cutoffs)
 
     snapshots_path.parent.mkdir(parents=True, exist_ok=True)
     temporary_snapshots = snapshots_path.with_suffix(".jsonl.tmp")
@@ -1411,7 +1635,11 @@ def _precompute_historical_scanner(
         "selected_union": sorted(selected_union),
         "snapshot_count": len(snapshots),
         "snapshot_path": str(snapshots_path),
-        "market_cap_filter": "disabled" if not settings.get("mcap_top_n") else "unsupported",
+        "market_cap_filter": (
+            "proxy_price_x_supply_within_perp_universe"
+            if settings.get("mcap_top_n")
+            else "disabled"
+        ),
     }
     temporary_manifest = manifest_path.with_suffix(".json.tmp")
     manifest_path.parent.mkdir(parents=True, exist_ok=True)
