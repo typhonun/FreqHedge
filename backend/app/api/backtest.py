@@ -1402,6 +1402,119 @@ def _save_selection_store(path: Path, selection_identity: dict, cutoffs: dict) -
     os.replace(temporary, path)
 
 
+def _load_scanner_market_data(
+    pairs: list[str], data_dir: Path, candle_type: str, include_funding: bool
+) -> tuple[dict, dict, dict]:
+    """加载全市场 4h K 线与可选资金费率 feather，主进程与并行 worker 共用。"""
+    frames = {}
+    funding_frames_1h = {}
+    funding_frames_8h = {}
+    for pair in pairs:
+        stem = _pair_to_filename(pair)
+        candle_path = data_dir / f"{stem}-4h-{candle_type}.feather"
+        try:
+            frame = pd.read_feather(candle_path)
+        except (OSError, ValueError):
+            continue
+        if not frame.empty:
+            frames[pair] = frame
+        if include_funding:
+            funding_1h_path = (
+                data_dir / f"{stem}-{FUNDING_RATE_TIMEFRAME}-funding_rate.feather"
+            )
+            funding_8h_path = (
+                data_dir
+                / f"{stem}-{LEGACY_FUNDING_RATE_TIMEFRAME}-funding_rate.feather"
+            )
+            loaded = False
+            try:
+                funding_frame = pd.read_feather(funding_1h_path)
+                if not funding_frame.empty:
+                    funding_frames_1h[pair] = funding_frame
+                    loaded = True
+            except (OSError, ValueError):
+                pass
+            if not loaded:
+                try:
+                    funding_frame = pd.read_feather(funding_8h_path)
+                    if not funding_frame.empty:
+                        funding_frames_8h[pair] = funding_frame
+                except (OSError, ValueError):
+                    pass
+    return frames, funding_frames_1h, funding_frames_8h
+
+
+# ── 预计算并行 worker（spawn 进程，各自独立加载数据，纯本地计算无 API 调用）──
+_SCANNER_WORKER_FRAMES = None
+_SCANNER_WORKER_FUNDING_1H = None
+_SCANNER_WORKER_FUNDING_8H = None
+_SCANNER_WORKER_PARAMS = None
+_SCANNER_WORKER_HFR = None
+_SCANNER_WORKER_SELECT = None
+
+
+def _scanner_worker_init(
+    data_dir: str,
+    candle_type: str,
+    pairs: list[str],
+    include_funding: bool,
+    params: dict,
+) -> None:
+    global _SCANNER_WORKER_FRAMES, _SCANNER_WORKER_FUNDING_1H
+    global _SCANNER_WORKER_FUNDING_8H, _SCANNER_WORKER_PARAMS
+    global _SCANNER_WORKER_HFR, _SCANNER_WORKER_SELECT
+    if str(FREQTRADE_DIR) not in sys.path:
+        sys.path.insert(0, str(FREQTRADE_DIR))
+    from user_data.strategies.HistoricalScanner import (
+        historical_funding_rates,
+        select_historical_candidates,
+    )
+
+    _SCANNER_WORKER_HFR = historical_funding_rates if include_funding else None
+    _SCANNER_WORKER_SELECT = select_historical_candidates
+    _SCANNER_WORKER_FRAMES, _SCANNER_WORKER_FUNDING_1H, _SCANNER_WORKER_FUNDING_8H = (
+        _load_scanner_market_data(
+            pairs, Path(data_dir), candle_type, include_funding
+        )
+    )
+    _SCANNER_WORKER_PARAMS = params
+
+
+def _scanner_worker_select(task: tuple[str, str]) -> tuple[str, list[str]]:
+    """计算单个 cutoff 的选币结果；与主进程顺序路径逐字同口径。"""
+    cutoff, as_of_iso = task
+    as_of = pd.Timestamp(as_of_iso)
+    params = _SCANNER_WORKER_PARAMS
+    rates = {}
+    if _SCANNER_WORKER_HFR is not None:
+        rates.update(
+            _SCANNER_WORKER_HFR(
+                _SCANNER_WORKER_FUNDING_8H,
+                as_of,
+                timeframe_seconds=_tf_to_seconds(LEGACY_FUNDING_RATE_TIMEFRAME),
+            )
+        )
+        rates.update(
+            _SCANNER_WORKER_HFR(
+                _SCANNER_WORKER_FUNDING_1H,
+                as_of,
+                timeframe_seconds=_tf_to_seconds(FUNDING_RATE_TIMEFRAME),
+            )
+        )
+    selected = _SCANNER_WORKER_SELECT(
+        _SCANNER_WORKER_FRAMES,
+        as_of,
+        volume_top_n=params["volume_top_n"],
+        target_count=params["target_count"],
+        direction=params["direction"],
+        hedge=params["hedge"],
+        funding_rates=rates,
+        mcap_top_n=params["mcap_top_n"],
+        mcap_supplies=params["mcap_supplies"],
+    )
+    return cutoff, selected
+
+
 def _precompute_historical_scanner(
     bot: dict,
     bot_id: int,
@@ -1442,41 +1555,9 @@ def _precompute_historical_scanner(
         "binance", str(bot.get("tradingMode") or "futures").lower()
     )
     candle_type = data_dir.name
-    frames = {}
-    funding_frames_1h = {}
-    funding_frames_8h = {}
-    for pair in pairs:
-        stem = _pair_to_filename(pair)
-        candle_path = data_dir / f"{stem}-4h-{candle_type}.feather"
-        try:
-            frame = pd.read_feather(candle_path)
-        except (OSError, ValueError):
-            continue
-        if not frame.empty:
-            frames[pair] = frame
-        if historical_funding_rates is not None:
-            funding_1h_path = (
-                data_dir / f"{stem}-{FUNDING_RATE_TIMEFRAME}-funding_rate.feather"
-            )
-            funding_8h_path = (
-                data_dir
-                / f"{stem}-{LEGACY_FUNDING_RATE_TIMEFRAME}-funding_rate.feather"
-            )
-            loaded = False
-            try:
-                funding_frame = pd.read_feather(funding_1h_path)
-                if not funding_frame.empty:
-                    funding_frames_1h[pair] = funding_frame
-                    loaded = True
-            except (OSError, ValueError):
-                pass
-            if not loaded:
-                try:
-                    funding_frame = pd.read_feather(funding_8h_path)
-                    if not funding_frame.empty:
-                        funding_frames_8h[pair] = funding_frame
-                except (OSError, ValueError):
-                    pass
+    frames, funding_frames_1h, funding_frames_8h = _load_scanner_market_data(
+        pairs, data_dir, candle_type, historical_funding_rates is not None
+    )
     if not frames:
         raise HTTPException(
             400,
@@ -1543,64 +1624,112 @@ def _precompute_historical_scanner(
     epoch = datetime(1970, 1, 1, tzinfo=timezone.utc)
     first_step = ((int((start - epoch).total_seconds()) + step_seconds - 1) // step_seconds) * step_seconds
     cursor = epoch + timedelta(seconds=first_step)
-    total_snapshots = max(
-        0,
-        int((end - cursor).total_seconds() // step_seconds) + 1,
-    )
-    snapshots = []
-    selected_union = set()
-    selection_cache = {}
-    processed_snapshots = 0
+    steps = []
+    cursor = epoch + timedelta(seconds=first_step)
     while cursor <= end:
         as_of = pd.Timestamp(cursor)
-        cutoff = as_of.floor("4h").isoformat()
-        if cutoff not in selection_cache:
-            if cutoff in stored_cutoffs:
-                selected = list(stored_cutoffs[cutoff])
-            else:
-                rates = {}
-                if historical_funding_rates is not None:
-                    rates.update(
-                        historical_funding_rates(
-                            funding_frames_8h,
-                            as_of,
-                            timeframe_seconds=_tf_to_seconds(
-                                LEGACY_FUNDING_RATE_TIMEFRAME
-                            ),
-                        )
-                    )
-                    rates.update(
-                        historical_funding_rates(
-                            funding_frames_1h,
-                            as_of,
-                            timeframe_seconds=_tf_to_seconds(FUNDING_RATE_TIMEFRAME),
-                        )
-                    )
-                selected = select_historical_candidates(
-                    frames,
+        steps.append((as_of, as_of.floor("4h").isoformat()))
+        cursor += step
+
+    pending = [
+        (cutoff, as_of.isoformat())
+        for as_of, cutoff in steps
+        if cutoff not in stored_cutoffs
+    ]
+
+    def _compute_selection(as_of: pd.Timestamp) -> list[str]:
+        rates = {}
+        if historical_funding_rates is not None:
+            rates.update(
+                historical_funding_rates(
+                    funding_frames_8h,
                     as_of,
-                    volume_top_n=settings.get("volume_top_n", 200),
-                    target_count=target_count,
-                    direction=direction,
-                    hedge=hedge,
-                    funding_rates=rates,
-                    mcap_top_n=mcap_top_n,
-                    mcap_supplies=mcap_supplies,
+                    timeframe_seconds=_tf_to_seconds(LEGACY_FUNDING_RATE_TIMEFRAME),
                 )
-                stored_cutoffs[cutoff] = selected
-            selection_cache[cutoff] = selected
-            selected_union.update(selected)
-        selected = selection_cache[cutoff]
+            )
+            rates.update(
+                historical_funding_rates(
+                    funding_frames_1h,
+                    as_of,
+                    timeframe_seconds=_tf_to_seconds(FUNDING_RATE_TIMEFRAME),
+                )
+            )
+        return select_historical_candidates(
+            frames,
+            as_of,
+            volume_top_n=settings.get("volume_top_n", 200),
+            target_count=target_count,
+            direction=direction,
+            hedge=hedge,
+            funding_rates=rates,
+            mcap_top_n=mcap_top_n,
+            mcap_supplies=mcap_supplies,
+        )
+
+    if pending:
+        worker_params = {
+            "volume_top_n": settings.get("volume_top_n", 200),
+            "target_count": target_count,
+            "direction": direction,
+            "hedge": hedge,
+            "mcap_top_n": mcap_top_n,
+            "mcap_supplies": mcap_supplies,
+        }
+        workers = min(
+            int(os.getenv("DCATP_SCANNER_PRECOMPUTE_WORKERS", "4") or 4),
+            os.cpu_count() or 1,
+        )
+        computed = {}
+        done = 0
+        if workers > 1 and len(pending) > 1:
+            import multiprocessing
+
+            try:
+                context = multiprocessing.get_context("spawn")
+                with context.Pool(
+                    processes=workers,
+                    initializer=_scanner_worker_init,
+                    initargs=(
+                        str(data_dir),
+                        candle_type,
+                        pairs,
+                        historical_funding_rates is not None,
+                        worker_params,
+                    ),
+                ) as pool:
+                    for cutoff, selected in pool.imap_unordered(
+                        _scanner_worker_select, pending, chunksize=4
+                    ):
+                        computed[cutoff] = selected
+                        stored_cutoffs[cutoff] = selected
+                        done += 1
+                        if progress_callback is not None:
+                            progress_callback(done, len(pending))
+            except Exception as exc:
+                print(
+                    f"[HistoricalScanner] 并行预计算失败，回退顺序计算: {exc}"
+                )
+        for cutoff, as_of_iso in pending:
+            if cutoff in computed:
+                continue
+            selected = _compute_selection(pd.Timestamp(as_of_iso))
+            computed[cutoff] = selected
+            stored_cutoffs[cutoff] = selected
+            done += 1
+            if progress_callback is not None:
+                progress_callback(done, len(pending))
+
+    snapshots = []
+    selected_union = set()
+    for as_of, cutoff in steps:
+        selected = stored_cutoffs.get(cutoff, [])
         snapshots.append(
             json.dumps(
                 {"timestamp": as_of.isoformat(), "pairs": selected},
                 separators=(",", ":"),
             )
         )
-        processed_snapshots += 1
-        if progress_callback is not None:
-            progress_callback(processed_snapshots, total_snapshots)
-        cursor += step
+        selected_union.update(selected)
     if not selected_union:
         raise HTTPException(
             400,
