@@ -427,11 +427,14 @@ class GridBotBase(DcaTpBotBase):
           与实盘 _get_4h_frame 的截断口径（仅已收盘 4h K 线）一致
         """
         try:
-            df4, _ = self.dp.get_analyzed_dataframe(pair, "4h")
+            df4 = self._get_pair_ohlcv_frame(pair, "4h")
             if df4 is None or df4.empty or len(df4) < 15:
                 return None
             df4 = df4[["date", "high", "low", "close"]].copy()
-            df4["date"] = pd.to_datetime(df4["date"], utc=True)
+            # 统一到 datetime64[ns, UTC]：主周期 date 常为 [ms, UTC]，
+            # feather 原始 4h date 为 [us/ns, UTC]，merge_asof 要求两侧
+            # dtype（含单位）完全一致，否则自适应区间会静默回退基准区间。
+            df4["date"] = pd.to_datetime(df4["date"], utc=True).astype("datetime64[ns, UTC]")
             df4 = (
                 df4.dropna(subset=["date", "high", "low", "close"])
                 .sort_values("date")
@@ -458,7 +461,11 @@ class GridBotBase(DcaTpBotBase):
             valid_mask = dates.notna()
             if not bool(valid_mask.any()):
                 return None
-            left = pd.DataFrame({"d": dates[valid_mask].reset_index(drop=True)})
+            left = pd.DataFrame({
+                "d": pd.to_datetime(dates[valid_mask], utc=True)
+                .astype("datetime64[ns, UTC]")
+                .reset_index(drop=True)
+            })
             merged = pd.merge_asof(
                 left, src.reset_index(drop=True),
                 left_on="d", right_on="avail", direction="backward",
@@ -470,10 +477,23 @@ class GridBotBase(DcaTpBotBase):
             logger.warning(f"{GRID_TAG} 自适应ATR序列计算失败 | pair={pair} | error={e}")
             return None
 
+    def _informative_whitelist_pairs(self):
+        """informative 数据应跟随当前生效白名单（含动态/扫描白名单），
+        回退到静态 config 白名单，保证实盘动态换币后 4h/1d 仍会被刷新。"""
+        try:
+            whitelist = self.dp.current_whitelist()
+            if whitelist:
+                return list(whitelist)
+        except Exception:
+            pass
+        return list(
+            (self.config.get("exchange", {}) or {}).get("pair_whitelist", []) or []
+        )
+
     def informative_pairs(self):
         pairs = super().informative_pairs()
+        whitelist = self._informative_whitelist_pairs()
         if self._is_backtesting() and self._smart_range_days():
-            whitelist = (self.config.get("exchange", {}) or {}).get("pair_whitelist", [])
             pairs.extend((pair, "1d") for pair in whitelist)
         # ★ 趋势过滤/自适应区间：启用时加载 4h 数据。实盘与回测必须一致，
         #   回测同样依赖 4h 指标做暂停/恢复判定与 ATR 区间计算，不能跳过。
@@ -488,11 +508,9 @@ class GridBotBase(DcaTpBotBase):
                 or (isinstance(grid_cfg, dict) and grid_cfg.get("adaptive_range_enable", False))
             )
             if need_4h:
-                whitelist = (self.config.get("exchange", {}) or {}).get("pair_whitelist", [])
                 pairs.extend((pair, "4h") for pair in whitelist)
             # 日线趋势过滤：实盘同样需要 1d 数据（EMA20/50 排列判定）
             if isinstance(trend_cfg, dict) and trend_cfg.get("daily_enable", False):
-                whitelist = (self.config.get("exchange", {}) or {}).get("pair_whitelist", [])
                 pairs.extend((pair, "1d") for pair in whitelist)
         except Exception:
             pass
@@ -1375,77 +1393,94 @@ class GridBotBase(DcaTpBotBase):
         """获取趋势过滤配置"""
         return {}  # 无需配置参数
 
-    def _get_4h_frame(self, pair, current_time=None):
-        """返回 4h analyzed dataframe（仅已收盘 K 线）。
-        回测时 freqtrade 返回的是全量历史（含未来 K 线），必须按 current_time
-        截断；实盘同样剔除末根形成中 K 线——两侧都只用已收盘 4h，
-        保证趋势过滤/自适应区间指标口径一致（回测 _adaptive_atr_pct_series
-        本来就只用已收盘 4h）。
+    def _get_pair_ohlcv_frame(self, pair, timeframe):
+        """返回 pair/timeframe 的原始 OHLCV dataframe。
+
+        必须用 get_pair_dataframe（实盘读交易所缓存、回测读本地历史并按
+        _set_dataframe_max_date 截断），不能用 get_analyzed_dataframe——
+        后者只缓存主周期 5m 的 analyzed dataframe，4h/1d 永远为空，
+        会导致趋势/EMA/日线过滤静默失效。
         """
-        df, _ = self.dp.get_analyzed_dataframe(pair, "4h")
+        try:
+            df = self.dp.get_pair_dataframe(pair=pair, timeframe=timeframe)
+        except Exception as e:
+            logger.debug(f"{GRID_TAG} [{pair}] {timeframe} K线获取失败: {e}")
+            return None
         if df is None or df.empty:
             return None
-        if "date" not in df:
-            return df
+        return df
+
+    def _get_4h_frame(self, pair, current_time=None):
+        """返回 4h OHLCV dataframe（仅已收盘 K 线），按缓存桶缓存正/负结果。
+        回测时 get_pair_dataframe 已按 current_time 截断历史，这里再按
+        current_time-4h 只保留已收盘 4h；实盘剔除末根形成中 K 线——
+        两侧口径一致，保证趋势过滤/自适应区间指标可用。
+        """
         bucket = self._trend_cache_bucket(current_time)
         cached = self._trend_filter_4h_frame_cache.get(pair)
         if cached is not None and cached.get("bucket") == bucket:
             return cached.get("frame")
         try:
-            if self._is_backtesting():
-                if current_time is None:
-                    return df
-                ts = pd.Timestamp(current_time)
+            df = self._get_pair_ohlcv_frame(pair, "4h")
+            if df is None:
+                self._trend_filter_4h_frame_cache[pair] = {"bucket": bucket, "frame": None}
+                return None
+            if "date" not in df:
+                self._trend_filter_4h_frame_cache[pair] = {"bucket": bucket, "frame": df}
+                return df
+            if self._is_backtesting() and current_time is None:
+                closed = df
             else:
-                # 实盘：current_time 缺失时退化为当前时间
                 ts = pd.Timestamp(current_time) if current_time is not None else pd.Timestamp.now(tz="UTC")
-            ts = ts.tz_localize("UTC") if ts.tzinfo is None else ts.tz_convert("UTC")
-            dates = df["date"]
-            if not isinstance(dates.dtype, pd.DatetimeTZDtype):
-                dates = pd.to_datetime(dates, utc=True, errors="coerce")
-            limit = ts - pd.Timedelta(hours=4)
-            idx = int(dates.searchsorted(limit, side="right"))
-            closed = df.iloc[:idx] if idx > 0 else None
+                ts = ts.tz_localize("UTC") if ts.tzinfo is None else ts.tz_convert("UTC")
+                dates = df["date"]
+                if not isinstance(dates.dtype, pd.DatetimeTZDtype):
+                    dates = pd.to_datetime(dates, utc=True, errors="coerce")
+                limit = ts - pd.Timedelta(hours=4)
+                idx = int(dates.searchsorted(limit, side="right"))
+                closed = df.iloc[:idx] if idx > 0 else None
             self._trend_filter_4h_frame_cache[pair] = {
                 "bucket": bucket,
                 "frame": closed,
             }
             return closed
         except Exception:
+            self._trend_filter_4h_frame_cache[pair] = {"bucket": bucket, "frame": None}
             return None
 
     def _get_1d_frame(self, pair, current_time=None):
-        """返回 1d analyzed dataframe（仅已收盘日 K 线），口径与 _get_4h_frame 一致：
+        """返回 1d OHLCV dataframe（仅已收盘日 K 线），口径与 _get_4h_frame 一致：
         回测按 current_time 截断、实盘剔除末根形成中 K 线，两侧只用已收盘日线。"""
-        df, _ = self.dp.get_analyzed_dataframe(pair, "1d")
-        if df is None or df.empty:
-            return None
-        if "date" not in df:
-            return df
         bucket = self._trend_cache_bucket(current_time)
         cached = self._trend_filter_1d_frame_cache.get(pair)
         if cached is not None and cached.get("bucket") == bucket:
             return cached.get("frame")
         try:
-            if self._is_backtesting():
-                if current_time is None:
-                    return df
-                ts = pd.Timestamp(current_time)
+            df = self._get_pair_ohlcv_frame(pair, "1d")
+            if df is None:
+                self._trend_filter_1d_frame_cache[pair] = {"bucket": bucket, "frame": None}
+                return None
+            if "date" not in df:
+                self._trend_filter_1d_frame_cache[pair] = {"bucket": bucket, "frame": df}
+                return df
+            if self._is_backtesting() and current_time is None:
+                closed = df
             else:
                 ts = pd.Timestamp(current_time) if current_time is not None else pd.Timestamp.now(tz="UTC")
-            ts = ts.tz_localize("UTC") if ts.tzinfo is None else ts.tz_convert("UTC")
-            dates = df["date"]
-            if not isinstance(dates.dtype, pd.DatetimeTZDtype):
-                dates = pd.to_datetime(dates, utc=True, errors="coerce")
-            limit = ts - pd.Timedelta(days=1)
-            idx = int(dates.searchsorted(limit, side="right"))
-            closed = df.iloc[:idx] if idx > 0 else None
+                ts = ts.tz_localize("UTC") if ts.tzinfo is None else ts.tz_convert("UTC")
+                dates = df["date"]
+                if not isinstance(dates.dtype, pd.DatetimeTZDtype):
+                    dates = pd.to_datetime(dates, utc=True, errors="coerce")
+                limit = ts - pd.Timedelta(days=1)
+                idx = int(dates.searchsorted(limit, side="right"))
+                closed = df.iloc[:idx] if idx > 0 else None
             self._trend_filter_1d_frame_cache[pair] = {
                 "bucket": bucket,
                 "frame": closed,
             }
             return closed
         except Exception:
+            self._trend_filter_1d_frame_cache[pair] = {"bucket": bucket, "frame": None}
             return None
 
     def _trend_cache_bucket(self, current_time=None) -> int:
@@ -1890,12 +1925,13 @@ class GridBotBase(DcaTpBotBase):
         except Exception:
             return None
 
-    def _update_ema_block(self, trade, current_time=None) -> bool:
+    def _update_ema_block(self, trade, current_time=None, current_rate=0.0) -> bool:
         """EMA 结构过滤状态机，返回 True 表示当前应阻断加仓/重启。
 
         - 进入：最近 enter_bars 根已收盘 4h 连续逆向排列 → 置位 ema_blocked
         - 解除：最近 exit_bars 根连续收盘价越过 EMA中轨±ATR缓冲，
-                或阻断超过 ema_max_block_hours 强制复核
+                或阻断超过 ema_max_block_hours 强制复核；
+                解除瞬间按现价重锚加仓线（与趋势恢复同口径）
         - 状态迁移按 candle_ts（最后一根已收盘 4h）绑定，同 K 线内不重复迁移；
           解除后需先见到一根非逆向 K 线（ema_rearm）才允许再次阻断，防缠绕抖动；
           减仓成交不复位本标志。
@@ -1917,6 +1953,7 @@ class GridBotBase(DcaTpBotBase):
                 self._set(trade, "ema_blocked", False)
                 self._set(trade, "ema_blocked_since", 0.0)
                 self._set(trade, "ema_rearm", False)
+                self._reanchor_add_lines_on_filter_release(trade, current_rate)
                 blocked = False
 
         candle_key = str(sig.get("candle_ts") or "")
@@ -1933,6 +1970,7 @@ class GridBotBase(DcaTpBotBase):
                 self._set(trade, "ema_blocked", False)
                 self._set(trade, "ema_blocked_since", 0.0)
                 self._set(trade, "ema_rearm", False)
+                self._reanchor_add_lines_on_filter_release(trade, current_rate)
                 blocked = False
         else:
             adverse = bool(sig.get("adverse_enter"))
@@ -2038,13 +2076,14 @@ class GridBotBase(DcaTpBotBase):
         except Exception:
             return None
 
-    def _update_daily_block(self, trade, current_time=None) -> bool:
+    def _update_daily_block(self, trade, current_time=None, current_rate=0.0) -> bool:
         """日线趋势过滤状态机，返回 True 表示当前应阻断加仓/重启。
 
         与 _update_ema_block 同一模式，状态键独立（daily_*）：
         - 进入：最近 enter_bars 根已收盘 1d 连续逆向排列 → 置位 daily_blocked
         - 解除：最近 exit_bars 根连续收盘价越过 EMA中轨±ATR缓冲，
-                或阻断超过 daily_max_block_hours（0=不超时）强制复核
+                或阻断超过 daily_max_block_hours（0=不超时）强制复核；
+                解除瞬间按现价重锚加仓线（与趋势恢复同口径）
         - 状态迁移按 candle_ts（最后一根已收盘 1d）绑定，同 K 线内不重复迁移；
           解除后需先见到一根非逆向日 K（daily_rearm）才允许再次阻断；
           减仓成交不复位本标志。
@@ -2066,6 +2105,7 @@ class GridBotBase(DcaTpBotBase):
                 self._set(trade, "daily_blocked", False)
                 self._set(trade, "daily_blocked_since", 0.0)
                 self._set(trade, "daily_rearm", False)
+                self._reanchor_add_lines_on_filter_release(trade, current_rate)
                 blocked = False
 
         candle_key = str(sig.get("candle_ts") or "")
@@ -2082,6 +2122,7 @@ class GridBotBase(DcaTpBotBase):
                 self._set(trade, "daily_blocked", False)
                 self._set(trade, "daily_blocked_since", 0.0)
                 self._set(trade, "daily_rearm", False)
+                self._reanchor_add_lines_on_filter_release(trade, current_rate)
                 blocked = False
         else:
             adverse = bool(sig.get("adverse_enter"))
@@ -2126,6 +2167,29 @@ class GridBotBase(DcaTpBotBase):
         self._recalc_grid_from_price(trade, current_rate)
         return True
 
+    def _reanchor_add_lines_on_filter_release(self, trade, current_rate) -> None:
+        """EMA/日线过滤解除时重锚加仓线，与 _check_trend_resume_and_recalc 同口径。
+
+        价格仍在原区间（5% 容差）内仅平移加仓线；已偏离则整体重算网格。
+        防止阻断期间锚点陈旧导致解除瞬间按旧线立即追价加仓。
+        """
+        try:
+            rate = float(current_rate)
+        except (TypeError, ValueError):
+            return
+        if rate <= 0 or not np.isfinite(rate):
+            return
+        dyn_lower = self._get_float(trade, "grid_dyn_lower", 0.0)
+        dyn_upper = self._get_float(trade, "grid_dyn_upper", 0.0)
+        if (
+            dyn_lower > 0
+            and dyn_upper > 0
+            and dyn_lower * 0.95 <= rate <= dyn_upper * 1.05
+        ):
+            self._update_add_price_only(trade, rate)
+        else:
+            self._recalc_grid_from_price(trade, rate)
+
     def _check_trend_resume(self, trade, current_rate, current_time=None) -> tuple[bool, str]:
         """检查是否应恢复加仓（减仓优先 + 趋势和缓兜底）。
 
@@ -2159,10 +2223,7 @@ class GridBotBase(DcaTpBotBase):
             return
 
         add_anchor = float(current_rate)
-        if self._is_short:
-            next_add = add_anchor + step
-        else:
-            next_add = add_anchor - step
+        next_add = self._grid_next_add_price(trade, add_anchor, step)
 
         self._set(trade, "grid_add_anchor_price", add_anchor)
         self._set(trade, "grid_next_add_price", next_add)
@@ -3239,13 +3300,13 @@ class GridBotBase(DcaTpBotBase):
             # ★ EMA 多周期排列结构过滤：独立于动量暂停的持久化闸门，
             #   做空遇 4h 多头排列 / 做多遇空头排列时阻断加仓与重启；
             #   减仓分支不受影响（本标志只在下方加仓/重启处生效）。
-            if self._ema_filter_enabled() and self._update_ema_block(trade, current_time):
+            if self._ema_filter_enabled() and self._update_ema_block(trade, current_time, action_price):
                 trend_blocked = True
 
             # ★ 日线级趋势过滤：独立于 4h 动量/EMA 排列的持久化闸门，
             #   做空遇日线多头排列 / 做多遇日线空头排列时阻断加仓与重启；
             #   捕捉数周级慢趋势，减仓分支不受影响。
-            if self._daily_filter_enabled() and self._update_daily_block(trade, current_time):
+            if self._daily_filter_enabled() and self._update_daily_block(trade, current_time, action_price):
                 trend_blocked = True
 
             g = self._grid_cfg()
