@@ -1899,6 +1899,7 @@ def _prepare_backtest_config(
         custom_params = config.setdefault("custom_params", {})
         custom_params.pop("historical_scanner_universe", None)
         custom_params.pop("historical_scanner_snapshots", None)
+        custom_params.pop("historical_mcap_supplies", None)
         if disable_scanner:
             strategy_cfg = custom_params.get("config")
             if isinstance(strategy_cfg, dict):
@@ -1954,6 +1955,21 @@ def _prepare_backtest_config(
     else:
         custom_params.pop("historical_scanner_universe", None)
         custom_params.pop("historical_scanner_snapshots", None)
+    # 市值 TopN 启用时注入流通供应量映射，供策略侧 fallback 重算路径
+    # 使用与预计算相同的「已收盘价 x 当前供应量」proxy 口径
+    settings = _scanner_filter_settings(bot, side)
+    if settings and settings["mcap_top_n"] > 0:
+        supplies = _fetch_circulating_supplies()
+        supply_pairs = (
+            manifest["candidate_pairs"]
+            if manifest
+            else exchange_config["pair_whitelist"]
+        )
+        custom_params["historical_mcap_supplies"] = (
+            _pair_mcap_supplies(supply_pairs, supplies) if supplies else {}
+        )
+    else:
+        custom_params.pop("historical_mcap_supplies", None)
     for pairlist in config.get("pairlists", []):
         if isinstance(pairlist, dict) and pairlist.get("method") == "StaticPairList":
             pairlist["allow_inactive"] = True
@@ -5554,6 +5570,7 @@ def _harden_temp_hedge_config(cfg: dict, pair: str) -> dict:
     custom = cfg.setdefault("custom_params", {})
     custom.pop("historical_scanner_universe", None)
     custom.pop("historical_scanner_snapshots", None)
+    custom.pop("historical_mcap_supplies", None)
     inner = custom.get("config") if isinstance(custom.get("config"), dict) else {}
     candidates = [inner.get("grid"), custom.get("grid")]
     for grid_cfg in candidates:

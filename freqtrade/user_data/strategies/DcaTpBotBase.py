@@ -188,11 +188,11 @@ class DcaTpBotBase(IStrategy):
         ft_cfg = self.config or {}
         if self._is_backtesting() and self._historical_scanner_enabled():
             _, mcap_top_n, _ = self._historical_universe_settings()
-            if mcap_top_n > 0:
+            if mcap_top_n > 0 and not self._historical_mcap_supplies():
                 raise OperationalException(
-                    "Strict scanner backtests require historical market-cap data. "
-                    "No historical market-cap source is configured; set scanner_mcap_top_n=0 "
-                    "to use causal volume-only filtering."
+                    "Scanner backtests with market-cap TopN require circulating-supply "
+                    "data (custom_params.historical_mcap_supplies). Re-run data download "
+                    "or set scanner_mcap_top_n=0 to use volume-only filtering."
                 )
 
         dry_run_wallet       = ft_cfg.get("dry_run_wallet", 0)
@@ -495,6 +495,24 @@ class DcaTpBotBase(IStrategy):
             raise OperationalException("Scanner TopN settings must be between 0 and 2000.")
         return volume_top_n, mcap_top_n, bool(config.get("hedge_mode"))
 
+    def _historical_mcap_supplies(self) -> dict:
+        """回测注入的流通供应量映射 {pair: supply}，用于 proxy 市值排名。
+
+        由后端 _prepare_backtest_config 写入 custom_params.historical_mcap_supplies；
+        实盘路径不读此键（实盘走 CoinGecko 实时榜）。
+        """
+        custom = (self.config or {}).get("custom_params", {}) or {}
+        supplies = custom.get("historical_mcap_supplies")
+        if not isinstance(supplies, dict):
+            return {}
+        result = {}
+        for pair, value in supplies.items():
+            try:
+                result[str(pair)] = float(value)
+            except (TypeError, ValueError):
+                continue
+        return result
+
     def _historical_target_count(self) -> int:
         config = self._historical_scanner_config()
         key = "scanner_target_short" if self._is_short else "scanner_target_long"
@@ -645,10 +663,14 @@ class DcaTpBotBase(IStrategy):
 
     def _update_historical_universe(self, current_time: datetime) -> None:
         volume_top_n, mcap_top_n, hedge = self._historical_universe_settings()
-        if mcap_top_n > 0:
+        mcap_supplies = (
+            self._historical_mcap_supplies() if mcap_top_n > 0 else {}
+        )
+        if mcap_top_n > 0 and not mcap_supplies:
             raise OperationalException(
-                "Strict scanner backtests require historical market-cap data; "
-                "set scanner_mcap_top_n=0. Current market-cap ranks are never substituted."
+                "Scanner backtests with market-cap TopN require circulating-supply "
+                "data (custom_params.historical_mcap_supplies). Re-run data download "
+                "or set scanner_mcap_top_n=0 to use volume-only filtering."
             )
         now = pd.Timestamp(current_time)
         now = now.tz_localize("UTC") if now.tzinfo is None else now.tz_convert("UTC")
@@ -698,6 +720,8 @@ class DcaTpBotBase(IStrategy):
             funding_rates=historical_funding_rates(
                 funding_frames, now, funding_seconds
             ),
+            mcap_top_n=mcap_top_n,
+            mcap_supplies=mcap_supplies or None,
         )
         self._historical_universe_whitelist = set(selected)
         self._historical_universe_ranked = list(selected)
@@ -854,7 +878,10 @@ class DcaTpBotBase(IStrategy):
         if cfg_key in custom and custom[cfg_key]:
             return custom[cfg_key]
 
-        # 3) 兜底 ConfigManager 的 side 键
+        # 3) 兜底 ConfigManager 的 side 键（仅实盘；回测禁止读实盘 DB，
+        #    避免手工构造的回测配置静默混入实盘参数）
+        if self.config.get('runmode') == 'backtest':
+            return {}
         try:
             from core.config_manager import ConfigManager
             return ConfigManager.get(side_key) or {}
@@ -1766,7 +1793,9 @@ class DcaTpBotBase(IStrategy):
             except Exception as e:
                 logger.warning(f"[{pair}] HTF 趋势过滤检测失败: {e}")
 
-            # ★ 失衡闸门：按方向读 key
+            # ★ 失衡闸门：按方向读 key。
+            #   回测跳过：该闸门统计跨 bot 实盘持仓差（后端风控 API），
+            #   回测进程无法等价模拟，读实盘状态会导致结果不可复现。
             if self._is_short:
                 imbalance_enable = self.config.get("imbalance_short_enable", False)
                 imbalance_count  = self.config.get("imbalance_short_count", 2)
@@ -1776,7 +1805,7 @@ class DcaTpBotBase(IStrategy):
                 imbalance_count  = self.config.get("imbalance_long_count", 2)
                 dir_cn = "多"
 
-            if imbalance_enable:
+            if imbalance_enable and not self._is_backtesting():
                 state = self._get_direction_state()
                 if state:
                     long_count  = int(state.get("long_count", 0) or 0)
