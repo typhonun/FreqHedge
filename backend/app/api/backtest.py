@@ -4184,6 +4184,70 @@ def _run_scanner_download(
     return True, ""
 
 
+def _download_concurrency() -> int:
+    """下载并发上限（同时运行的 freqtrade 子进程数）。
+
+    每个 freqtrade 进程自带交易所限频，并行只放大请求速率、不改变请求内容；
+    默认 2 保守起步，可用 DCATP_DOWNLOAD_WORKERS 调整（建议 <=3 防 429/418）。
+    """
+    try:
+        return max(1, int(os.getenv("DCATP_DOWNLOAD_WORKERS", "2") or 2))
+    except (TypeError, ValueError):
+        return 2
+
+
+def _shard_tasks_by_pair(tasks: list[dict], workers: int) -> list[list[dict]]:
+    """按 pair 把下载任务轮询均分为 workers 片；每片写不同数据文件互不干扰。"""
+    pair_order = list(dict.fromkeys(task["pair"] for task in tasks))
+    if not pair_order:
+        return []
+    n = max(1, min(workers, len(pair_order)))
+    shards = [set(pair_order[i::n]) for i in range(n)]
+    return [
+        [task for task in tasks if task["pair"] in shard]
+        for shard in shards
+        if shard
+    ]
+
+
+def _run_downloads_parallel(specs: list[dict], run_command) -> tuple[bool, str]:
+    """并发执行多个 _run_scanner_download 任务（线程级，每任务一个 freqtrade 子进程）。
+
+    specs 元素为 _run_scanner_download 的关键字参数（不含 run_command）。
+    任一失败则返回首个错误；其余任务仍会跑完（子进程无法中途安全取消）。
+    """
+    specs = [spec for spec in specs if spec.get("tasks")]
+    if not specs:
+        return True, ""
+    if len(specs) == 1:
+        return _run_scanner_download(run_command, **specs[0])
+    workers = min(_download_concurrency(), len(specs))
+    if workers <= 1:
+        for spec in specs:
+            ok, error = _run_scanner_download(run_command, **spec)
+            if not ok:
+                return False, error
+        return True, ""
+    from concurrent.futures import ThreadPoolExecutor
+
+    first_error = None
+    with ThreadPoolExecutor(max_workers=workers) as executor:
+        futures = [
+            executor.submit(_run_scanner_download, run_command, **spec)
+            for spec in specs
+        ]
+        for future in futures:
+            try:
+                ok, error = future.result()
+            except Exception as exc:
+                ok, error = False, str(exc)
+            if not ok and first_error is None:
+                first_error = error
+    if first_error is not None:
+        return False, first_error
+    return True, ""
+
+
 @router.post("/{bot_id}/download-data")
 async def download_data(bot_id: int, req: DownloadDataRequest):
     return await download_data_start(bot_id, req)
@@ -4292,16 +4356,24 @@ async def download_data_start(bot_id: int, req: DownloadDataRequest):
                 (0, 45),
                 _task_progress_probe(screen_tasks, data_dir, "4h 筛选数据"),
             )
-            ok, error = _run_scanner_download(
-                run_command,
-                screen_config,
-                data_dir,
-                screen_tasks,
-                download_timerange,
-                trading_mode,
-                "阶段 1/2",
-                candle_types=["futures"] if trading_mode == "futures" else None,
+            screen_shards = _shard_tasks_by_pair(
+                screen_tasks, _download_concurrency()
             )
+            screen_specs = [
+                {
+                    "config_path": screen_config,
+                    "data_dir": data_dir,
+                    "tasks": shard,
+                    "timerange": download_timerange,
+                    "trading_mode": trading_mode,
+                    "stage": (
+                        f"阶段 1/2：4h 筛选数据（分片 {index + 1}/{len(screen_shards)}）"
+                    ),
+                    "candle_types": ["futures"] if trading_mode == "futures" else None,
+                }
+                for index, shard in enumerate(screen_shards)
+            ]
+            ok, error = _run_downloads_parallel(screen_specs, run_command)
             if not ok:
                 return {"success": False, "error": error}
 
@@ -4374,24 +4446,25 @@ async def download_data_start(bot_id: int, req: DownloadDataRequest):
                     trade_tasks, data_dir, "交易周期数据"
                 ),
             )
-            for timeframe in trade_timeframes:
-                timeframe_tasks = [
-                    task
-                    for task in trade_tasks
-                    if task["timeframe"] == timeframe
-                ]
-                ok, error = _run_scanner_download(
-                    run_command,
-                    trade_config,
-                    data_dir,
-                    timeframe_tasks,
-                    download_timerange,
-                    trading_mode,
-                    "阶段 2/2",
-                    candle_types=["futures"] if trading_mode == "futures" else None,
-                )
-                if not ok:
-                    return {"success": False, "error": error}
+            trade_specs = [
+                {
+                    "config_path": trade_config,
+                    "data_dir": data_dir,
+                    "tasks": [
+                        task
+                        for task in trade_tasks
+                        if task["timeframe"] == timeframe
+                    ],
+                    "timerange": download_timerange,
+                    "trading_mode": trading_mode,
+                    "stage": f"阶段 2/2：{timeframe} 回测周期数据",
+                    "candle_types": ["futures"] if trading_mode == "futures" else None,
+                }
+                for timeframe in trade_timeframes
+            ]
+            ok, error = _run_downloads_parallel(trade_specs, run_command)
+            if not ok:
+                return {"success": False, "error": error}
 
             funding_tasks = []
             funding_completed = 0
@@ -4414,14 +4487,22 @@ async def download_data_start(bot_id: int, req: DownloadDataRequest):
                             funding_tasks, data_dir, "资金费率数据"
                         ),
                     )
-                    funding_ok, funding_error = _run_scanner_download(
-                        run_command,
-                        trade_config,
-                        data_dir,
-                        funding_tasks,
-                        download_timerange,
-                        trading_mode,
-                        "阶段 2/2 资金费率",
+                    funding_shards = _shard_tasks_by_pair(
+                        funding_tasks, _download_concurrency()
+                    )
+                    funding_specs = [
+                        {
+                            "config_path": trade_config,
+                            "data_dir": data_dir,
+                            "tasks": shard,
+                            "timerange": download_timerange,
+                            "trading_mode": trading_mode,
+                            "stage": "阶段 2/2 资金费率",
+                        }
+                        for shard in funding_shards
+                    ]
+                    funding_ok, funding_error = _run_downloads_parallel(
+                        funding_specs, run_command
                     )
                     funding_completed = _count_completed_tasks(
                         funding_tasks, data_dir
@@ -4535,16 +4616,22 @@ async def download_data_start(bot_id: int, req: DownloadDataRequest):
     )
 
     def _download_pipeline(run_command):
-        ok, error = _run_scanner_download(
-            run_command,
-            config_path,
-            data_dir,
-            download_tasks,
-            download_timerange,
-            trading_mode,
-            "下载数据",
-            candle_types=["futures"] if trading_mode == "futures" else None,
-        )
+        tf_groups: dict[str, list[dict]] = {}
+        for task in download_tasks:
+            tf_groups.setdefault(task["timeframe"], []).append(task)
+        specs = [
+            {
+                "config_path": config_path,
+                "data_dir": data_dir,
+                "tasks": tasks,
+                "timerange": download_timerange,
+                "trading_mode": trading_mode,
+                "stage": f"下载数据（{timeframe}）",
+                "candle_types": ["futures"] if trading_mode == "futures" else None,
+            }
+            for timeframe, tasks in tf_groups.items()
+        ]
+        ok, error = _run_downloads_parallel(specs, run_command)
         if not ok:
             return {"success": False, "error": error}
 

@@ -58,6 +58,7 @@ class BacktestJob:
     _progress_probe: Optional[Callable[[], tuple[int, int, str]]] = None
     cleanup_paths: list[Path] = field(default_factory=list)
     _proc: Optional[subprocess.Popen] = None
+    _procs: set = field(default_factory=set)
     _lock: threading.Lock = field(default_factory=threading.Lock)
 
     def append_log(self, line: str) -> None:
@@ -133,11 +134,15 @@ class BacktestJob:
 
     def cancel(self):
         with self._lock:
-            if self._proc and self._proc.poll() is None:
-                try:
-                    self._proc.terminate()
-                except Exception:
-                    pass
+            procs = list(self._procs)
+            if self._proc and self._proc not in self._procs:
+                procs.append(self._proc)
+            for proc in procs:
+                if proc.poll() is None:
+                    try:
+                        proc.terminate()
+                    except Exception:
+                        pass
             self.status = "cancelled"
             self.stage = "已取消"
             self.finished_at = time.time()
@@ -436,6 +441,7 @@ def run_pipeline_async(job: BacktestJob, pipeline_fn):
             except OSError as exc:
                 return {"success": False, "stdout": "", "error": str(exc)}
             with job._lock:
+                job._procs.add(proc)
                 job._proc = proc
 
             # 使用队列 + 读取线程，避免 readline 阻塞
@@ -502,7 +508,9 @@ def run_pipeline_async(job: BacktestJob, pipeline_fn):
                     except Exception:
                         pass
                 with job._lock:
-                    job._proc = None
+                    job._procs.discard(proc)
+                    if job._proc is proc:
+                        job._proc = None
                 error_msg = (
                     f"任务运行超过最大时间 {_MAX_TIMEOUT}s，已强制终止。"
                     if timed_out
@@ -517,7 +525,9 @@ def run_pipeline_async(job: BacktestJob, pipeline_fn):
 
             proc.wait()
             with job._lock:
-                job._proc = None
+                job._procs.discard(proc)
+                if job._proc is proc:
+                    job._proc = None
             return {
                 "success": proc.returncode == 0 and job.status != "cancelled",
                 "returncode": proc.returncode,
