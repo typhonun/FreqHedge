@@ -61,11 +61,12 @@ export const GRID_DEFAULTS = Object.freeze({
   // ★ 加仓冷却（击穿加仓线但距上次建仓/加仓不足该分钟数时忽略，冷却结束后补加）
   add_cooldown_minutes: 10,       // 加仓冷却时间（分钟），默认 10；0=关闭
 
-  // ★ 自适应区间（基于波动率动态调整网格区间，仅多因子/对冲模式）
+  // ★ 自适应区间（基于波动率 ATR 动态放大加仓间距，只扩大不缩小；
+  //   不再改变网格上下限，减仓间距不受影响）
   adaptive_range_enable: false,     // 自适应区间开关
-  adaptive_range_min_pct: 0.02,     // 最小区间宽度（相对于价格，2%）
-  adaptive_range_max_pct: 0.30,     // 最大区间宽度（相对于价格，30%）
-  adaptive_range_multiplier: 1.0,   // 区间宽度倍数调整
+  adaptive_range_min_pct: 0.02,     // ATR 隐含宽度下限（相对于价格，2%）
+  adaptive_range_max_pct: 0.30,     // ATR 隐含宽度上限（相对于价格，30%）
+  adaptive_range_multiplier: 1.0,   // ATR 隐含宽度倍数调整
   adaptive_range_smooth: true,      // 平滑处理开关
   adaptive_range_smooth_factor: 0.7, // 平滑系数（0-1，越大越平滑）
 

@@ -31,20 +31,15 @@
         </div>
       </div>
 
-      <!-- 绝对价格输入框，启用自适应区间或多因子模式下隐藏 -->
-      <div class="form-row" v-if="!isScanner && !config.grid.adaptive_range_enable">
+      <!-- 绝对价格输入框，多因子模式下隐藏（区间由扫描结果决定）；
+           自适应区间不再接管边界，仅缩放加仓间距，手动模式下限价输入仍然生效 -->
+      <div class="form-row" v-if="!isScanner">
         <el-form-item label="网格下限价" class="form-item-half">
           <el-input-number v-model="config.grid.lower_price" :min="0" :step="100" controls-position="right" class="num-input" :precision="priceInputPrecision" />
         </el-form-item>
         <el-form-item label="网格上限价" class="form-item-half">
           <el-input-number v-model="config.grid.upper_price" :min="0" :step="100" controls-position="right" class="num-input" :precision="priceInputPrecision" />
         </el-form-item>
-      </div>
-
-      <!-- 手动模式启用自适应区间时的提示（价格输入框已隐藏） -->
-      <div v-if="!isScanner && config.grid.adaptive_range_enable" class="inline-hint is-info">
-        <el-icon><InfoFilled /></el-icon>
-        自适应区间已启用：网格区间将按波动率（ATR）自动计算，详见「高级选项」
       </div>
     </div>
 
@@ -431,7 +426,7 @@
           <el-form-item label="自适应区间" class="form-item-half">
             <div class="input-with-icon">
               <el-switch v-model="config.grid.adaptive_range_enable" />
-              <el-tooltip placement="top" effect="dark" content="根据持仓交易对的波动率（ATR）自动调整网格区间：波动大时区间变宽，波动小时区间变窄。启用后手动模式的上下限价输入框失效">
+              <el-tooltip placement="top" effect="dark" content="根据波动率（ATR）动态调整加仓间距：波动加剧时加仓更稀疏，平缓时保持基准间距（只扩大不缩小）。不改变网格上下限，减仓间距不受影响">
                 <el-icon class="section-label__info"><InfoFilled /></el-icon>
               </el-tooltip>
             </div>
