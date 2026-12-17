@@ -80,7 +80,7 @@ class GridBotBase(DcaTpBotBase):
         self._daily_data_warned = set()  # {pair} 日线趋势过滤数据不足告警限频
 
         # 自适应区间状态
-        self._adaptive_range_cache = {}  # {pair: {'bucket': int, 'lower': float, 'upper': float}}
+        self._vol_step_cache = {}  # {pair: {'bucket': int, 'lower': float, 'upper': float}}
 
     def bot_start(self, **kwargs) -> None:
         ft_cfg = self.config or {}
@@ -309,7 +309,8 @@ class GridBotBase(DcaTpBotBase):
             self, dataframe: DataFrame, pair: str | None = None
     ) -> tuple[pd.Series, pd.Series]:
         """Return causal scanner bounds from completed candles preceding each row.
-        启用自适应区间时，回测中基于历史ATR动态覆盖区间（因果、向量化）。
+        自适应区间不再覆盖网格边界：基准区间（7/30/90d 极值或手动上下限）始终保留，
+        波动率仅作为加仓步长系数（见 _vol_step_factor_series）。
         """
         days = self._smart_range_days()
 
@@ -326,99 +327,11 @@ class GridBotBase(DcaTpBotBase):
             base_lower = dataframe["low"].rolling(window=window, min_periods=window).min().shift(1) * 0.99
             base_upper = dataframe["high"].rolling(window=window, min_periods=window).max().shift(1) * 1.01
 
-        # ---- ★ 自适应区间覆盖（仅回测；实盘走 _runtime_grid_bounds）----
-        # 实盘语义：自适应算出有效区间则覆盖基准，否则回退基准。
-        # 这里用 fillna 实现同样语义：自适应 NaN 的行沿用基准区间。
-        if self._is_backtesting() and self._is_adaptive_range_enabled() and pair and "date" in dataframe:
-            ad_lower, ad_upper = self._adaptive_bounds_series(dataframe, pair)
-            if ad_lower is not None:
-                base_lower = ad_lower.fillna(base_lower)
-                base_upper = ad_upper.fillna(base_upper)
+        # ---- 自适应区间：仅产生波动率步长系数，不再覆盖网格边界 ----
+        # 基准区间（极值/手动）始终保留，由 populate_entry_trend 写入
+        # grid_vol_step_factor 列，决策时经 _grid_add_step_mult 应用。
 
         return base_lower, base_upper
-
-    def _adaptive_bounds_series(
-            self, dataframe: DataFrame, pair: str
-    ) -> tuple[pd.Series | None, pd.Series | None]:
-        """回测用向量化自适应区间。
-
-        与实盘 _calculate_adaptive_range 语义对齐：
-        - 价格：当前行 close（决策时点已知，与触发价逻辑一致）
-        - ATR%：4h 已收盘 K 线（avail = candle_date + 4h），merge_asof 向后取值
-        - 宽度：atr_pct * multiplier * 24 / 100，clip 到 [min_pct, max_pct]
-        - 平滑：按 15min 模拟桶分桶（对齐实盘 _adaptive_range_bucket 的 900s
-          粒度），桶内首个有效行为代表，桶间按 smooth_factor 做 EMA
-        - 无法计算的行返回 NaN，由调用方回退基准区间
-        """
-        try:
-            if dataframe is None or dataframe.empty or "date" not in dataframe:
-                return None, None
-
-            dates = pd.to_datetime(dataframe["date"], utc=True)
-            if not dates.is_monotonic_increasing:
-                return None, None
-            price = pd.to_numeric(dataframe["close"], errors="coerce")
-
-            atr_pct = self._adaptive_atr_pct_series(pair, dates)
-            if atr_pct is None:
-                return None, None
-
-            width = atr_pct * self._adaptive_range_multiplier() * 24.0 / 100.0
-            width = width.clip(
-                lower=self._adaptive_range_min_pct(),
-                upper=self._adaptive_range_max_pct(),
-            )
-            half = width / 2.0
-            raw_lower = price * (1.0 - half)
-            raw_upper = price * (1.0 + half)
-
-            valid = (
-                    atr_pct.notna() & np.isfinite(atr_pct) & (atr_pct > 0)
-                    & price.notna() & np.isfinite(price) & (price > 0)
-                    & width.notna() & np.isfinite(width)
-            )
-            if not bool(valid.any()):
-                return None, None
-
-            # 15min 模拟桶（实盘桶 = time.time()//900；回测用模拟时间同粒度）
-            epoch = pd.Timestamp("1970-01-01", tz="UTC")
-            bucket = ((dates - epoch) // pd.Timedelta(minutes=15)).fillna(-1).astype("int64")
-
-            work = pd.DataFrame({
-                "bucket": bucket[valid].to_numpy(),
-                "raw_lower": raw_lower[valid].to_numpy(),
-                "raw_upper": raw_upper[valid].to_numpy(),
-            })
-            firsts = work.drop_duplicates(subset="bucket", keep="first")
-
-            factor = self._adaptive_range_smooth_factor() if self._adaptive_range_smooth() else 0.0
-            sm_lower: dict[int, float] = {}
-            sm_upper: dict[int, float] = {}
-            prev_l = prev_u = None
-            for b, rl, ru in zip(
-                    firsts["bucket"].to_numpy(),
-                    firsts["raw_lower"].to_numpy(),
-                    firsts["raw_upper"].to_numpy(),
-            ):
-                if prev_l is None or factor <= 0:
-                    sl, su = float(rl), float(ru)
-                else:
-                    sl = prev_l * factor + rl * (1.0 - factor)
-                    su = prev_u * factor + ru * (1.0 - factor)
-                sm_lower[int(b)] = sl
-                sm_upper[int(b)] = su
-                prev_l, prev_u = sl, su
-
-            lower_map = pd.Series(sm_lower, dtype=float)
-            upper_map = pd.Series(sm_upper, dtype=float)
-            lower_series = bucket.map(lower_map).astype(float)
-            upper_series = bucket.map(upper_map).astype(float)
-            lower_series.index = dataframe.index
-            upper_series.index = dataframe.index
-            return lower_series, upper_series
-        except Exception as e:
-            logger.warning(f"{GRID_TAG} 自适应区间(回测)计算失败 | pair={pair} | error={e}")
-            return None, None
 
     def _adaptive_atr_pct_series(self, pair: str, dates: pd.Series):
         """4h ATR% 序列（向量化）：
@@ -476,6 +389,205 @@ class GridBotBase(DcaTpBotBase):
         except Exception as e:
             logger.warning(f"{GRID_TAG} 自适应ATR序列计算失败 | pair={pair} | error={e}")
             return None
+
+    # ============================================================
+    # 波动率加仓步长系数（自适应区间的新语义：不重画网格，只缩放加仓步长）
+    # factor = clip(ATR隐含宽度 / 基准网格宽度, min_factor, max_factor)
+    # 基准网格宽度取当行/当前网格上下限（极值或手动输入），多空侧统一，
+    # 仅作用于加仓步长，减仓步长不受影响。
+    # ============================================================
+
+    def _adaptive_step_min_factor(self) -> float:
+        """波动率步长系数下限"""
+        g = self._grid_cfg()
+        try:
+            return float(g.get("adaptive_step_min_factor", 0.6) or 0.6)
+        except (TypeError, ValueError):
+            return 0.6
+
+    def _adaptive_step_max_factor(self) -> float:
+        """波动率步长系数上限"""
+        g = self._grid_cfg()
+        try:
+            return float(g.get("adaptive_step_max_factor", 1.8) or 1.8)
+        except (TypeError, ValueError):
+            return 1.8
+
+    def _adaptive_width_frac(self, atr_pct) -> float:
+        """ATR 隐含区间宽度（占价格比例），沿用原自适应区间公式。"""
+        try:
+            atr = float(atr_pct)
+        except (TypeError, ValueError):
+            return 0.0
+        if not np.isfinite(atr) or atr <= 0:
+            return 0.0
+        width = atr * self._adaptive_range_multiplier() * 24.0 / 100.0
+        return float(np.clip(
+            width,
+            self._adaptive_range_min_pct(),
+            self._adaptive_range_max_pct(),
+        ))
+
+    def _vol_step_factor_series(self, dataframe, pair, lower, upper):
+        """回测向量化波动率步长系数。
+
+        与实盘 _vol_step_factor_live 同口径：
+        - ATR%：4h 已收盘 K 线（_adaptive_atr_pct_series，merge_asof 因果）
+        - 基准宽度：(grid_upper - grid_lower) / close，占价格比例
+        - 平滑：15min 模拟桶分桶、桶内首个有效行为代表、桶间按
+          smooth_factor 做 EMA（与实盘 15min 桶缓存同粒度）
+        - 无法计算的行返回 1.0（中性，不缩放步长）
+        """
+        try:
+            if dataframe is None or dataframe.empty or "date" not in dataframe:
+                return None
+            dates = pd.to_datetime(dataframe["date"], utc=True)
+            if not dates.is_monotonic_increasing:
+                return None
+            atr_pct = self._adaptive_atr_pct_series(pair, dates)
+            if atr_pct is None:
+                return None
+
+            close = pd.to_numeric(dataframe["close"], errors="coerce")
+            lo = lower.astype(float) if isinstance(lower, pd.Series) else pd.Series(
+                lower, index=dataframe.index, dtype=float
+            )
+            hi = upper.astype(float) if isinstance(upper, pd.Series) else pd.Series(
+                upper, index=dataframe.index, dtype=float
+            )
+            base_width = (hi - lo) / close.replace(0, np.nan)
+
+            width = (
+                atr_pct.astype(float)
+                * self._adaptive_range_multiplier() * 24.0 / 100.0
+            ).clip(
+                lower=self._adaptive_range_min_pct(),
+                upper=self._adaptive_range_max_pct(),
+            )
+            fmin, fmax = self._adaptive_step_min_factor(), self._adaptive_step_max_factor()
+            raw = (width / base_width.replace(0, np.nan)).clip(lower=fmin, upper=fmax)
+
+            valid = (
+                atr_pct.notna() & np.isfinite(atr_pct) & (atr_pct > 0)
+                & width.notna() & np.isfinite(width) & (width > 0)
+                & base_width.notna() & np.isfinite(base_width) & (base_width > 0)
+                & close.notna() & np.isfinite(close) & (close > 0)
+            )
+            if not bool(valid.any()):
+                return None
+
+            epoch = pd.Timestamp("1970-01-01", tz="UTC")
+            bucket = ((dates - epoch) // pd.Timedelta(minutes=15)).fillna(-1).astype("int64")
+            work = pd.DataFrame({
+                "bucket": bucket[valid].to_numpy(),
+                "raw": raw[valid].to_numpy(),
+            })
+            firsts = work.drop_duplicates(subset="bucket", keep="first")
+
+            factor = self._adaptive_range_smooth_factor() if self._adaptive_range_smooth() else 0.0
+            sm: dict[int, float] = {}
+            prev = None
+            for b, r in zip(firsts["bucket"].to_numpy(), firsts["raw"].to_numpy()):
+                rv = float(r)
+                if prev is None or factor <= 0 or not np.isfinite(rv):
+                    sv = rv if np.isfinite(rv) else 1.0
+                else:
+                    sv = prev * factor + rv * (1.0 - factor)
+                sm[int(b)] = sv
+                prev = sv
+
+            smap = pd.Series(sm, dtype=float)
+            out = bucket.map(smap).astype(float)
+            out.index = dataframe.index
+            return out.fillna(1.0)
+        except Exception as e:
+            logger.warning(f"{GRID_TAG} 波动率步长系数(回测)计算失败 | pair={pair} | error={e}")
+            return None
+
+    def _vol_step_factor_live(self, pair, trade, current_time=None) -> float:
+        """实盘波动率步长系数：ATR隐含宽度 / 当前网格宽度，
+        15min 桶缓存 + 桶间 EMA 平滑（与回测系列同粒度）。"""
+        bucket = self._trend_cache_bucket(current_time)
+        cache = self._vol_step_cache.get(pair, {})
+        if bucket >= 0 and cache.get("bucket") == bucket and "factor" in cache:
+            try:
+                v = float(cache.get("factor", 1.0))
+                return v if np.isfinite(v) and v > 0 else 1.0
+            except (TypeError, ValueError):
+                return 1.0
+
+        raw = 1.0
+        try:
+            atr_pct = self._get_4h_atr(pair, current_time)
+            width = self._adaptive_width_frac(atr_pct)
+            price = self._get_current_price(pair, current_time)
+            dl = self._get_float(trade, "grid_dyn_lower", 0.0)
+            du = self._get_float(trade, "grid_dyn_upper", 0.0)
+            if not (dl > 0 and du > dl and price > 0):
+                rt = self._runtime_grid_bounds(pair)
+                if rt and rt[0] > 0 and rt[1] > rt[0]:
+                    dl, du = float(rt[0]), float(rt[1])
+            base_width = (du - dl) / price if (du > dl > 0 and price > 0) else 0.0
+            if width > 0 and base_width > 0:
+                fmin, fmax = self._adaptive_step_min_factor(), self._adaptive_step_max_factor()
+                raw = float(np.clip(width / base_width, fmin, fmax))
+        except Exception:
+            raw = 1.0
+        if not np.isfinite(raw) or raw <= 0:
+            raw = 1.0
+
+        sf = self._adaptive_range_smooth_factor() if self._adaptive_range_smooth() else 0.0
+        try:
+            prev = float(cache.get("smoothed"))
+        except (TypeError, ValueError):
+            prev = None
+        if prev is None or not np.isfinite(prev) or sf <= 0:
+            smoothed = raw
+        else:
+            smoothed = prev * sf + raw * (1.0 - sf)
+        if bucket >= 0:
+            self._vol_step_cache[pair] = {
+                "bucket": bucket,
+                "factor": smoothed,
+                "smoothed": smoothed,
+            }
+        return float(smoothed) if np.isfinite(smoothed) and smoothed > 0 else 1.0
+
+    def _vol_step_factor_at(self, pair, current_time, trade=None) -> float:
+        """按 current_time 取波动率步长系数：回测读预计算列，实盘走桶缓存。"""
+        try:
+            if self._is_backtesting():
+                df, _ = self.dp.get_analyzed_dataframe(pair, self.timeframe)
+                if (
+                        df is None or df.empty
+                        or "grid_vol_step_factor" not in df.columns
+                        or "date" not in df
+                ):
+                    return 1.0
+                ts = pd.Timestamp(current_time)
+                ts = ts.tz_localize("UTC") if ts.tzinfo is None else ts.tz_convert("UTC")
+                dates = df["date"]
+                if not isinstance(dates.dtype, pd.DatetimeTZDtype):
+                    dates = pd.to_datetime(dates, utc=True, errors="coerce")
+                idx = int(dates.searchsorted(ts, side="right")) - 1
+                if idx < 0:
+                    return 1.0
+                v = float(df["grid_vol_step_factor"].iloc[idx])
+                return v if np.isfinite(v) and v > 0 else 1.0
+            return self._vol_step_factor_live(pair, trade, current_time)
+        except Exception:
+            return 1.0
+
+    def _refresh_vol_step_factor(self, trade, current_time) -> None:
+        """刷新并写入 trade.grid_vol_step_factor，供 _grid_add_step_mult 使用。"""
+        if not self._is_adaptive_range_enabled():
+            self._set(trade, "grid_vol_step_factor", 1.0)
+            return
+        self._set(
+            trade,
+            "grid_vol_step_factor",
+            self._vol_step_factor_at(trade.pair, current_time, trade),
+        )
 
     def _informative_whitelist_pairs(self):
         """informative 数据应跟随当前生效白名单（含动态/扫描白名单），
@@ -719,18 +831,9 @@ class GridBotBase(DcaTpBotBase):
         if not (lower > 0 and upper > lower):
             self._maybe_fetch_grid_bounds()
 
-        # ★ 自适应区间：仅实盘模式覆盖原有区间。
-        # 回测的因果版由 _historical_grid_bounds/_adaptive_bounds_series 按行计算，
-        # 此处没有 current_time 上下文，回测调用会造成未来函数，必须跳过。
-        if not self._is_backtesting() and self._is_adaptive_range_enabled() and pair:
-            adaptive_bounds = self._calculate_adaptive_range(pair)
-            if adaptive_bounds and adaptive_bounds[0] > 0 and adaptive_bounds[1] > adaptive_bounds[0]:
-                logger.info(
-                    f"{GRID_TAG} 自适应区间生效 | pair={pair} | "
-                    f"原区间=[{lower:.4f}, {upper:.4f}] | "
-                    f"新区间=[{adaptive_bounds[0]:.4f}, {adaptive_bounds[1]:.4f}]"
-                )
-                return adaptive_bounds
+        # ★ 自适应区间：不再覆盖网格边界。
+        # 波动率仅作为加仓步长系数（trade.grid_vol_step_factor），
+        # 基准区间（极值/手动/预取）始终保留。
 
         return lower, upper
 
@@ -779,93 +882,6 @@ class GridBotBase(DcaTpBotBase):
             return float(g.get("adaptive_range_smooth_factor", 0.7) or 0.7)
         except (TypeError, ValueError):
             return 0.7
-
-    def _adaptive_range_bucket(self, current_time=None) -> int:
-        """缓存桶：与趋势过滤保持一致"""
-        return self._trend_cache_bucket(current_time)
-
-    def _calculate_adaptive_range(self, pair, current_time=None) -> tuple[float, float] | None:
-        """计算自适应区间（基于ATR百分比）
-        回测时使用current_time确保因果性
-        """
-        if not self._is_adaptive_range_enabled():
-            return None
-
-        try:
-            # 1. 获取当前价格（回测时截断到current_time之前）
-            current_price = self._get_current_price(pair, current_time)
-            if current_price <= 0:
-                return None
-
-            # 2. 获取4h ATR百分比（复用趋势过滤的缓存，回测时已截断）
-            atr_pct = self._get_4h_atr(pair, current_time)
-            if atr_pct <= 0:
-                return None
-
-            # 3. 计算区间宽度
-            # ATR%代表单根K线的波动，区间需要覆盖多个周期
-            # 假设区间宽度 = ATR% * multiplier * time_factor
-            # time_factor根据时间周期调整，这里简化为固定值
-            time_factor = 24.0  # 24小时周期
-            range_width_pct = atr_pct * self._adaptive_range_multiplier() * time_factor / 100.0
-
-            # 4. 应用上下限约束
-            min_pct = self._adaptive_range_min_pct()
-            max_pct = self._adaptive_range_max_pct()
-            range_width_pct = max(min_pct, min(max_pct, range_width_pct))
-
-            # 5. 计算区间
-            half_width = range_width_pct / 2.0
-            lower = current_price * (1.0 - half_width)
-            upper = current_price * (1.0 + half_width)
-
-            # 6. 平滑处理
-            if self._adaptive_range_smooth():
-                lower, upper = self._smooth_adaptive_range(pair, lower, upper, current_time)
-
-            return lower, upper
-
-        except Exception as e:
-            logger.warning(f"{GRID_TAG} 自适应区间计算失败 | pair={pair} | error={e}")
-            return None
-
-    def _smooth_adaptive_range(self, pair, new_lower, new_upper, current_time=None) -> tuple[float, float]:
-        """平滑区间调整，避免剧烈波动"""
-        bucket = self._adaptive_range_bucket(current_time)
-        cache = self._adaptive_range_cache.get(pair, {})
-
-        # 检查缓存是否有效
-        if bucket >= 0 and cache.get("bucket") == bucket:
-            old_lower = cache.get("lower", 0.0)
-            old_upper = cache.get("upper", 0.0)
-        else:
-            old_lower = 0.0
-            old_upper = 0.0
-
-        if old_lower <= 0 or old_upper <= 0:
-            # 首次计算或缓存失效，无需平滑
-            self._adaptive_range_cache[pair] = {
-                "bucket": bucket,
-                "lower": new_lower,
-                "upper": new_upper,
-            }
-            return new_lower, new_upper
-
-        # 平滑系数
-        smooth_factor = self._adaptive_range_smooth_factor()
-
-        # 指数移动平均
-        smoothed_lower = old_lower * smooth_factor + new_lower * (1.0 - smooth_factor)
-        smoothed_upper = old_upper * smooth_factor + new_upper * (1.0 - smooth_factor)
-
-        # 更新缓存
-        self._adaptive_range_cache[pair] = {
-            "bucket": bucket,
-            "lower": smoothed_lower,
-            "upper": smoothed_upper,
-        }
-
-        return smoothed_lower, smoothed_upper
 
     def _get_current_price(self, pair, current_time=None) -> float:
         """获取当前价格（使用最新K线收盘价）
@@ -1300,26 +1316,34 @@ class GridBotBase(DcaTpBotBase):
         return anchor, step, next_add, next_reduce
 
     def _grid_add_step_mult(self, trade) -> float:
-        """连续加仓动态步长系数：mult = 1 + factor * streak^1.5。
-        streak = grid_add_streak（未平仓的加仓计数，减仓 -1，全平归零）。
-        仅影响加仓触发间距，减仓步长不受影响。"""
+        """加仓步长系数 = 动态加仓系数 × 波动率系数。
+
+        动态加仓：mult = 1 + factor * streak^1.5
+        （streak = grid_add_streak，未平仓的加仓计数，减仓 -1，全平归零）。
+        波动率：trade.grid_vol_step_factor，由 _refresh_vol_step_factor 按
+        ATR隐含宽度/基准网格宽度 计算（adaptive_range_enable 开启时，
+        实盘回测同口径；未启用或取数失败时为 1.0）。
+        两者均只影响加仓触发间距，减仓步长不受影响。"""
         g = self._grid_cfg()
-        if not bool(g.get("dynamic_step_enable", False)):
-            return 1.0
-        try:
-            streak = int(self._get_int(trade, "grid_add_streak", 0) or 0)
-        except Exception:
-            streak = 0
-        if streak <= 0:
-            return 1.0
-        try:
-            factor = float(g.get("dynamic_step_factor", 0.2) or 0.0)
-        except Exception:
-            factor = 0.2
-        if factor <= 0:
-            return 1.0
-        mult = 1.0 + factor * (float(streak) ** 1.5)
-        return mult if np.isfinite(mult) else 1.0
+        mult = 1.0
+        if bool(g.get("dynamic_step_enable", False)):
+            try:
+                streak = int(self._get_int(trade, "grid_add_streak", 0) or 0)
+            except Exception:
+                streak = 0
+            if streak > 0:
+                try:
+                    factor = float(g.get("dynamic_step_factor", 0.2) or 0.0)
+                except Exception:
+                    factor = 0.2
+                if factor > 0:
+                    m = 1.0 + factor * (float(streak) ** 1.5)
+                    mult = m if np.isfinite(m) else 1.0
+        vol = self._get_float(trade, "grid_vol_step_factor", 1.0)
+        if not np.isfinite(vol) or vol <= 0:
+            vol = 1.0
+        out = mult * vol
+        return out if np.isfinite(out) and out > 0 else 1.0
 
     def _grid_next_add_price(self, trade, anchor_price: float, step: float) -> float:
         """加仓触发价 = 锚点 ∓ 动态步长（空头向上、多头向下）；step<=0 时返回锚点。"""
@@ -2900,6 +2924,18 @@ class GridBotBase(DcaTpBotBase):
             dataframe["grid_upper_bound"] = upper
         except Exception:
             pass
+        if (
+                self._is_backtesting()
+                and self._is_adaptive_range_enabled()
+                and pair
+                and "date" in dataframe
+        ):
+            try:
+                vol_series = self._vol_step_factor_series(dataframe, pair, lower, upper)
+                if vol_series is not None:
+                    dataframe["grid_vol_step_factor"] = vol_series
+            except Exception:
+                pass
         start_mode = str(g.get("start_mode", "grid")).lower()
         trigger_price = self._cfg_float(g, "trigger_price", 0.0)
         # 多因子/对冲为多币种场景，单一绝对触发价无法适配各币种价位，
@@ -3273,6 +3309,7 @@ class GridBotBase(DcaTpBotBase):
                 return None
 
             positions = self._get_grid_positions(trade)
+            self._refresh_vol_step_factor(trade, current_time)
             self._check_and_apply_trailing(trade, close_price)
 
             # ★ 趋势过滤：暂停/恢复均为持久化状态机（trend_paused 存于 trade）
@@ -4148,6 +4185,7 @@ class GridBotBase(DcaTpBotBase):
                 self._set(trade, "grid_add_streak", 1)
                 # ★ 加仓冷却：记录最近一次建仓/加仓成交时间
                 self._set(trade, "grid_last_add_time", current_time.timestamp())
+                self._refresh_vol_step_factor(trade, current_time)
                 g = self._grid_cfg()
                 # 动态白名单新币优先使用后端预取的专属区间
                 historical_bounds = self._historical_bounds_at(pair, current_time)
@@ -4217,6 +4255,7 @@ class GridBotBase(DcaTpBotBase):
                 self._set(trade, "grid_add_streak", streak)
                 # ★ 加仓冷却：记录最近一次加仓成交时间
                 self._set(trade, "grid_last_add_time", current_time.timestamp())
+                self._refresh_vol_step_factor(trade, current_time)
 
                 self._pending_add.pop(trade.id, None)
                 self._set(trade, "grid_pending_add", None)
