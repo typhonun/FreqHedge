@@ -308,7 +308,7 @@ const createDefaultStrategyConfig = (side = "long") => ({
 
     sl: {
         enable: false,
-        stoploss: -9,
+        stoploss: -999,
 
         time_stop: {
             enable: false,

@@ -3,7 +3,7 @@
     "max_open_trades": 5,
     "stake_currency": "USDT",
     "stake_amount": 30,
-    "stoploss": -9,
+    "stoploss": -999,
     "tradable_balance_ratio": 0.99,
     "fiat_display_currency": "",
     "fiat_conversion_refresh_interval": 600,
