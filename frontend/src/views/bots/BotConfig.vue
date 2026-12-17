@@ -1021,7 +1021,7 @@
               </div>
               <div class="bt-metric">
                 <div class="bt-metric__label">
-                  最大回撤（含浮亏） (%)
+                  最大回撤（浮盈计算） (%)
                   <el-tooltip placement="top" content="含未实现盈亏的权益曲线从峰值的最大回落">
                     <el-icon class="bt-metric__info"><InfoFilled /></el-icon>
                   </el-tooltip>
@@ -1032,14 +1032,14 @@
               </div>
               <div class="bt-metric">
                 <div class="bt-metric__label">
-                  Sharpe（含浮亏）
+                  Sharpe（浮盈计算）
                   <el-tooltip placement="top" content="基于含未实现盈亏的权益曲线计算的风险调整后收益">
                     <el-icon class="bt-metric__info"><InfoFilled /></el-icon>
                   </el-tooltip>
                 </div>
                 <div class="bt-metric__value">{{ backtestResult.summary.sharpe?.toFixed(2) }}</div>
                 <div class="bt-metric__sub">
-                  纯实亏: {{ backtestResult.summary.sharpe_realized?.toFixed(2) ?? '-' }}
+                  实盈计算: {{ backtestResult.summary.sharpe_realized?.toFixed(2) ?? '-' }}
                 </div>
               </div>
               <div class="bt-metric">
@@ -1053,14 +1053,14 @@
               </div>
               <div class="bt-metric">
                 <div class="bt-metric__label">
-                  Sortino（含浮亏）
+                  Sortino（浮盈计算）
                   <el-tooltip placement="top" content="基于含未实现盈亏的权益曲线，仅考虑下行波动的风险调整收益">
                     <el-icon class="bt-metric__info"><InfoFilled /></el-icon>
                   </el-tooltip>
                 </div>
                 <div class="bt-metric__value">{{ backtestResult.summary.sortino?.toFixed(2) }}</div>
                 <div class="bt-metric__sub">
-                  纯实亏: {{ backtestResult.summary.sortino_realized?.toFixed(2) ?? '-' }}
+                  实盈计算: {{ backtestResult.summary.sortino_realized?.toFixed(2) ?? '-' }}
                 </div>
               </div>
             </div>

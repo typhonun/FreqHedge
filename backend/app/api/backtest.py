@@ -3736,11 +3736,11 @@ def _append_overview(lines: list[str], parsed: dict, strategy: dict) -> None:
         ("年化收益 CAGR", _report_percent_value(summary.get("cagr"), 2)),
         ("交易次数", _report_number(summary.get("total_trades"), 0)),
         ("胜率", _report_percent_value(summary.get("win_rate"), 2)),
-        ("最大回撤（含浮亏）", _report_percent_value(summary.get("max_drawdown"), 2)),
-        ("Sharpe（含浮亏）", _report_number(summary.get("sharpe"), 2)),
-        ("Sharpe（纯实亏）", _report_number(summary.get("sharpe_realized"), 2)),
-        ("Sortino（含浮亏）", _report_number(summary.get("sortino"), 2)),
-        ("Sortino（纯实亏）", _report_number(summary.get("sortino_realized"), 2)),
+        ("最大回撤（浮盈计算）", _report_percent_value(summary.get("max_drawdown"), 2)),
+        ("Sharpe（浮盈计算）", _report_number(summary.get("sharpe"), 2)),
+        ("Sharpe（实盈计算）", _report_number(summary.get("sharpe_realized"), 2)),
+        ("Sortino（浮盈计算）", _report_number(summary.get("sortino"), 2)),
+        ("Sortino（实盈计算）", _report_number(summary.get("sortino_realized"), 2)),
         ("Profit Factor", "∞" if summary.get("profit_factor_infinite") else _report_number(summary.get("profit_factor"), 2)),
         ("最佳交易对", summary.get("best_pair") or "-"),
         ("最差交易对", summary.get("worst_pair") or "-"),
@@ -3795,7 +3795,7 @@ def _append_overview(lines: list[str], parsed: dict, strategy: dict) -> None:
         # Standard Calmar (annualized return / max drawdown) computed in the parser.
         ("Calmar", _report_number(summary.get("calmar"), 2)),
         ("SQN", _report_number(strategy.get("sqn"), 2)),
-        ("最大回撤金额（含浮亏）", f"{_report_number(max_drawdown_abs, 2)} USDT"),
+        ("最大回撤金额（浮盈计算）", f"{_report_number(max_drawdown_abs, 2)} USDT"),
     ]
     if wallet:
         extended_items.extend([
@@ -3891,6 +3891,54 @@ def _trade_order_realized_pnls(trade: dict) -> list:
     return results
 
 
+def _trade_true_margins(trade: dict):
+    """从订单明细重算真实的初始保证金与峰值保证金（USDT）。
+
+    - 初始保证金 = 首笔开仓单名义价值 / 杠杆；
+    - 最大保证金 = 逐笔成交后净持仓名义价值（按该笔成交价盯市）/ 杠杆 的峰值，
+      平仓会释放保证金，与 freqtrade 的 max_stake_amount（累计投入口径）不同。
+
+    返回 (initial_margin, max_margin)；订单缺失或无法解析时对应项为 None。
+    注意：峰值仅在订单成交时刻采样，成交间隔内的价格漂移不计入。
+    """
+    leverage = _safe_float(trade.get("leverage"), 1.0) or 1.0
+    orders = trade.get("orders")
+    if not isinstance(orders, list) or not orders:
+        return None, None
+
+    is_short = bool(trade.get("is_short"))
+    entry_side = "sell" if is_short else "buy"
+
+    def _sorted_key(order):
+        ts = _safe_float(order.get("order_filled_timestamp"), 0.0)
+        return ts if ts > 0 else float("inf")
+
+    sorted_orders = sorted(
+        (o for o in orders if isinstance(o, dict)),
+        key=_sorted_key,
+    )
+
+    net_qty = 0.0
+    initial_margin = None
+    max_margin = 0.0
+    for order in sorted_orders:
+        amount = _safe_float(order.get("amount"), 0.0)
+        price = _safe_float(order.get("safe_price"), 0.0)
+        if amount <= 0 or price <= 0:
+            continue
+        is_entry = order.get("ft_is_entry")
+        if is_entry is None:
+            is_entry = str(order.get("ft_order_side") or "").lower() == entry_side
+        net_qty += amount if is_entry else -amount
+        margin = abs(net_qty) * price / leverage
+        if is_entry and initial_margin is None:
+            initial_margin = amount * price / leverage
+        if margin > max_margin:
+            max_margin = margin
+
+    return initial_margin, (max_margin if max_margin > 0 else None)
+
+
 def _append_trade_details(lines: list[str], trades: list) -> None:
     lines.extend(["", "【逐笔交易明细】", "-" * 72])
     if not trades:
@@ -3916,6 +3964,7 @@ def _append_trade_details(lines: list[str], trades: list) -> None:
             continue
         direction = "空" if trade.get("is_short") else "多"
         status = "未平仓" if trade.get("is_open") else "已平仓"
+        initial_margin, peak_margin = _trade_true_margins(trade)
         lines.extend([
             "",
             "=" * 72,
@@ -3934,8 +3983,8 @@ def _append_trade_details(lines: list[str], trades: list) -> None:
             f"开仓价: {_report_price(trade.get('open_rate'))}",
             f"平仓价: {_report_price(trade.get('close_rate'))}",
             f"成交数量: {_report_number(trade.get('amount'), 8)}",
-            f"初始保证金: {_report_number(trade.get('stake_amount'), 4)} USDT",
-            f"最大保证金: {_report_number(trade.get('max_stake_amount'), 4)} USDT",
+            f"初始保证金: {_report_number(initial_margin if initial_margin is not None else trade.get('stake_amount'), 4)} USDT",
+            f"最大保证金: {_report_number(peak_margin if peak_margin is not None else trade.get('max_stake_amount'), 4)} USDT",
             f"开仓手续费率: {_report_ratio_as_percent(trade.get('fee_open'), 4)}",
             f"平仓手续费率: {_report_ratio_as_percent(trade.get('fee_close'), 4)}",
             f"手续费合计: {_report_number(_trade_orders_fee_usdt(trade), 6)} USDT",
