@@ -398,12 +398,12 @@ class GridBotBase(DcaTpBotBase):
     # ============================================================
 
     def _adaptive_step_min_factor(self) -> float:
-        """波动率步长系数下限"""
+        """波动率步长系数下限（默认 1.0 = 只扩大不缩小，避免低波动期加仓间距收窄导致逆势超配）"""
         g = self._grid_cfg()
         try:
-            return float(g.get("adaptive_step_min_factor", 0.6) or 0.6)
+            return float(g.get("adaptive_step_min_factor", 1.0) or 1.0)
         except (TypeError, ValueError):
-            return 0.6
+            return 1.0
 
     def _adaptive_step_max_factor(self) -> float:
         """波动率步长系数上限"""
