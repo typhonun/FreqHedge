@@ -23,7 +23,7 @@
       </div>
 
       <div class="control-block">
-        <div class="block-title">目标数量</div>
+        <div class="block-title">目标筛选数量</div>
         <div class="fields">
           <div class="field">
             <span class="field-label">做多</span>
@@ -42,6 +42,16 @@
           <el-button type="primary" :loading="loading" @click="startScan" class="scan-btn">
             {{ loading ? '扫描中...' : '立即扫描' }}
           </el-button>
+        </div>
+        <div class="accumulate-row">
+          <el-checkbox v-model="accumulate" size="small">
+            最优筛选模式
+          </el-checkbox>
+          <span class="accumulate-hint">
+            {{ accumulate
+              ? '定时刷新和平仓刷新按全池分数统一排名，只选得分最高的进入交易对白名单，受最大持仓限制，不再关联目标筛选数量'
+              : '勾选后：定时刷新和平仓刷新按全池分数统一排名，只选得分最高的进入交易对白名单，受最大持仓限制' }}
+          </span>
         </div>
       </div>
     </div>
@@ -164,10 +174,12 @@ const props = defineProps({
   initialShort: { type: Number, default: 0 },
   initialVolumeTopN: { type: Number, default: 200 },
   initialMcapTopN: { type: Number, default: 200 },
+  initialAccumulate: { type: Boolean, default: false },
 })
 
 const longCount = ref(props.initialLong || 0)
 const shortCount = ref(props.initialShort || 0)
+const accumulate = ref(Boolean(props.initialAccumulate))
 
 // 切换机器人/重新打开时同步已保存的目标数量
 watch(
@@ -175,6 +187,12 @@ watch(
   ([l, s]) => {
     longCount.value = l || 0
     shortCount.value = s || 0
+  }
+)
+watch(
+  () => props.initialAccumulate,
+  (v) => {
+    accumulate.value = Boolean(v)
   }
 )
 watch(
@@ -233,7 +251,7 @@ const confirm = () => {
   emit(
     'confirm',
     selectedRows.value,
-    { long: longCount.value, short: shortCount.value },
+    { long: longCount.value, short: shortCount.value, accumulate: accumulate.value },
     { ...filters.value }
   )
   onClose()
@@ -292,5 +310,15 @@ const onClose = () => {
 }
 .scan-btn {
   margin-left: auto;
+}
+.accumulate-row {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  margin-top: 8px;
+}
+.accumulate-hint {
+  font-size: 12px;
+  color: var(--el-text-color-secondary);
 }
 </style>

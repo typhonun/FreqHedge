@@ -606,9 +606,18 @@ def _snapshot_pair_counts(snapshot_path) -> dict[str, int]:
                 snapshot = json.loads(line)
             except json.JSONDecodeError:
                 continue
-            for pair in snapshot.get("pairs") or []:
-                if isinstance(pair, str):
-                    counts[pair] = counts.get(pair, 0) + 1
+            # 常规模式 pairs list；累积最优模式 scores dict（{symbol: score}）
+            pairs = snapshot.get("pairs")
+            if isinstance(pairs, list):
+                for pair in pairs:
+                    if isinstance(pair, str):
+                        counts[pair] = counts.get(pair, 0) + 1
+                continue
+            scores = snapshot.get("scores")
+            if isinstance(scores, dict):
+                for pair in scores:
+                    if isinstance(pair, str):
+                        counts[pair] = counts.get(pair, 0) + 1
     except OSError:
         return {}
     return counts
@@ -840,6 +849,12 @@ def _preflight_backtest_config(
                         snapshot["pairs"] = [
                             pair for pair in snapshot["pairs"] if pair in allowed_pairs
                         ]
+                    elif isinstance(snapshot.get("scores"), dict):
+                        snapshot["scores"] = {
+                            pair: score
+                            for pair, score in snapshot["scores"].items()
+                            if pair in allowed_pairs
+                        }
                     filtered_lines.append(json.dumps(snapshot, separators=(",", ":")))
                 filtered_snapshot.write_text(
                     "\n".join(filtered_lines) + "\n", encoding="utf-8"
@@ -1401,11 +1416,20 @@ def _load_selection_store(path: Path, selection_identity: dict) -> dict:
     cutoffs = store.get("cutoffs")
     if not isinstance(cutoffs, dict):
         return {}
-    return {
-        str(cutoff): [str(pair) for pair in pairs if isinstance(pair, str)]
-        for cutoff, pairs in cutoffs.items()
-        if isinstance(pairs, list)
-    }
+    # 值为 pairs list（常规模式）或 scores dict（累积最优模式 {symbol: score}）
+    normalized = {}
+    for cutoff, value in cutoffs.items():
+        if isinstance(value, dict):
+            normalized[str(cutoff)] = {
+                str(sym): float(score)
+                for sym, score in value.items()
+                if isinstance(score, (int, float))
+            }
+        elif isinstance(value, list):
+            normalized[str(cutoff)] = [
+                str(pair) for pair in value if isinstance(pair, str)
+            ]
+    return normalized
 
 
 def _save_selection_store(path: Path, selection_identity: dict, cutoffs: dict) -> None:
@@ -1474,6 +1498,7 @@ _SCANNER_WORKER_FUNDING_8H = None
 _SCANNER_WORKER_PARAMS = None
 _SCANNER_WORKER_HFR_PREPARED = None
 _SCANNER_WORKER_SELECT = None
+_SCANNER_WORKER_DIRECTION_SCORES = None
 _SCANNER_WORKER_VIEWS = None
 _SCANNER_WORKER_FV1H = None
 _SCANNER_WORKER_FV8H = None
@@ -1488,12 +1513,13 @@ def _scanner_worker_init(
 ) -> None:
     global _SCANNER_WORKER_FRAMES, _SCANNER_WORKER_FUNDING_1H
     global _SCANNER_WORKER_FUNDING_8H, _SCANNER_WORKER_PARAMS
-    global _SCANNER_WORKER_SELECT
+    global _SCANNER_WORKER_SELECT, _SCANNER_WORKER_DIRECTION_SCORES
     global _SCANNER_WORKER_HFR_PREPARED
     global _SCANNER_WORKER_VIEWS, _SCANNER_WORKER_FV1H, _SCANNER_WORKER_FV8H
     if str(FREQTRADE_DIR) not in sys.path:
         sys.path.insert(0, str(FREQTRADE_DIR))
     from user_data.strategies.HistoricalScanner import (
+        historical_direction_scores,
         historical_funding_rates_prepared,
         prepare_scan_views,
         select_historical_candidates,
@@ -1503,6 +1529,7 @@ def _scanner_worker_init(
         historical_funding_rates_prepared if include_funding else None
     )
     _SCANNER_WORKER_SELECT = select_historical_candidates
+    _SCANNER_WORKER_DIRECTION_SCORES = historical_direction_scores
     _SCANNER_WORKER_FRAMES, _SCANNER_WORKER_FUNDING_1H, _SCANNER_WORKER_FUNDING_8H = (
         _load_scanner_market_data(
             pairs, Path(data_dir), candle_type, include_funding
@@ -1551,6 +1578,21 @@ def _scanner_worker_select(task: tuple[str, str]) -> tuple[str, list[str]]:
                 timeframe_seconds=_tf_to_seconds(FUNDING_RATE_TIMEFRAME),
             )
         )
+    if params.get("accumulate"):
+        # 累积最优：返回 {symbol: score} 分数表（top score_keep，>=35），
+        # 白名单组装由策略侧按持仓钉住口径逐 cutoff 演化
+        return cutoff, _SCANNER_WORKER_DIRECTION_SCORES(
+            _SCANNER_WORKER_FRAMES,
+            as_of,
+            volume_top_n=params["volume_top_n"],
+            direction=params["direction"],
+            funding_rates=rates,
+            mcap_top_n=params["mcap_top_n"],
+            mcap_supplies=params["mcap_supplies"],
+            prepared=_SCANNER_WORKER_VIEWS,
+            min_score=35.0,
+            keep=params.get("score_keep"),
+        )
     selected = _SCANNER_WORKER_SELECT(
         _SCANNER_WORKER_FRAMES,
         as_of,
@@ -1594,6 +1636,7 @@ def _precompute_historical_scanner(
         sys.path.insert(0, str(FREQTRADE_DIR))
     if str(bot.get("tradingMode") or "futures").lower() == "futures":
         from user_data.strategies.HistoricalScanner import (
+            historical_direction_scores,
             historical_funding_rates,
             historical_funding_rates_prepared,
             prepare_scan_views,
@@ -1601,6 +1644,7 @@ def _precompute_historical_scanner(
         )
     else:
         from user_data.strategies.HistoricalScanner import (
+            historical_direction_scores,
             prepare_scan_views,
             select_historical_candidates,
         )
@@ -1645,6 +1689,14 @@ def _precompute_historical_scanner(
     settings = _scanner_filter_settings(bot, side) or {}
     hedge = bool(scanner.get("hedge_mode"))
     direction = "SHORT" if side == "short" else "LONG"
+    # 「累积最优」模式：逐 cutoff 只存分数表（top score_keep，>=35），
+    # 白名单由策略侧按持仓钉住口径演化，与实盘 dynamic_whitelist_scan 同口径
+    accumulate = bool(scanner.get("scanner_accumulate")) and not hedge
+    try:
+        accumulate_cap = max(1, int(bot.get("maxOpenTrades") or 1))
+    except (TypeError, ValueError):
+        accumulate_cap = 1
+    score_keep = max(8, accumulate_cap * 2) if accumulate else 0
     target_key = "scanner_target_short" if side == "short" else "scanner_target_long"
     try:
         if hedge:
@@ -1685,6 +1737,9 @@ def _precompute_historical_scanner(
         "direction": direction,
         "hedge": hedge,
         "target_count": target_count,
+        "accumulate": accumulate,
+        "accumulate_cap": accumulate_cap if accumulate else 0,
+        "score_keep": score_keep,
         "volume_top_n": settings.get("volume_top_n", 200),
         "mcap_top_n": mcap_top_n,
     }
@@ -1731,6 +1786,19 @@ def _precompute_historical_scanner(
                     timeframe_seconds=_tf_to_seconds(FUNDING_RATE_TIMEFRAME),
                 )
             )
+        if accumulate:
+            return historical_direction_scores(
+                frames,
+                as_of,
+                volume_top_n=settings.get("volume_top_n", 200),
+                direction=direction,
+                funding_rates=rates,
+                mcap_top_n=mcap_top_n,
+                mcap_supplies=mcap_supplies,
+                prepared=scan_views,
+                min_score=35.0,
+                keep=score_keep,
+            )
         return select_historical_candidates(
             frames,
             as_of,
@@ -1752,6 +1820,8 @@ def _precompute_historical_scanner(
             "hedge": hedge,
             "mcap_top_n": mcap_top_n,
             "mcap_supplies": mcap_supplies,
+            "accumulate": accumulate,
+            "score_keep": score_keep,
         }
         workers = min(
             int(os.getenv("DCATP_SCANNER_PRECOMPUTE_WORKERS", "4") or 4),
@@ -1801,12 +1871,21 @@ def _precompute_historical_scanner(
     selected_union = set()
     for as_of, cutoff in steps:
         selected = stored_cutoffs.get(cutoff, [])
-        snapshots.append(
-            json.dumps(
-                {"timestamp": as_of.isoformat(), "pairs": selected},
-                separators=(",", ":"),
+        if accumulate:
+            snapshots.append(
+                json.dumps(
+                    {"timestamp": as_of.isoformat(), "scores": selected},
+                    separators=(",", ":"),
+                )
             )
-        )
+        else:
+            snapshots.append(
+                json.dumps(
+                    {"timestamp": as_of.isoformat(), "pairs": selected},
+                    separators=(",", ":"),
+                )
+            )
+        # 累积模式 selected 为 {symbol: score} dict，update 取键即得币种集合
         selected_union.update(selected)
     if not selected_union:
         raise HTTPException(

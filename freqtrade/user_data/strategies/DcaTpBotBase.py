@@ -26,6 +26,7 @@ from datetime import datetime
 from event_logger import record_event
 from HistoricalScanner import (
     append_snapshot,
+    historical_direction_scores,
     historical_funding_rates,
     load_snapshot_cache,
     select_historical_candidates,
@@ -522,6 +523,50 @@ class DcaTpBotBase(IStrategy):
             target = 0
         return max(1, target or int((self.config or {}).get("max_open_trades", 1) or 1))
 
+    def _historical_accumulate_enabled(self) -> bool:
+        """「累积最优」模式：每次刷新按全池分数统一排名，持仓币钉住，
+        cap = max_open_trades。与实盘 bots.py dynamic_whitelist_scan 同口径。"""
+        if not self._is_backtesting() or not self._historical_scanner_enabled():
+            return False
+        config = self._historical_scanner_config()
+        return bool(
+            config.get("scanner_accumulate") and not config.get("hedge_mode")
+        )
+
+    def _accumulate_whitelist(self, scores: dict) -> list:
+        """累积最优组装（与实盘 bots.py 同口径逐字一致）：
+        held = 基线白名单 ∩ 当前持仓（钉住）；其余候选 score>=35 按
+        (-score, symbol) 排序取前 cap-held 名；cap = max_open_trades。"""
+        try:
+            cap = max(1, int((self.config or {}).get("max_open_trades", 1) or 1))
+        except (TypeError, ValueError):
+            cap = 1
+        baseline = self._historical_universe_whitelist or set()
+        try:
+            open_pairs = {
+                str(t.pair)
+                for t in Trade.get_open_trades()
+                if getattr(t, "pair", None)
+            }
+        except Exception:
+            open_pairs = set()
+        held = sorted(p for p in baseline if p in open_pairs)
+        eligible = sorted(
+            (
+                (float(score), sym)
+                for sym, score in (scores or {}).items()
+                if sym not in open_pairs
+                and isinstance(score, (int, float))
+                and not isinstance(score, bool)
+                and float(score) >= 35.0
+            ),
+            key=lambda item: (-item[0], item[1]),
+        )
+        if len(held) >= cap:
+            return held[:cap]
+        fill = cap - len(held)
+        return held + [sym for _, sym in eligible[:fill]]
+
     def _historical_frames(self) -> dict:
         if self._historical_universe_frames is None:
             frames = {}
@@ -698,15 +743,61 @@ class DcaTpBotBase(IStrategy):
             )
         snapshot_time = now.floor("4h") if has_precomputed else now
         snapshot_timestamp = snapshot_time.isoformat()
-        if snapshot_timestamp in self._historical_snapshot_cache:
-            cached_pairs = self._historical_snapshot_cache[snapshot_timestamp]
-            self._historical_universe_whitelist = set(cached_pairs)
-            self._historical_universe_ranked = list(cached_pairs)
+        accumulate = self._historical_accumulate_enabled()
+        cached = self._historical_snapshot_cache.get(snapshot_timestamp)
+        # 累积模式缓存为 scores dict，常规模式为 pairs list；类型不匹配视为未命中
+        if cached is not None and (
+            (accumulate and isinstance(cached, dict))
+            or (not accumulate and isinstance(cached, list))
+        ):
+            if accumulate:
+                self._historical_universe_whitelist = set(
+                    self._accumulate_whitelist(cached)
+                )
+                self._historical_universe_ranked = list(cached)
+            else:
+                self._historical_universe_whitelist = set(cached)
+                self._historical_universe_ranked = list(cached)
             self._historical_universe_last_scan = now
             self._historical_universe_pending_at = None
             return
 
         frames = self._historical_frames()
+        if accumulate:
+            direction = "SHORT" if self._is_short else "LONG"
+            funding_frames, funding_seconds = self._historical_funding()
+            scores = historical_direction_scores(
+                frames,
+                now,
+                volume_top_n=volume_top_n,
+                direction=direction,
+                funding_rates=historical_funding_rates(
+                    funding_frames, now, funding_seconds
+                ),
+                mcap_top_n=mcap_top_n,
+                mcap_supplies=mcap_supplies or None,
+            )
+            self._historical_universe_whitelist = set(
+                self._accumulate_whitelist(scores)
+            )
+            self._historical_universe_ranked = list(scores)
+            self._historical_snapshot_cache[snapshot_timestamp] = scores
+            if self._historical_snapshot_cache_path is not None:
+                try:
+                    append_snapshot(
+                        self._historical_snapshot_cache_path,
+                        snapshot_timestamp,
+                        scores,
+                    )
+                except OSError as exc:
+                    logger.warning(f"[HistoricalScanner] 快照缓存写入失败: {exc}")
+            self._historical_universe_last_scan = now
+            self._historical_universe_pending_at = None
+            logger.info(
+                f"[HistoricalScanner] accumulate snapshot={now.isoformat()} "
+                f"whitelist={len(self._historical_universe_whitelist)}"
+            )
+            return
         target = self._historical_target_count()
         direction = "SHORT" if self._is_short else "LONG"
         funding_frames, funding_seconds = self._historical_funding()

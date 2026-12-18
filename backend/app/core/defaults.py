@@ -65,6 +65,7 @@ GRID_DEFAULTS = {
     "scanner_enabled": False,
     "scanner_volume_top_n": 200,
     "scanner_mcap_top_n": 200,
+    "scanner_accumulate": False,   # ★ 累积最优：每次刷新按全池分数统一排名，持仓钉住，cap=maxOpenTrades
 
     # ★ 单币止盈默认值兜底
     "pair_tp_enabled": False,

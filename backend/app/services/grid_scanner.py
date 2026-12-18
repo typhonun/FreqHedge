@@ -409,7 +409,7 @@ class GridScanner:
             score += 20.0 + min(15.0, max(0.0, adx - 20.0) * 0.75)
 
         # EMA 小中大周期排列：顺向加分，逆向弱排列扣分
-        # （强逆向排列已在 _select_candidates 硬过滤剔除，到不了这里）
+        # （强逆向排列已在 _score_direction 硬过滤剔除，到不了这里）
         stack = c.get('ema_stack')
         ema50_dev = float(c.get('ema50_dev_pct', 0.0) or 0.0)
         if direction == 'SHORT':
@@ -476,17 +476,11 @@ class GridScanner:
 
         return score
 
-    def _select_candidates(self, pool, target_count, direction):
-        """
-        分档挑选器（不再无条件兜底）：
-        1) 大趋势档位过滤：上行只多 / 下行只空 / 震荡双向；
-        2) 防逼空/防暴跌硬过滤：做空避开暴涨逼空，做多避开暴跌阴跌（宽松阈值）；
-        3) 综合赋分排序，>= STRICT_SCORE 为优选，>= MIN_SCORE 为次优；
-        4) 低于 MIN_SCORE 宁可少选也不塞入劣质标的，等下一轮扫描补位。
-        """
-        if target_count <= 0:
-            return []
-
+    def _score_direction(self, pool, direction):
+        """对全候选池按方向打分，返回按 score 降序的候选列表（含 score/direction 字段）。
+        过滤+打分口径与原 _select_candidates 逐字一致；供 scan() 的分档挑选
+        与「累积最优」模式的全池比分共用（scores 覆盖所有已打分候选，
+        含 <MIN_SCORE 的低分项，供白名单成员挤出比较）。"""
         allowed_regimes = self._DIRECTION_REGIMES.get(direction, ('range',))
         scored = []
         for c in pool:
@@ -543,32 +537,7 @@ class GridScanner:
             scored.append(c_copy)
 
         scored.sort(key=lambda x: x['score'], reverse=True)
-
-        selected = []
-        used_symbols = set()
-
-        def _take(item, is_fallback):
-            cp = item.copy()
-            cp['is_fallback'] = is_fallback
-            selected.append(cp)
-            used_symbols.add(item['symbol'])
-
-        # 第一档：严格优选（不重复币种）
-        for c in scored:
-            if len(selected) >= target_count:
-                break
-            if c['score'] >= self._SCORE_STRICT and c['symbol'] not in used_symbols:
-                _take(c, False)
-
-        # 第二档：宽松补位（仍受 MIN_SCORE 质量下限约束，低于下限不选）
-        if len(selected) < target_count:
-            for c in scored:
-                if len(selected) >= target_count:
-                    break
-                if self._SCORE_MIN <= c['score'] < self._SCORE_STRICT and c['symbol'] not in used_symbols:
-                    _take(c, True)
-
-        return selected
+        return scored
 
     def _analyze_symbol(self, symbol, funding_map):
         """单币种多因子分析，返回候选池条目；不满足基础条件返回 None"""
@@ -691,10 +660,50 @@ class GridScanner:
                 if result is not None:
                     valid_pool.append(result)
 
-        final_longs = self._select_candidates(valid_pool, target_long, 'LONG')
-        final_shorts = self._select_candidates(valid_pool, target_short, 'SHORT')
+        long_scored = self._score_direction(valid_pool, 'LONG')
+        short_scored = self._score_direction(valid_pool, 'SHORT')
 
-        return {"longs": final_longs, "shorts": final_shorts}
+        def _tier_select(scored, target_count):
+            if target_count <= 0:
+                return []
+            selected = []
+            used_symbols = set()
+
+            def _take(item, is_fallback):
+                cp = item.copy()
+                cp['is_fallback'] = is_fallback
+                selected.append(cp)
+                used_symbols.add(item['symbol'])
+
+            # 第一档：严格优选（不重复币种）
+            for c in scored:
+                if len(selected) >= target_count:
+                    break
+                if c['score'] >= self._SCORE_STRICT and c['symbol'] not in used_symbols:
+                    _take(c, False)
+
+            # 第二档：宽松补位（仍受 MIN_SCORE 质量下限约束，低于下限不选）
+            if len(selected) < target_count:
+                for c in scored:
+                    if len(selected) >= target_count:
+                        break
+                    if self._SCORE_MIN <= c['score'] < self._SCORE_STRICT and c['symbol'] not in used_symbols:
+                        _take(c, True)
+
+            return selected
+
+        # 全池分数表：供「累积最优」模式对候选/白名单成员统一比分
+        # （与 _tier_select 同源，覆盖所有已打分候选，含低于 MIN_SCORE 的项）
+        scores = {
+            'LONG': {c['symbol']: c['score'] for c in long_scored},
+            'SHORT': {c['symbol']: c['score'] for c in short_scored},
+        }
+
+        return {
+            "longs": _tier_select(long_scored, target_long),
+            "shorts": _tier_select(short_scored, target_short),
+            "scores": scores,
+        }
 
     def _candidate_symbols(self, top_n, mcap_max_rank):
         """公共候选池：USDT 永续 + 成交量 TopN + 市值 TopN 过滤，返回 symbol 列表"""

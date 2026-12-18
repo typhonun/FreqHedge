@@ -846,21 +846,39 @@ async def dynamic_whitelist_scan(bot_id: int, payload: DynamicWhitelistRequest):
         except Exception:
             pass
 
+        # 3) 扫描器过滤参数（TopN）：grid 读 gridConfig.grid，DCA 读对应方向 pair_switch
+        scanner = GridScanner()
+        if strategy_type == "grid":
+            filter_config = grid_config
+        else:
+            side_cfg = bot.get(f"{side}Config") or {}
+            filter_config = (
+                side_cfg.get("pair_switch") or {}
+                if isinstance(side_cfg, dict)
+                else {}
+            )
+
+        # 「累积最优」模式：每次刷新把全池分数表与白名单成员同场排名，
+        # 持仓币钉住不动，其余按当期 score>=MIN_SCORE 取前 (cap-held) 名；
+        # cap = maxOpenTrades（与回测 HistoricalScanner 累积口径逐字一致）
+        accumulate = (
+            not is_hedge_grid
+            and bool(filter_config.get("scanner_accumulate"))
+        )
+
         # 目标白名单数量 = scanner_target_*；未配置回退当前名单长度
-        # 对冲模式固定单币，cap 恒为 1
+        # 对冲模式固定单币，cap 恒为 1；累积模式 cap = 最大持仓数
         if is_hedge_grid:
             whitelist_cap = 1
+        elif accumulate:
+            try:
+                whitelist_cap = max(1, int(bot.get("maxOpenTrades") or 1))
+            except (TypeError, ValueError):
+                whitelist_cap = 1
         else:
             target_count = _scanner_target_count(bot, payload.direction.upper())
             whitelist_cap = target_count if target_count > 0 else max(len(baseline), 1)
 
-        # 3) 扫描候选（目标模式取满 cap 个，否则只取最优 1 个；对冲走对冲评分榜）
-        scanner = GridScanner()
-        filter_config = grid_config if is_hedge_grid else (
-            ((bot.get(f"{side}Config") or {}).get("pair_switch") or {})
-            if isinstance(bot.get(f"{side}Config"), dict)
-            else {}
-        )
         try:
             volume_top_n = int(filter_config.get("scanner_volume_top_n", 200))
             mcap_max_rank = int(filter_config.get("scanner_mcap_top_n", 200))
@@ -872,54 +890,96 @@ async def dynamic_whitelist_scan(bot_id: int, payload: DynamicWhitelistRequest):
             ConfigManager.set_bot_kv(lock_key, {"scanning": False, "updated_at": _time.time()})
             _clear_hedge_pending(hedge_group, "scanner_top_n_out_of_range")
             raise HTTPException(400, "扫描器 TopN 配置范围为 0 至 2000")
-        if is_hedge_grid:
-            candidates = await asyncio.to_thread(
-                scanner.select_hedge_pairs,
-                whitelist_cap,
-                payload.exclude_pairs,
+
+        if accumulate:
+            # 累积最优：scan() 一次分析全池，scores 覆盖两个方向的全部已打分候选
+            scan_result = await asyncio.to_thread(
+                scanner.scan,
+                1, 1,
                 top_n=volume_top_n,
                 mcap_max_rank=mcap_max_rank,
             )
-        else:
-            candidates = await asyncio.to_thread(
-                scanner.select_top_pairs,
-                payload.direction.upper(),
-                whitelist_cap if target_count > 0 else 1,
-                payload.exclude_pairs,
-                top_n=volume_top_n,
-                mcap_max_rank=mcap_max_rank,
+            score_map = (
+                (scan_result.get("scores") or {}).get(payload.direction.upper()) or {}
             )
-        if not candidates:
-            ConfigManager.set_bot_kv(lock_key, {"scanning": False, "updated_at": _time.time()})
-            _clear_hedge_pending(hedge_group, "no_candidate_pair")
-            return {"success": False, "error": "未找到符合条件的交易对"}
-
-        new_pair = candidates[0].get("name") or candidates[0].get("symbol")
-        if not new_pair:
-            ConfigManager.set_bot_kv(lock_key, {"scanning": False, "updated_at": _time.time()})
-            _clear_hedge_pending(hedge_group, "invalid_candidate_pair")
-            return {"success": False, "error": "候选交易对名称无效"}
-        print(f"[API] 扫描到最优币: {new_pair} | 目标白名单数={whitelist_cap}")
-
-        # 4) 组装：持仓优先 -> 评分降序候选 -> 基线成员补位 -> 截断到 cap
-        exclude_set = set(payload.exclude_pairs or [])
-        held_pairs = [p for p in baseline if p in exclude_set]
-        seen = set(held_pairs)
-        ranked = []
-        for c in candidates:
-            name = c.get("name") or c.get("symbol")
-            if name and name not in seen:
-                ranked.append(name)
-                seen.add(name)
-        backfill = [
-            p for p in baseline
-            if p != payload.closed_pair and p not in seen
-        ]
-
-        if len(held_pairs) >= whitelist_cap:
-            new_whitelist = held_pairs[:whitelist_cap]
+            exclude_set = set(payload.exclude_pairs or [])
+            held_pairs = [p for p in baseline if p in exclude_set]
+            min_score = float(GridScanner._SCORE_MIN)
+            eligible = sorted(
+                (
+                    (float(score), sym)
+                    for sym, score in score_map.items()
+                    if sym not in exclude_set
+                    and isinstance(score, (int, float))
+                    and not isinstance(score, bool)
+                    and float(score) >= min_score
+                ),
+                key=lambda item: (-item[0], item[1]),
+            )
+            if len(held_pairs) >= whitelist_cap:
+                new_whitelist = held_pairs[:whitelist_cap]
+            else:
+                fill = whitelist_cap - len(held_pairs)
+                new_whitelist = held_pairs + [sym for _, sym in eligible[:fill]]
+            new_pair = (
+                eligible[0][1]
+                if eligible
+                else (new_whitelist[0] if new_whitelist else "")
+            )
+            if not new_whitelist:
+                ConfigManager.set_bot_kv(lock_key, {"scanning": False, "updated_at": _time.time()})
+                _clear_hedge_pending(hedge_group, "no_candidate_pair")
+                return {"success": False, "error": "未找到符合条件的交易对"}
+            print(f"[API] 累积最优扫描 | 最优币={new_pair} | 白名单={new_whitelist}")
         else:
-            new_whitelist = (held_pairs + ranked + backfill)[:whitelist_cap]
+            if is_hedge_grid:
+                candidates = await asyncio.to_thread(
+                    scanner.select_hedge_pairs,
+                    whitelist_cap,
+                    payload.exclude_pairs,
+                    top_n=volume_top_n,
+                    mcap_max_rank=mcap_max_rank,
+                )
+            else:
+                candidates = await asyncio.to_thread(
+                    scanner.select_top_pairs,
+                    payload.direction.upper(),
+                    whitelist_cap if target_count > 0 else 1,
+                    payload.exclude_pairs,
+                    top_n=volume_top_n,
+                    mcap_max_rank=mcap_max_rank,
+                )
+            if not candidates:
+                ConfigManager.set_bot_kv(lock_key, {"scanning": False, "updated_at": _time.time()})
+                _clear_hedge_pending(hedge_group, "no_candidate_pair")
+                return {"success": False, "error": "未找到符合条件的交易对"}
+
+            new_pair = candidates[0].get("name") or candidates[0].get("symbol")
+            if not new_pair:
+                ConfigManager.set_bot_kv(lock_key, {"scanning": False, "updated_at": _time.time()})
+                _clear_hedge_pending(hedge_group, "invalid_candidate_pair")
+                return {"success": False, "error": "候选交易对名称无效"}
+            print(f"[API] 扫描到最优币: {new_pair} | 目标白名单数={whitelist_cap}")
+
+            # 4) 组装：持仓优先 -> 评分降序候选 -> 基线成员补位 -> 截断到 cap
+            exclude_set = set(payload.exclude_pairs or [])
+            held_pairs = [p for p in baseline if p in exclude_set]
+            seen = set(held_pairs)
+            ranked = []
+            for c in candidates:
+                name = c.get("name") or c.get("symbol")
+                if name and name not in seen:
+                    ranked.append(name)
+                    seen.add(name)
+            backfill = [
+                p for p in baseline
+                if p != payload.closed_pair and p not in seen
+            ]
+
+            if len(held_pairs) >= whitelist_cap:
+                new_whitelist = held_pairs[:whitelist_cap]
+            else:
+                new_whitelist = (held_pairs + ranked + backfill)[:whitelist_cap]
 
         # 5) 网格：对所有新进入白名单的币预取区间
         pair_ranges = {}

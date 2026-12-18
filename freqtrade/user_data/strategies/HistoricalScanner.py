@@ -59,7 +59,9 @@ def _ema_stack(close) -> tuple[str, float]:
         return "mixed", 0.0
 
 
-def load_snapshot_cache(path: Path) -> dict[str, list[str]]:
+def load_snapshot_cache(path: Path) -> dict:
+    """返回 {timestamp: payload}；payload 为 pairs list（常规模式）
+    或 scores dict（累积最优模式，{symbol: score}）。"""
     snapshots = {}
     if not path.exists():
         return snapshots
@@ -70,20 +72,32 @@ def load_snapshot_cache(path: Path) -> dict[str, list[str]]:
             except json.JSONDecodeError:
                 continue
             timestamp = record.get("timestamp") if isinstance(record, dict) else None
-            pairs = record.get("pairs") if isinstance(record, dict) else None
-            if isinstance(timestamp, str) and isinstance(pairs, list):
+            if not isinstance(timestamp, str):
+                continue
+            pairs = record.get("pairs")
+            if isinstance(pairs, list):
                 snapshots[timestamp] = [str(pair) for pair in pairs if isinstance(pair, str)]
+                continue
+            scores = record.get("scores")
+            if isinstance(scores, dict):
+                snapshots[timestamp] = {
+                    str(sym): float(score)
+                    for sym, score in scores.items()
+                    if isinstance(score, (int, float))
+                }
     return snapshots
 
 
-def append_snapshot(path: Path, timestamp: str, pairs: list[str]) -> None:
+def append_snapshot(path: Path, timestamp: str, payload) -> None:
+    """payload: pairs list 或 scores dict（累积最优模式）。"""
     path.parent.mkdir(parents=True, exist_ok=True)
+    if isinstance(payload, dict):
+        record = {"timestamp": timestamp, "scores": payload}
+    else:
+        record = {"timestamp": timestamp, "pairs": list(payload)}
     with path.open("a", encoding="utf-8") as cache_file:
         cache_file.write(
-            json.dumps(
-                {"timestamp": timestamp, "pairs": pairs},
-                separators=(",", ":"),
-            ) + "\n"
+            json.dumps(record, separators=(",", ":")) + "\n"
         )
 
 
@@ -558,7 +572,9 @@ def _factor_score(candidate: dict, direction: str) -> float | None:
     return score
 
 
-def _select_factor_candidates(pool: list[dict], count: int, direction: str) -> list[str]:
+def _factor_ranked(pool: list[dict], direction: str) -> list[tuple[str, float]]:
+    """全池按方向打分排序，返回 [(symbol, score)]（含 <MIN_SCORE 的低分项，
+    与实盘 GridScanner._score_direction 同口径：硬过滤/veto 的不进入）。"""
     regimes = ("up", "range") if direction == "LONG" else ("down", "range")
     ranked = []
     for item in pool:
@@ -593,10 +609,18 @@ def _select_factor_candidates(pool: list[dict], count: int, direction: str) -> l
                     or ema_atr_dev <= LONG_MIN_EMA20_ATR_DEV):
                 continue
         score = _factor_score(item, direction)
-        if score is not None and score >= 35:
+        if score is not None:
             ranked.append((item["symbol"], score))
     ranked.sort(key=lambda item: (-item[1], item[0]))
-    return [symbol for symbol, _ in ranked[:max(0, count)]]
+    return ranked
+
+
+def _select_factor_candidates(pool: list[dict], count: int, direction: str) -> list[str]:
+    return [
+        symbol
+        for symbol, score in _factor_ranked(pool, direction)
+        if score >= 35
+    ][:max(0, count)]
 
 
 def _hedge_score(candidate: dict) -> float | None:
@@ -617,28 +641,16 @@ def _hedge_score(candidate: dict) -> float | None:
     return None if penalty is None else score - penalty
 
 
-def select_historical_candidates(
+def _build_candidate_pool(
     frames: dict[str, pd.DataFrame],
     as_of,
     volume_top_n: int,
-    target_count: int,
-    direction: str,
-    hedge: bool = False,
-    funding_rates: dict[str, float] | None = None,
-    mcap_top_n: int = 0,
-    mcap_supplies: dict[str, float] | None = None,
-    prepared: dict[str, dict] | None = None,
-) -> list[str]:
-    """Apply historical volume TopN then scanner factor scoring using closed 4h bars.
-
-    ``mcap_top_n``/``mcap_supplies`` mirror the live scanner's market-cap gate:
-    after the volume cut, only symbols whose proxy market-cap rank
-    (last closed price x circulating supply, ranked within this universe)
-    is <= ``mcap_top_n`` survive. ``mcap_top_n=0`` disables the gate.
-
-    ``prepared``：prepare_scan_views 预计算视图，提供时走 searchsorted 快速路径，
-    结果与逐币 _closed_history 路径一致；缺省时保持原 pandas 路径。
-    """
+    funding_rates: dict[str, float] | None,
+    mcap_top_n: int,
+    mcap_supplies: dict[str, float] | None,
+    prepared: dict[str, dict] | None,
+) -> list[dict]:
+    """成交量/市值过滤 + 逐币因子分析，返回候选池（与 select_historical_candidates 同口径）。"""
     if prepared is not None:
         ranked_symbols = historical_volume_ranks_prepared(prepared, as_of)
     else:
@@ -668,6 +680,35 @@ def select_historical_candidates(
         candidate["symbol"] = symbol
         candidate["funding_rate"] = (funding_rates or {}).get(symbol)
         pool.append(candidate)
+    return pool
+
+
+def select_historical_candidates(
+    frames: dict[str, pd.DataFrame],
+    as_of,
+    volume_top_n: int,
+    target_count: int,
+    direction: str,
+    hedge: bool = False,
+    funding_rates: dict[str, float] | None = None,
+    mcap_top_n: int = 0,
+    mcap_supplies: dict[str, float] | None = None,
+    prepared: dict[str, dict] | None = None,
+) -> list[str]:
+    """Apply historical volume TopN then scanner factor scoring using closed 4h bars.
+
+    ``mcap_top_n``/``mcap_supplies`` mirror the live scanner's market-cap gate:
+    after the volume cut, only symbols whose proxy market-cap rank
+    (last closed price x circulating supply, ranked within this universe)
+    is <= ``mcap_top_n`` survive. ``mcap_top_n=0`` disables the gate.
+
+    ``prepared``：prepare_scan_views 预计算视图，提供时走 searchsorted 快速路径，
+    结果与逐币 _closed_history 路径一致；缺省时保持原 pandas 路径。
+    """
+    pool = _build_candidate_pool(
+        frames, as_of, volume_top_n, funding_rates,
+        mcap_top_n, mcap_supplies, prepared,
+    )
 
     if hedge:
         ranked = []
@@ -678,3 +719,33 @@ def select_historical_candidates(
         ranked.sort(key=lambda item: (-item[1], item[0]))
         return [symbol for symbol, _ in ranked[:max(0, target_count)]]
     return _select_factor_candidates(pool, target_count, direction.upper())
+
+
+def historical_direction_scores(
+    frames: dict[str, pd.DataFrame],
+    as_of,
+    volume_top_n: int,
+    direction: str,
+    funding_rates: dict[str, float] | None = None,
+    mcap_top_n: int = 0,
+    mcap_supplies: dict[str, float] | None = None,
+    prepared: dict[str, dict] | None = None,
+    min_score: float = 35.0,
+    keep: int | None = None,
+) -> dict[str, float]:
+    """「累积最优」模式用：返回 {symbol: score} 分数表（score >= min_score，
+    按分数降序；keep>0 时截断前 keep 名）。与实盘 GridScanner.scan 的
+    scores 输出同口径（硬过滤/veto 的币不在表内）。"""
+    pool = _build_candidate_pool(
+        frames, as_of, volume_top_n, funding_rates,
+        mcap_top_n, mcap_supplies, prepared,
+    )
+    ranked = _factor_ranked(pool, direction.upper())
+    scores = {
+        symbol: score
+        for symbol, score in ranked
+        if score >= min_score
+    }
+    if keep is not None and keep > 0:
+        scores = dict(list(scores.items())[:keep])
+    return scores

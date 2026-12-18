@@ -327,7 +327,7 @@
                     </el-radio-group>
                     <span class="inline-field__hint">
                       {{ strategyType === 'grid'
-                        ? '网格策略需高频触发，系统强制使用市价单'
+                        ? '网格策略暂时只支持市价单'
                         : '当前策略使用限价单，降低滑点' }}
                     </span>
                   </div>
@@ -1207,6 +1207,7 @@
       :initial-short="scannerTargets.short"
       :initial-volume-top-n="scannerFilters.volumeTopN"
       :initial-mcap-top-n="scannerFilters.mcapTopN"
+      :initial-accumulate="scannerAccumulate"
       @confirm="handleScannerConfirm"
     />
 
@@ -1296,6 +1297,14 @@ const scannerFilters = computed(() => {
     volumeTopN: Math.min(2000, Math.max(0, Number(config.scanner_volume_top_n ?? 200))),
     mcapTopN: Math.min(2000, Math.max(0, Number(config.scanner_mcap_top_n ?? 200))),
   }
+})
+
+// 「累积最优」模式：每次刷新按全池分数统一排名，持仓钉住，白名单上限=最大持仓数
+const scannerAccumulate = computed(() => {
+  const config = strategyType.value === 'grid'
+    ? (strategyConfig.grid || {})
+    : (strategyConfig.pair_switch || {})
+  return Boolean(config.scanner_accumulate)
 })
 
 const DRY_RUN_VALUE = '__dry_run__'
@@ -2669,7 +2678,7 @@ const validate = () => {
     ElMessage.warning('请至少选择一个交易对')
     return false
   }
-  if (pairSelectMode.value === 'scanner') {
+  if (pairSelectMode.value === 'scanner' && !scannerAccumulate.value) {
     const longTarget = Number(scannerTargets.value.long)
     const shortTarget = Number(scannerTargets.value.short)
     if ((!Number.isInteger(longTarget) || longTarget < 0)
@@ -3265,9 +3274,10 @@ watch(pairSelectMode, (mode, oldMode) => {
 const handleScannerConfirm = (selected, targets = {}, filters = {}) => {
   const newPairs = selected.map(s => ({ name: s.symbol, direction: s.direction }))
 
-  // ★ 持久化多因子目标数量：grid 存 grid.*，DCA 存 pair_switch.*，随策略配置落库
+  // ★ 持久化多因子目标数量与累积最优开关：grid 存 grid.*，DCA 存 pair_switch.*
   const tLong = Number(targets.long) || 0
   const tShort = Number(targets.short) || 0
+  const tAccumulate = Boolean(targets.accumulate)
   scannerTargets.value = { long: tLong, short: tShort }
   const volumeTopN = Math.min(2000, Math.max(0, Number(filters.volumeTopN ?? scannerFilters.value.volumeTopN)))
   const mcapTopN = Math.min(2000, Math.max(0, Number(filters.mcapTopN ?? scannerFilters.value.mcapTopN)))
@@ -3277,6 +3287,7 @@ const handleScannerConfirm = (selected, targets = {}, filters = {}) => {
       strategyConfig.grid.scanner_target_short = tShort
       strategyConfig.grid.scanner_volume_top_n = volumeTopN
       strategyConfig.grid.scanner_mcap_top_n = mcapTopN
+      strategyConfig.grid.scanner_accumulate = tAccumulate
     }
   } else {
     if (!strategyConfig.pair_switch || typeof strategyConfig.pair_switch !== 'object') {
@@ -3286,6 +3297,7 @@ const handleScannerConfirm = (selected, targets = {}, filters = {}) => {
     strategyConfig.pair_switch.scanner_target_short = tShort
     strategyConfig.pair_switch.scanner_volume_top_n = volumeTopN
     strategyConfig.pair_switch.scanner_mcap_top_n = mcapTopN
+    strategyConfig.pair_switch.scanner_accumulate = tAccumulate
   }
   if (pairSelectMode.value !== 'scanner') {
     if (Array.isArray(botBaseInfo.value.pair)) {
@@ -3701,7 +3713,8 @@ const handleBacktest = async () => {
     ElMessage.warning('暂不支持 spot 回测，请切换为合约模式后再试')
     return
   }
-  if (!botBaseInfo.value.pair?.length) {
+  // scanner 模式回测由历史扫描器在全市场候选池内选币，不要求预选交易对
+  if (!botBaseInfo.value.pair?.length && pairSelectMode.value !== 'scanner') {
     ElMessage.warning('请先选择交易对')
     return
   }
@@ -3909,7 +3922,8 @@ const handleDownloadData = async () => {
     ElMessage.warning('暂不支持 spot 回测，请切换为合约模式后再试')
     return
   }
-  if (!botBaseInfo.value.pair?.length) {
+  // scanner 模式下载同样由历史扫描器在全市场候选池内选币，不要求预选交易对
+  if (!botBaseInfo.value.pair?.length && pairSelectMode.value !== 'scanner') {
     ElMessage.warning('请先选择交易对')
     return
   }

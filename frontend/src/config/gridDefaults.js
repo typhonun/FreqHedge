@@ -25,6 +25,8 @@ export const GRID_DEFAULTS = Object.freeze({
   scanner_enabled: false,
   scanner_volume_top_n: 200,
   scanner_mcap_top_n: 200,
+  // ★ 累积最优：每次刷新按全池分数统一排名，持仓币钉住，白名单上限=最大持仓数
+  scanner_accumulate: false,
 
   // ★ 单币止盈默认值兜底
   pair_tp_enabled: false,
