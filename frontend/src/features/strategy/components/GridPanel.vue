@@ -283,26 +283,6 @@
               </el-tooltip>
             </div>
           </el-form-item>
-
-          <!-- 做多：跌破下沿止损 -->
-          <el-form-item v-if="direction === 'long'" label="跌破下沿止损" class="form-item-half">
-            <div class="input-with-icon">
-              <el-switch v-model="config.grid.stop_below_lower" />
-              <el-tooltip placement="top" effect="dark" content="价格跌破下沿时，清空所有持仓并停止机器人">
-                <el-icon class="section-label__info"><InfoFilled /></el-icon>
-              </el-tooltip>
-            </div>
-          </el-form-item>
-
-          <!-- 做空：突破上沿止损 -->
-          <el-form-item v-else label="突破上沿止损" class="form-item-half">
-            <div class="input-with-icon">
-              <el-switch v-model="config.grid.stop_above_upper" />
-              <el-tooltip placement="top" effect="dark" content="价格突破上沿时，清空所有持仓并停止机器人">
-                <el-icon class="section-label__info"><InfoFilled /></el-icon>
-              </el-tooltip>
-            </div>
-          </el-form-item>
         </div>
 
         <!-- 开启单币止盈后的阈值配置区（仅多因子筛选模式） -->
@@ -347,6 +327,61 @@
             </span>
           </div>
         </div>
+
+        <!-- 行2（所有模式）：超时释放一格 -->
+        <div class="form-row">
+          <el-form-item label="超时释放" class="form-item-half">
+            <div class="input-with-icon">
+              <el-switch v-model="config.grid.time_stop.enable" />
+              <el-tooltip
+                placement="top"
+                effect="dark"
+                content="长时间无成交时，每次释放最早的浮亏格走减仓；释放成交后重新计时，再超时再释放下一格"
+              >
+                <el-icon class="section-label__info"><InfoFilled /></el-icon>
+              </el-tooltip>
+            </div>
+          </el-form-item>
+
+          <el-form-item label="空闲时长(h)" class="form-item-half">
+            <div class="input-with-icon">
+              <el-input-number
+                v-model="config.grid.time_stop.timeout_hours"
+                :min="1" :step="24" :precision="1"
+                controls-position="right" class="num-input"
+                :disabled="!config.grid.time_stop.enable"
+              />
+              <el-tooltip
+                placement="top"
+                effect="dark"
+                content="距上次成交（加仓/减仓）超过该小时数视为超时；任何成交都会重置计时"
+              >
+                <el-icon class="section-label__info"><InfoFilled /></el-icon>
+              </el-tooltip>
+            </div>
+          </el-form-item>
+        </div>
+
+
+        <!-- 做多：跌破下沿止损 -->
+        <el-form-item v-if="direction === 'long'" label="跌破下沿止损" class="form-item-half">
+          <div class="input-with-icon">
+            <el-switch v-model="config.grid.stop_below_lower" />
+            <el-tooltip placement="top" effect="dark" content="价格跌破下沿时，清空所有持仓并停止机器人">
+              <el-icon class="section-label__info"><InfoFilled /></el-icon>
+            </el-tooltip>
+          </div>
+        </el-form-item>
+
+        <!-- 做空：突破上沿止损 -->
+        <el-form-item v-else label="突破上沿止损" class="form-item-half">
+          <div class="input-with-icon">
+            <el-switch v-model="config.grid.stop_above_upper" />
+            <el-tooltip placement="top" effect="dark" content="价格突破上沿时，清空所有持仓并停止机器人">
+              <el-icon class="section-label__info"><InfoFilled /></el-icon>
+            </el-tooltip>
+          </div>
+        </el-form-item>
       </div>
 
       <!-- ── 5. 启动模式 ── -->
@@ -689,6 +724,17 @@ watch(
       if (grid.adaptive_range_multiplier === undefined) grid.adaptive_range_multiplier = 1.0
       if (grid.adaptive_range_smooth === undefined) grid.adaptive_range_smooth = true
       if (grid.adaptive_range_smooth_factor === undefined) grid.adaptive_range_smooth_factor = 0.7
+    }
+    // ★ 超时释放一格兜底（旧配置可能缺失 time_stop 子对象）
+    if (grid) {
+      if (!grid.time_stop || typeof grid.time_stop !== 'object') {
+        grid.time_stop = { enable: false, timeout_hours: 168, slot_rule: 'oldest' }
+      } else {
+        const ts = grid.time_stop
+        if (ts.enable === undefined) ts.enable = false
+        if (!(Number(ts.timeout_hours) > 0)) ts.timeout_hours = 168
+        if (!['max_loss', 'oldest'].includes(ts.slot_rule)) ts.slot_rule = 'oldest'
+      }
     }
   },
   { immediate: true, deep: true }

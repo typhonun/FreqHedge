@@ -139,6 +139,14 @@ GRID_DEFAULTS = {
         "daily_exit_atr_buffer": 0.5, # 复位缓冲：收盘价需越过 EMA中轨 ± buffer×ATR(14,1d)
         "daily_max_block_hours": 0,   # 阻断超时强制复核（小时），0=不超时
     },
+
+    # ★ 超时释放一格：长时间无成交时，按规则每次释放一格浮亏格走减仓链路；
+    #   释放成交刷新 last_fill_time，再超时再释放下一格（不清全仓）
+    "time_stop": {
+        "enable": False,
+        "timeout_hours": 168.0,   # 距上次成交超过该小时数视为超时
+        "slot_rule": "oldest",   # 释放规则（前端不可配）：oldest=最老优先 | max_loss=浮亏最深优先
+    },
 }
 
 

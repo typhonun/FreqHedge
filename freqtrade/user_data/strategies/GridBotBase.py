@@ -2842,6 +2842,119 @@ class GridBotBase(DcaTpBotBase):
             return 0.0
         return float(targets[max(targets.keys())])
 
+    # ============================================================
+    # 超时释放一格（grid.time_stop）：长时间无成交时，按排序规则
+    # 选出一格浮亏格，注入常规减仓链路（grid_reduce_multi），
+    # 复用 pending_reduce / 可成交性校验 / 分格已实现盈亏记账。
+    # 释放成交会刷新 last_fill_time，天然实现"再超时再释放一格"。
+    # ============================================================
+
+    def _grid_time_stop_cfg(self) -> dict:
+        """解析 grid.time_stop 配置；未启用或参数非法时返回 {}。"""
+        g = self._grid_cfg()
+        ts = g.get("time_stop", {}) if isinstance(g, dict) else {}
+        if not isinstance(ts, dict) or not bool(ts.get("enable", False)):
+            return {}
+        try:
+            hours = float(ts.get("timeout_hours", 0.0) or 0.0)
+        except (TypeError, ValueError):
+            hours = 0.0
+        if hours <= 0 or not np.isfinite(hours):
+            return {}
+        rule = str(ts.get("slot_rule", "oldest") or "oldest").strip().lower()
+        if rule not in ("max_loss", "oldest"):
+            rule = "oldest"
+        return {"timeout_hours": hours, "slot_rule": rule}
+
+    def _grid_timeout_release_slot(self, trade, positions, rate: float, current_time):
+        """长时间无成交时选出一格释放；返回 (idx, entry, slot) 或 None。
+
+        触发：距 last_fill_time（缺失回退 open_date_utc）>= timeout_hours。
+        候选：仅浮亏格（分格口径 unrealized<0，公式同 _grid_unrealized_usdt），
+        且排除已 deferred 的格位（单格不可成交时反复选中只会空转）。
+        排序：max_loss = 浮亏额最大优先、同额取最老(idx 最小=最早成交)；
+              oldest  = 最老优先。
+        """
+        if rate <= 0 or not np.isfinite(rate) or not positions or current_time is None:
+            return None
+        ts_cfg = self._grid_time_stop_cfg()
+        if not ts_cfg:
+            return None
+        last_fill = self._get_int(trade, "last_fill_time", 0)
+        if last_fill <= 0:
+            try:
+                last_fill = int(trade.open_date_utc.timestamp())
+            except Exception:
+                last_fill = 0
+        if last_fill <= 0:
+            return None
+        elapsed_hours = (current_time.timestamp() - last_fill) / 3600.0
+        if elapsed_hours < ts_cfg["timeout_hours"]:
+            return None
+
+        deferred_idxs = set()
+        raw_deferred = self._get(trade, "grid_deferred_reduce", [])
+        if isinstance(raw_deferred, str):
+            try:
+                raw_deferred = json.loads(raw_deferred)
+            except (TypeError, ValueError):
+                raw_deferred = []
+        try:
+            deferred_idxs = {int(x) for x in (raw_deferred or [])}
+        except (TypeError, ValueError):
+            deferred_idxs = set()
+
+        fee_rate = float(getattr(trade, "fee_close", 0.0005) or 0.0005) + float(
+            getattr(trade, "fee_open", 0.0005) or 0.0005
+        )
+        half_fee = fee_rate / 2.0
+        candidates = []
+        for k, v in positions.items():
+            if not isinstance(v, dict):
+                continue
+            try:
+                idx = int(k)
+                entry = float(v.get("entry", 0.0) or 0.0)
+                qty = float(v.get("qty", 0.0) or 0.0)
+            except (TypeError, ValueError):
+                continue
+            if entry <= 0 or qty <= 0 or not np.isfinite(entry) or not np.isfinite(qty):
+                continue
+            if idx in deferred_idxs:
+                continue
+            gross = (entry - rate) * qty if self._is_short else (rate - entry) * qty
+            est_fee = (entry + rate) * qty * half_fee
+            pnl = gross - est_fee
+            if pnl >= 0 or not np.isfinite(pnl):
+                continue
+            candidates.append((idx, entry, v, pnl))
+        if not candidates:
+            return None
+        if ts_cfg["slot_rule"] == "oldest":
+            candidates.sort(key=lambda x: (x[0], x[3]))
+        else:
+            candidates.sort(key=lambda x: (x[3], x[0]))
+        idx, entry, v, pnl = candidates[0]
+        logger.info(
+            f"{GRID_TAG} 超时释放格位 | Pair={trade.pair} | "
+            f"idx={idx} | entry={entry:.6f} | 浮动盈亏={pnl:.4f} | "
+            f"空闲={elapsed_hours:.1f}h | rule={ts_cfg['slot_rule']}"
+        )
+        return (idx, entry, v)
+
+    def _resolve_reduce_slots(self, trade, positions, executable_price, step,
+                              current_time, lower=None, upper=None):
+        """止盈命中格位优先；无命中时回退到超时释放一格（grid.time_stop）。"""
+        to_close = self._select_eligible_reduce_slots(
+            trade, positions, executable_price, step, lower=lower, upper=upper
+        )
+        if to_close:
+            return to_close
+        ts_slot = self._grid_timeout_release_slot(
+            trade, positions, executable_price, current_time
+        )
+        return [ts_slot] if ts_slot is not None else []
+
     def _select_eligible_reduce_slots(self, trade, positions, executable_price: float,
                                       step: float | None = None,
                                       lower=None, upper=None):
@@ -3601,8 +3714,8 @@ class GridBotBase(DcaTpBotBase):
             )
             if next_reduce_p > 0:
                 self._set(trade, "grid_next_reduce_price", next_reduce_p)
-            to_close = self._select_eligible_reduce_slots(
-                trade, positions, executable_price, step,
+            to_close = self._resolve_reduce_slots(
+                trade, positions, executable_price, step, current_time,
                 lower=dyn_lower, upper=dyn_upper,
             )
 
@@ -3705,8 +3818,8 @@ class GridBotBase(DcaTpBotBase):
                     if scaled_positions:
                         positions = scaled_positions
                         self._set_grid_positions(trade, positions)
-                        to_close = self._select_eligible_reduce_slots(
-                            trade, positions, executable_price, step,
+                        to_close = self._resolve_reduce_slots(
+                            trade, positions, executable_price, step, current_time,
                             lower=dyn_lower, upper=dyn_upper,
                         )
                         if not to_close:
