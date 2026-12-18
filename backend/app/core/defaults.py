@@ -1,5 +1,46 @@
 # ⚠️ 修改时请同步 frontend/src/config/gridDefaults.js
 
+# 趋势过滤完全耦合：enabled 为唯一总开关，前端只有一个按钮。
+# 启用时同步打开动量层（enabled/fast/slow）+ 结构层（ema_enable/daily_enable）；
+# 关闭时全部关闭。旧配置缺 enabled 时，任一子层开启即视为总开关开启并向上耦合。
+TREND_FILTER_SWITCH_KEYS = (
+    "enabled",
+    "fast_window_enable",
+    "slow_window_enable",
+    "ema_enable",
+    "daily_enable",
+)
+
+
+def trend_filter_master_enabled(trend_filter) -> bool:
+    """返回耦合后的趋势过滤总开关状态（兼容旧配置的部分开启状态）。"""
+    if not isinstance(trend_filter, dict):
+        return False
+    if "enabled" in trend_filter and trend_filter.get("enabled") is not None:
+        return bool(trend_filter.get("enabled"))
+    return any(bool(trend_filter.get(key, False)) for key in TREND_FILTER_SWITCH_KEYS)
+
+
+def normalize_trend_filter(trend_filter) -> bool:
+    """就地把 trend_filter 的全部子开关同步为总开关状态，返回总开关状态。"""
+    if not isinstance(trend_filter, dict):
+        return False
+    master = trend_filter_master_enabled(trend_filter)
+    for key in TREND_FILTER_SWITCH_KEYS:
+        trend_filter[key] = master
+    return master
+
+
+def normalize_grid_trend_filter(grid: dict) -> bool:
+    """就地归一化 grid.trend_filter（grid 为网格策略参数字典，无该字段时无操作）。"""
+    if not isinstance(grid, dict):
+        return False
+    trend_filter = grid.get("trend_filter")
+    if not isinstance(trend_filter, dict):
+        return False
+    return normalize_trend_filter(trend_filter)
+
+
 BOT_DEFAULTS = {
     "capital": 1000,
     "stakeAmount": 50,
@@ -112,6 +153,8 @@ GRID_DEFAULTS = {
     "adaptive_range_smooth_factor": 0.7,    # 平滑系数（0-1，越大越平滑）
 
     # ★ 趋势过滤（做空遇暴涨/做多遇暴跌时暂停加仓并拒绝新开仓）
+    #   完全耦合：前端只有一个按钮，enabled 为总开关；开启时动量层与 EMA 结构层同时生效
+    #   （见 normalize_trend_filter），enabled/ema_enable/daily_enable 等子 key 仅作策略内派生。
     "trend_filter": {
         "enabled": False,
         # EMA 小/中/大周期排列结构过滤：4h 连续逆向排列时阻断加仓/开仓

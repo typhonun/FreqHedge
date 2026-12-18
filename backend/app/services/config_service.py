@@ -6,7 +6,7 @@ from typing import Optional
 from config.settings import (
     FREQTRADE_DIR,
 )
-from app.core.defaults import BOT_DEFAULTS
+from app.core.defaults import BOT_DEFAULTS, normalize_grid_trend_filter
 from app.core.strategy_registry import get_strategy, strategy_class
 
 FREQTRADE_ROOT = Path(FREQTRADE_DIR)
@@ -204,6 +204,11 @@ class ConfigService:
             cfg.pop("hedge_mode", None)
         max_open_trades = int(base.get("maxOpenTrades", BOT_DEFAULTS["maxOpenTrades"]))
         if strategy_type == "grid":
+            # 趋势过滤完全耦合：生成配置时归一化，保证经 API/回测/重启生成的
+            # freqtrade 配置中动量层与 EMA 结构层子开关始终与总开关同值。
+            grid_params = (strategy_params or {}).get("grid") if isinstance(strategy_params, dict) else None
+            if isinstance(grid_params, dict):
+                normalize_grid_trend_filter(grid_params)
             # 弹性仓位仅对多因子（扫描）模式开放；手动/对冲模式强制关闭（前端也会隐藏）
             pair_sel = str(base.get("pairSelectionMode", "") or "").lower()
             grid_params = (strategy_params or {}).get("grid") if isinstance(strategy_params, dict) else None

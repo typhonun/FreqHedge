@@ -575,30 +575,18 @@
           </el-form-item>
         </div>
 
-        <!-- 行5（所有模式）：趋势过滤合并为「动量/结构」两组开关 -->
+        <!-- 行5（所有模式）：趋势过滤与 EMA 结构过滤完全耦合，只保留一个前端开关 -->
         <div class="form-row">
-          <el-form-item label="趋势过滤" class="form-item-half">
+          <el-form-item label="趋势过滤" class="form-item-full">
             <div class="input-with-icon">
-              <el-switch v-model="trendMomentumOn" />
+              <el-switch v-model="trendFilterOn" />
               <el-tooltip placement="top" effect="dark">
                 <template #content>
-                  动量过滤：做空遇暴涨/做多遇暴跌暂停加仓，拒绝开新仓<br/>
-                  含 24h 动量（按币种波动自适应阈值）+ 快窗口（4h/12h 逼空）<br/>
-                  + 慢窗口（5日/7日 阴涨），复位阈值均为暂停值一半
-                </template>
-                <el-icon class="section-label__info"><InfoFilled /></el-icon>
-              </el-tooltip>
-            </div>
-          </el-form-item>
-          <el-form-item label="EMA 结构过滤" class="form-item-half">
-            <div class="input-with-icon">
-              <el-switch v-model="trendStructOn" />
-              <el-tooltip placement="top" effect="dark">
-                <template #content>
-                  结构过滤：4h EMA20/50/100 + 日线 EMA20/50 排列<br/>
-                  做空遇多头排列/做多遇空头排列时阻断加仓与开仓<br/>
-                  连续确认进入，收盘价收复EMA中轨±0.5×ATR连续确认解除<br/>
-                  日线层捕捉数周级慢趋势，回测需约90天数据预热
+                  打开后同时启用动量过滤与 EMA 结构过滤（逆势时停止开仓/加仓）：<br/>
+                  动量层：做空遇暴涨/做多遇暴跌暂停，含 24h 动量 + 快窗口（4h/12h）<br/>
+                  + 慢窗口（5日/7日），复位阈值均为暂停值一半<br/>
+                  结构层：4h EMA20/50/100 + 日线 EMA20/50 排列逆向时阻断，<br/>
+                  收盘价收复 EMA 中轨±0.5×ATR 连续确认后解除；回测需约 90 天数据预热
                 </template>
                 <el-icon class="section-label__info"><InfoFilled /></el-icon>
               </el-tooltip>
@@ -696,36 +684,20 @@ const props = defineProps({
 
 const isHedgeMode = computed(() => props.hedgeMode)
 
-// 趋势过滤合并开关（动量层）：底层仍写 enabled/fast_window_enable/slow_window_enable
-// 三个独立 key——后端判定逻辑不变，实盘/回测口径一致；开关只做聚合映射。
-// 关闭时只关总开关 enabled（子 key 保留但不生效）；开启时一并打开快/慢窗口。
-const trendMomentumOn = computed({
+// 趋势过滤（完全耦合）：前端只有一个按钮，后端以 enabled 为总开关。
+// 打开时同步启用动量层（fast/slow 窗口）与 EMA 结构层（4h ema_enable + 日线 daily_enable）；
+// 关闭时全部子开关同步复位。旧配置任一子层开启即视为总开关开启（与后端 normalize_trend_filter 同口径）。
+const TREND_FILTER_KEYS = ['enabled', 'fast_window_enable', 'slow_window_enable', 'ema_enable', 'daily_enable']
+const trendFilterOn = computed({
   get() {
-    return !!props.config?.grid?.trend_filter?.enabled
+    const tf = props.config?.grid?.trend_filter
+    if (!tf) return false
+    return TREND_FILTER_KEYS.some((key) => !!tf[key])
   },
   set(v) {
     const tf = props.config?.grid?.trend_filter
     if (!tf) return
-    tf.enabled = !!v
-    if (v) {
-      tf.fast_window_enable = true
-      tf.slow_window_enable = true
-    }
-  },
-})
-
-// 结构过滤合并开关（结构层）：聚合 ema_enable + daily_enable 两个底层 key。
-// 任一开启则显示为开；切换时两个 key 同步置位/复位。
-const trendStructOn = computed({
-  get() {
-    const tf = props.config?.grid?.trend_filter
-    return !!(tf && (tf.ema_enable || tf.daily_enable))
-  },
-  set(v) {
-    const tf = props.config?.grid?.trend_filter
-    if (!tf) return
-    tf.ema_enable = !!v
-    tf.daily_enable = !!v
+    for (const key of TREND_FILTER_KEYS) tf[key] = !!v
   },
 })
 

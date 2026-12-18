@@ -34,6 +34,7 @@ from app.services.backtest_job import (
 from app.services.bot_manager import BotManager
 from app.core.strategy_registry import strategy_class
 from app.core.strategy_registry import get_strategy
+from app.core.defaults import trend_filter_master_enabled
 from config.settings import FREQTRADE_DIR, BASE_DIR
 
 router = APIRouter()
@@ -1133,30 +1134,31 @@ def _hedge_backtest_plan(bot: dict, bot_id: int) -> dict:
 
 
 def _grid_trend_filter_enabled(bot: dict) -> bool:
-    """网格策略的趋势过滤（防逼空/防暴跌）是否开启；开启时回测需要 4h 数据。"""
+    """网格策略的趋势过滤（防逼空/防暴跌）是否开启；开启时回测需要 4h 数据。
+
+    完全耦合：与 EMA 结构层共用同一总开关（任一子层开启即视为开启，
+    与策略侧 _trend_filter_master_enabled 同口径）。
+    """
     if (bot.get("strategyType") or "dca") != "grid":
         return False
-    grid = _grid_grid_config(bot)
-    trend_cfg = grid.get("trend_filter")
-    return bool(isinstance(trend_cfg, dict) and trend_cfg.get("enabled", False))
+    trend_cfg = _grid_grid_config(bot).get("trend_filter")
+    return trend_filter_master_enabled(trend_cfg)
 
 
 def _grid_ema_filter_enabled(bot: dict) -> bool:
-    """网格策略的 EMA 结构过滤是否开启；EMA100@4h 需要约 17 天预热。"""
-    if (bot.get("strategyType") or "dca") != "grid":
-        return False
-    grid = _grid_grid_config(bot)
-    trend_cfg = grid.get("trend_filter")
-    return bool(isinstance(trend_cfg, dict) and trend_cfg.get("ema_enable", False))
+    """网格策略的 EMA 结构过滤是否开启；EMA100@4h 需要约 17 天预热。
+
+    完全耦合：随趋势过滤总开关一并启用，不再单独看 ema_enable。
+    """
+    return _grid_trend_filter_enabled(bot)
 
 
 def _grid_daily_filter_enabled(bot: dict) -> bool:
-    """网格策略的日线趋势过滤是否开启；EMA50@1d 需要约 90 天预热。"""
-    if (bot.get("strategyType") or "dca") != "grid":
-        return False
-    grid = _grid_grid_config(bot)
-    trend_cfg = grid.get("trend_filter")
-    return bool(isinstance(trend_cfg, dict) and trend_cfg.get("daily_enable", False))
+    """网格策略的日线趋势过滤是否开启；EMA50@1d 需要约 90 天预热。
+
+    完全耦合：随趋势过滤总开关一并启用，不再单独看 daily_enable。
+    """
+    return _grid_trend_filter_enabled(bot)
 
 
 def _grid_range_warmup_days(bot: dict, side: str | None = None) -> int:

@@ -193,18 +193,19 @@ class GridBotBase(DcaTpBotBase):
         # ★ 风控开关生效确认：实盘/回测走同一份 custom_params 配置，
         #   启动时打印实际生效值，避免"开了开关但配置未下发"的静默失效。
         tf_cfg = g.get("trend_filter") or {}
+        trend_on = self._trend_filter_master_enabled(tf_cfg)
         logger.info(
-            f"{GRID_TAG} 风控开关 | 趋势过滤={'开' if tf_cfg.get('enabled') else '关'} | "
+            f"{GRID_TAG} 风控开关 | 趋势过滤(含EMA结构)={'开' if trend_on else '关'} | "
             f"单对占用率={'开' if g.get('pair_margin_limit_enable') else '关'}"
             f"({self._cfg_float(g, 'pair_margin_ratio', 10.0):.1f}%) | "
             f"全部占用率={'开' if g.get('total_margin_limit_enable') else '关'}"
             f"({self._cfg_float(g, 'total_margin_ratio', 0.0):.1f}%) | "
             f"max_open_grids={self._cfg_int(g, 'max_open_grids', 0)} | "
-            f"EMA结构过滤={'开' if tf_cfg.get('ema_enable') else '关'}"
+            f"EMA结构过滤={'开' if trend_on else '关'}"
             f"({self._cfg_int(tf_cfg, 'ema_fast', 20)}/"
             f"{self._cfg_int(tf_cfg, 'ema_mid', 50)}/"
             f"{self._cfg_int(tf_cfg, 'ema_slow', 100)}@4h) | "
-            f"日线趋势过滤={'开' if tf_cfg.get('daily_enable') else '关'}"
+            f"日线趋势过滤={'开' if trend_on else '关'}"
             f"({self._cfg_int(tf_cfg, 'daily_ema_fast', 20)}/"
             f"{self._cfg_int(tf_cfg, 'daily_ema_mid', 50)}@1d)"
         )
@@ -613,16 +614,16 @@ class GridBotBase(DcaTpBotBase):
             cfg = self.get_runtime_config() or {}
             grid_cfg = cfg.get("grid", cfg) if isinstance(cfg, dict) else {}
             trend_cfg = grid_cfg.get("trend_filter", {}) if isinstance(grid_cfg, dict) else {}
+            # 完全耦合：总开关开启时动量（4h）与结构层（4h+1d）同时需要数据
+            trend_on = self._trend_filter_master_enabled(trend_cfg)
             need_4h = bool(
-                (isinstance(trend_cfg, dict) and (
-                    trend_cfg.get("enabled", False) or trend_cfg.get("ema_enable", False)
-                ))
+                trend_on
                 or (isinstance(grid_cfg, dict) and grid_cfg.get("adaptive_range_enable", False))
             )
             if need_4h:
                 pairs.extend((pair, "4h") for pair in whitelist)
-            # 日线趋势过滤：实盘同样需要 1d 数据（EMA20/50 排列判定）
-            if isinstance(trend_cfg, dict) and trend_cfg.get("daily_enable", False):
+            # 日线趋势过滤：实盘同样需要 1d 数据（EMA20/50 排列判定），随总开关一并加载
+            if trend_on:
                 pairs.extend((pair, "1d") for pair in whitelist)
         except Exception:
             pass
@@ -1407,11 +1408,28 @@ class GridBotBase(DcaTpBotBase):
     # 趋势过滤功能（防逼空/防暴跌）
     # ============================================================
 
+    def _trend_filter_master_enabled(self, trend_cfg=None) -> bool:
+        """趋势过滤完全耦合总开关：前端只有一个按钮。
+
+        enabled 显式存在时以它为准；旧配置缺 enabled 时任一子层
+        （fast/slow/ema/daily）开启即视为总开关开启。动量层与 EMA
+        结构层（4h + 日线）统一由该总开关派生，启用即同时启用两层；
+        后端落库/配置生成时还会把五个子 key 归一化为同值，双保险。
+        """
+        if trend_cfg is None:
+            trend_cfg = self._grid_cfg().get("trend_filter") or {}
+        if not isinstance(trend_cfg, dict):
+            return False
+        if "enabled" in trend_cfg and trend_cfg.get("enabled") is not None:
+            return bool(trend_cfg.get("enabled"))
+        return any(
+            bool(trend_cfg.get(key, False))
+            for key in ("fast_window_enable", "slow_window_enable", "ema_enable", "daily_enable")
+        )
+
     def _is_trend_filter_enabled(self, trade) -> bool:
-        """检查是否启用趋势过滤"""
-        g = self._grid_cfg()
-        trend_cfg = g.get("trend_filter", {})
-        return bool(trend_cfg.get("enabled", False))
+        """检查是否启用趋势过滤（完全耦合总开关）"""
+        return self._trend_filter_master_enabled()
 
     def _get_trend_filter_config(self, trade) -> dict:
         """获取趋势过滤配置"""
@@ -1719,11 +1737,13 @@ class GridBotBase(DcaTpBotBase):
     def _multi_window_params(self) -> dict:
         """多窗口动量阈值配置（暂停阈值%，复位阈值=暂停阈值一半）"""
         tf = (self._grid_cfg().get("trend_filter") or {})
+        master = self._trend_filter_master_enabled(tf)
         return {
-            "fast": bool(tf.get("fast_window_enable", False)),
+            # 完全耦合：快/慢窗口随趋势过滤总开关一并启用
+            "fast": master,
             "fast_bar": float(tf.get("fast_bar_pct", 6.0)),
             "fast_3b": float(tf.get("fast_3b_pct", 12.0)),
-            "slow": bool(tf.get("slow_window_enable", False)),
+            "slow": master,
             "slow_30b": float(tf.get("slow_30b_pct", 12.0)),
             "slow_42b": float(tf.get("slow_42b_pct", 15.0)),
         }
@@ -1865,9 +1885,8 @@ class GridBotBase(DcaTpBotBase):
     # EMA 小/中/大周期排列结构过滤（4h 已收盘 K 线，实盘回测同口径）
     # ============================================================
     def _ema_filter_enabled(self) -> bool:
-        g = self._grid_cfg()
-        tf = g.get("trend_filter") or {}
-        return bool(tf.get("ema_enable", False))
+        # 完全耦合：结构层随趋势过滤总开关一并启用，不再单独看 ema_enable
+        return self._trend_filter_master_enabled()
 
     def _ema_filter_params(self):
         """返回 (fast, mid, slow, enter_bars, exit_bars, atr_buffer, max_block_hours)"""
@@ -2018,9 +2037,8 @@ class GridBotBase(DcaTpBotBase):
     #   与 4h 动量/EMA 排列互补——4h 层管"正在拉盘"，日线层管"趋势已确立"。
     # ============================================================
     def _daily_filter_enabled(self) -> bool:
-        g = self._grid_cfg()
-        tf = g.get("trend_filter") or {}
-        return bool(tf.get("daily_enable", False))
+        # 完全耦合：日线结构层随趋势过滤总开关一并启用，不再单独看 daily_enable
+        return self._trend_filter_master_enabled()
 
     def _daily_filter_params(self):
         """返回 (fast, mid, enter_bars, exit_bars, atr_buffer, max_block_hours)"""

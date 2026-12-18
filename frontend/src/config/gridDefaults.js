@@ -73,6 +73,8 @@ export const GRID_DEFAULTS = Object.freeze({
   adaptive_range_smooth_factor: 0.7, // 平滑系数（0-1，越大越平滑）
 
   // ★ 趋势过滤（做空遇暴涨/做多遇暴跌时暂停加仓并拒绝新开仓）
+  //   完全耦合：前端只有一个按钮，enabled 为总开关；开启时动量层与 EMA 结构层同时生效
+  //   （后端 normalize_trend_filter 同步全部子 key），子 key 仅作策略内派生。
   //   ⚠️ 修改时请同步 backend/app/core/defaults.py 的 GRID_DEFAULTS
   trend_filter: {
     enabled: false,

@@ -11,7 +11,7 @@ from app.database import SessionLocal
 from app.models.archived_bot import ArchivedBot
 from app.models.archived_profit import ArchivedProfit
 from app.services.config_service import ConfigService
-from app.core.defaults import BOT_DEFAULTS, RISK_DEFAULTS
+from app.core.defaults import BOT_DEFAULTS, RISK_DEFAULTS, normalize_grid_trend_filter
 from app.core.strategy_registry import get_strategy
 from app.services.exchange_service import ExchangeService
 from app.core.config_manager import ConfigManager
@@ -260,6 +260,18 @@ def _is_manual_grid_payload(data: dict) -> bool:
     )
 
 
+def _normalize_grid_trend_filter(data: dict) -> dict:
+    """趋势过滤完全耦合落库：grid.trend_filter 的全部子开关同步为总开关状态。
+
+    前端只有一个趋势过滤按钮；此处在创建/更新时归一化，保证 DB 中保存的
+    enabled/fast/slow/ema/daily 五个 key 始终同值，实盘与回测读到同一口径。
+    """
+    grid = ((data.get("gridConfig") or {}).get("grid") or {})
+    if isinstance(grid, dict):
+        normalize_grid_trend_filter(grid)
+    return data
+
+
 def _normalize_manual_grid_config(data: dict) -> dict:
     """手动网格落库前强制清理动态白名单/扫描/对冲标记。
 
@@ -461,7 +473,7 @@ async def get_bot(bot_id: int):
 
 @router.post("")
 async def create_bot(payload: BotPayload):
-    data = _normalize_manual_grid_config(payload.model_dump())
+    data = _normalize_grid_trend_filter(_normalize_manual_grid_config(payload.model_dump()))
 
     # ★ 调用网格资金校验
     _validate_grid_capital(data)
@@ -475,7 +487,7 @@ async def create_bot(payload: BotPayload):
 
 @router.put("/{bot_id}")
 async def update_bot(bot_id: int, payload: BotPayload):
-    data = _normalize_manual_grid_config(payload.model_dump())
+    data = _normalize_grid_trend_filter(_normalize_manual_grid_config(payload.model_dump()))
     previous_bot = BotManager.get(bot_id)
 
     # ★ 调用网格资金校验
