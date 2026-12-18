@@ -261,6 +261,54 @@
             </div>
           </el-form-item>
         </div>
+
+        <!-- 弹性仓位（仅多因子模式：僵尸仓位派生扩张槽位） -->
+        <div v-if="isScanner && !isHedgeMode" class="form-row">
+          <el-form-item label="弹性仓位" class="form-item-half">
+            <div class="input-with-icon">
+              <el-switch v-model="config.grid.elastic_slots.enable" />
+              <el-tooltip placement="top" effect="dark">
+                <template #content>
+                  当有持仓长期失效（僵尸仓位）时，允许临时突破基础最大持仓数开新仓<br/>
+                  有效上限 = 最大持仓数 + min(僵尸数, 扩张上限)，硬上限写入 max_open_trades<br/>
+                  僵尸仓位 = 距上次成交超 N 天，且（浮亏中 或 趋势/EMA 阻断）<br/>
+                  扫描模式下仅对评分 ≥ 60 的币种开放扩张槽位；全仓占用率超限时自然拦截<br/>
+                  扩张仅放宽新开仓，不强平既有持仓；僵尸退出后有效上限自然回落
+                </template>
+                <el-icon class="section-label__info"><InfoFilled /></el-icon>
+              </el-tooltip>
+            </div>
+          </el-form-item>
+
+          <el-form-item label="扩张上限" class="form-item-half">
+            <div class="input-with-icon">
+              <el-input-number
+                v-model="config.grid.elastic_slots.max_expand"
+                :min="1" :max="5" :step="1" :precision="0"
+                controls-position="right" class="num-input"
+                :disabled="!config.grid.elastic_slots.enable"
+              />
+              <el-tooltip placement="top" effect="dark" content="最多允许超出「最大持仓数」的仓位数；保存后写入硬上限 max_open_trades = 最大持仓数 + 扩张上限">
+                <el-icon class="section-label__info"><InfoFilled /></el-icon>
+              </el-tooltip>
+            </div>
+          </el-form-item>
+        </div>
+
+        <div v-if="isScanner && !isHedgeMode && config.grid.elastic_slots.enable" class="form-row">
+          <el-form-item label="僵尸仓位判定(天)" class="form-item-half">
+            <div class="input-with-icon">
+              <el-input-number
+                v-model="elasticIdleDays"
+                :min="1" :max="365" :step="1" :precision="0"
+                controls-position="right" class="num-input"
+              />
+              <el-tooltip placement="top" effect="dark" content="距上次加仓/减仓成交超过该天数，且浮亏中或处于趋势/EMA 阻断，视为僵尸仓位">
+                <el-icon class="section-label__info"><InfoFilled /></el-icon>
+              </el-tooltip>
+            </div>
+          </el-form-item>
+        </div>
       </div>
 
 <!-- ── 4. 止盈止损 ── -->
@@ -681,6 +729,20 @@ const trendStructOn = computed({
   },
 })
 
+// 弹性仓位：UI 以「天」展示，内部存储为「小时」
+const elasticIdleDays = computed({
+  get() {
+    const v = Number(props.config?.grid?.elastic_slots?.zombie_idle_hours)
+    return Number.isFinite(v) && v > 0 ? Math.round(v / 24) : 7
+  },
+  set(v) {
+    const target = props.config?.grid?.elastic_slots
+    if (!target) return
+    const days = Number(v)
+    target.zombie_idle_hours = Number.isFinite(days) && days > 0 ? Math.round(days * 24) : 24
+  },
+})
+
 const emit = defineEmits(['timeframe-change', 'min-capital-change'])
 
 // 确保趋势过滤配置对象存在（使用 watch 监听并初始化）
@@ -734,6 +796,21 @@ watch(
         if (ts.enable === undefined) ts.enable = false
         if (!(Number(ts.timeout_hours) > 0)) ts.timeout_hours = 168
         if (!['max_loss', 'oldest'].includes(ts.slot_rule)) ts.slot_rule = 'oldest'
+      }
+    }
+    // ★ 弹性仓位兜底（旧配置可能缺失 elastic_slots 子对象）
+    if (grid) {
+      if (!grid.elastic_slots || typeof grid.elastic_slots !== 'object') {
+        grid.elastic_slots = {
+          enable: false,
+          max_expand: 2,
+          zombie_idle_hours: 168,
+        }
+      } else {
+        const es = grid.elastic_slots
+        if (es.enable === undefined) es.enable = false
+        if (!(Number(es.max_expand) > 0)) es.max_expand = 2
+        if (!(Number(es.zombie_idle_hours) > 0)) es.zombie_idle_hours = 168
       }
     }
   },
@@ -825,6 +902,18 @@ watch(
       g.total_margin_ratio = totalMarginAutoRatio.value
     } else if (!val && !g.total_margin_ratio_manual) {
       g.total_margin_ratio = 50
+    }
+  },
+  { immediate: true }
+)
+
+// 弹性仓位仅支持多因子模式；切到手动/对冲时强制关闭，避免带入不可见配置
+watch(
+  () => [props.isScanner, isHedgeMode.value],
+  ([scanner, hedge]) => {
+    const g = props.config?.grid
+    if (g?.elastic_slots && (!scanner || hedge) && g.elastic_slots.enable) {
+      g.elastic_slots.enable = false
     }
   },
   { immediate: true }

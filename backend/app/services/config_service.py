@@ -202,7 +202,31 @@ class ConfigService:
             cfg.pop("margin_mode", None)
             cfg["leverage"] = 1
             cfg.pop("hedge_mode", None)
-        cfg["max_open_trades"] = int(base.get("maxOpenTrades", BOT_DEFAULTS["maxOpenTrades"]))
+        max_open_trades = int(base.get("maxOpenTrades", BOT_DEFAULTS["maxOpenTrades"]))
+        if strategy_type == "grid":
+            # 弹性仓位仅对多因子（扫描）模式开放；手动/对冲模式强制关闭（前端也会隐藏）
+            pair_sel = str(base.get("pairSelectionMode", "") or "").lower()
+            grid_params = (strategy_params or {}).get("grid") if isinstance(strategy_params, dict) else None
+            elastic = grid_params.get("elastic_slots") if isinstance(grid_params, dict) else None
+            if isinstance(elastic, dict) and elastic.get("enable") and pair_sel != "scanner":
+                print(f"[config] 弹性仓位仅支持多因子(scanner)模式，pairSelectionMode={pair_sel}，已强制关闭")
+                elastic = dict(elastic)
+                elastic["enable"] = False
+                grid_params["elastic_slots"] = elastic
+            if isinstance(elastic, dict) and bool(elastic.get("enable")):
+                try:
+                    expand = max(0, int(float(elastic.get("max_expand", 2) or 0)))
+                except (TypeError, ValueError):
+                    expand = 0
+                base_max = max(1, max_open_trades)
+                elastic["base_max_open"] = base_max
+                grid_params["elastic_slots"] = elastic
+                max_open_trades = base_max + expand
+                print(
+                    f"[config] 弹性仓位启用：max_open_trades={max_open_trades} "
+                    f"(基数={base_max} + 扩张上限={expand})"
+                )
+        cfg["max_open_trades"] = max_open_trades
         cfg["tradable_balance_ratio"] = 0.99
         cfg["reduce_df_footprint"] = True
         cfg["bot_name"] = f"{base['name']}-{side}"

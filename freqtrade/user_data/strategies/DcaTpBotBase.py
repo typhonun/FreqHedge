@@ -176,6 +176,7 @@ class DcaTpBotBase(IStrategy):
         self._historical_funding_frames = None
         self._historical_universe_whitelist = None
         self._historical_universe_ranked = None
+        self._historical_universe_scores = None
         self._historical_universe_last_scan = None
         self._historical_universe_pending_at = None
         self._historical_snapshot_cache = {}
@@ -533,13 +534,21 @@ class DcaTpBotBase(IStrategy):
             config.get("scanner_accumulate") and not config.get("hedge_mode")
         )
 
-    def _accumulate_whitelist(self, scores: dict) -> list:
+    def _max_open_cap_effective(self, current_time=None) -> int:
+        """有效最大持仓数：默认等于配置的 max_open_trades。
+        GridBotBase 覆盖为「基础上限(max_open_trades) + 僵尸仓位派生扩張」。"""
+        try:
+            return max(1, int((self.config or {}).get("max_open_trades", 1) or 1))
+        except Exception:
+            return 1
+
+    def _accumulate_whitelist(self, scores: dict, current_time=None) -> list:
         """累积最优组装（与实盘 bots.py 同口径逐字一致）：
         held = 基线白名单 ∩ 当前持仓（钉住）；其余候选 score>=35 按
-        (-score, symbol) 排序取前 cap-held 名；cap = max_open_trades。"""
+        (-score, symbol) 排序取前 cap-held 名；cap = 有效最大持仓数（弹性槽位启用时含僵尸派生扩张）。"""
         try:
-            cap = max(1, int((self.config or {}).get("max_open_trades", 1) or 1))
-        except (TypeError, ValueError):
+            cap = max(1, int(self._max_open_cap_effective(current_time) or 1))
+        except Exception:
             cap = 1
         baseline = self._historical_universe_whitelist or set()
         try:
@@ -751,11 +760,13 @@ class DcaTpBotBase(IStrategy):
             or (not accumulate and isinstance(cached, list))
         ):
             if accumulate:
+                self._historical_universe_scores = cached
                 self._historical_universe_whitelist = set(
-                    self._accumulate_whitelist(cached)
+                    self._accumulate_whitelist(cached, now)
                 )
                 self._historical_universe_ranked = list(cached)
             else:
+                self._historical_universe_scores = None
                 self._historical_universe_whitelist = set(cached)
                 self._historical_universe_ranked = list(cached)
             self._historical_universe_last_scan = now
@@ -777,8 +788,9 @@ class DcaTpBotBase(IStrategy):
                 mcap_top_n=mcap_top_n,
                 mcap_supplies=mcap_supplies or None,
             )
+            self._historical_universe_scores = scores
             self._historical_universe_whitelist = set(
-                self._accumulate_whitelist(scores)
+                self._accumulate_whitelist(scores, now)
             )
             self._historical_universe_ranked = list(scores)
             self._historical_snapshot_cache[snapshot_timestamp] = scores
@@ -814,6 +826,7 @@ class DcaTpBotBase(IStrategy):
             mcap_top_n=mcap_top_n,
             mcap_supplies=mcap_supplies or None,
         )
+        self._historical_universe_scores = None
         self._historical_universe_whitelist = set(selected)
         self._historical_universe_ranked = list(selected)
         self._historical_snapshot_cache[snapshot_timestamp] = selected

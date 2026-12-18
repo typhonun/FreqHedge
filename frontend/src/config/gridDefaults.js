@@ -110,6 +110,17 @@ export const GRID_DEFAULTS = Object.freeze({
     timeout_hours: 168,        // 距上次成交超过该小时数视为超时
     slot_rule: 'oldest',      // 释放规则（后端固定）：'oldest' = 最老优先 | 'max_loss' = 浮亏最深优先
   },
+
+  // ★ 弹性仓位（僵尸仓位派生扩张槽位）：
+  //   有效最大持仓 = 基础上限(=最大持仓数) + min(僵尸数, 扩张上限)，硬上限由后端写为 max_open_trades = 基数 + 扩张上限。
+  //   僵尸仓位 = 距 last_fill_time 超过 zombie_idle_hours 天，且（浮亏中 或 处于趋势/EMA 阻断）。
+  //   扩张槽位仅放宽新开仓，不强平既有持仓；僵尸退出后有效上限自然回落。
+  //   后端固定规则（不暴露前端）：扫描模式候选分数 ≥ 60；全部持仓占用率由「占用率」开关自然拦截。
+  elastic_slots: {
+    enable: false,
+    max_expand: 2,                // 扩张上限（硬上限 = 最大持仓数 + 本值）
+    zombie_idle_hours: 168,       // 僵尸判定：距上次成交超过该小时数（默认 7 天）
+  },
 })
 
 export function getDefaultGridConfig() {

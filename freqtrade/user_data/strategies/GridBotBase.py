@@ -2618,6 +2618,171 @@ class GridBotBase(DcaTpBotBase):
             return min(v, equity) if v > 0 else equity
         return v
 
+    # ============================================================
+    # 弹性仓位（僵尸仓位派生扩张槽位）
+    #   有效最大持仓 = 基础上限 + min(僵尸数, 扩张上限)
+    #   硬上限 = 基础上限 + 扩张上限（由后端写入 config.max_open_trades）
+    #   扩张仅放宽新开仓闸门，不强平既有持仓；平仓后有效上限自然回落
+    # ============================================================
+
+    # 弹性仓位扫描分数门槛：扩张槽位仅对扫描分数 >= 该值的候选开放（固定值，前端不暴露）
+    _ELASTIC_SCORE_MIN = 60.0
+
+    def _elastic_slots_cfg(self) -> dict | None:
+        g = self._grid_cfg()
+        es = g.get("elastic_slots") if isinstance(g, dict) else None
+        if not isinstance(es, dict) or not bool(es.get("enable", False)):
+            return None
+
+        def _f(key, default):
+            try:
+                v = float(es.get(key, default))
+                return v if np.isfinite(v) else default
+            except (TypeError, ValueError):
+                return default
+
+        base = 0
+        try:
+            base = int(float(es.get("base_max_open", 0) or 0))
+        except (TypeError, ValueError):
+            base = 0
+        if base <= 0:
+            try:
+                hard = int((self.config or {}).get("max_open_trades", 1) or 1)
+            except Exception:
+                hard = 1
+            base = max(1, hard - int(_f("max_expand", 2)))
+
+        return {
+            "base": int(base),
+            "max_expand": max(0, int(_f("max_expand", 2))),
+            "zombie_idle_hours": max(1.0, _f("zombie_idle_hours", 168.0)),
+        }
+
+    def _elastic_pair_price(self, pair, current_time=None) -> float:
+        try:
+            p = self._get_current_price(pair, current_time)
+            p = float(p)
+            return p if np.isfinite(p) and p > 0 else 0.0
+        except Exception:
+            return 0.0
+
+    def _elastic_zombie_count(self, current_time=None) -> int:
+        """统计僵尸仓位数：距 last_fill_time > zombie_idle_hours，
+        且（浮亏中 或 处于 趋势/EMA 阻断状态）。"""
+        cfg = self._elastic_slots_cfg()
+        if not cfg:
+            return 0
+        try:
+            trades = list(Trade.get_open_trades())
+        except Exception:
+            return 0
+        try:
+            now_ts = (
+                float(pd.Timestamp(current_time).timestamp())
+                if current_time is not None
+                else time.time()
+            )
+        except Exception:
+            now_ts = time.time()
+        idle_s = cfg["zombie_idle_hours"] * 3600.0
+        count = 0
+        for trade in trades:
+            try:
+                opened = getattr(trade, "open_date_utc", None) or getattr(trade, "open_date", None)
+                if opened is None:
+                    continue
+                open_ts = float(pd.Timestamp(opened).timestamp())
+            except Exception:
+                continue
+            last_fill = self._get_int(trade, "last_fill_time", 0)
+            if not last_fill or last_fill <= 0:
+                last_fill = int(open_ts)
+            if now_ts - float(last_fill) < idle_s:
+                continue
+            blocked = (
+                self._get_bool(trade, "trend_paused", False)
+                or self._get_bool(trade, "ema_blocked", False)
+                or self._get_bool(trade, "daily_blocked", False)
+            )
+            is_zombie = bool(blocked)
+            if not is_zombie:
+                price = self._elastic_pair_price(getattr(trade, "pair", ""), current_time)
+                if price > 0:
+                    try:
+                        is_zombie = self._grid_unrealized_usdt(trade, price) < 0
+                    except Exception:
+                        is_zombie = False
+            if is_zombie:
+                count += 1
+        return count
+
+    def _max_open_cap_effective(self, current_time=None) -> int:
+        """有效最大持仓数 = 基础上限 + min(僵尸数, 扩张上限)，并受硬上限钳制。"""
+        cfg = self._elastic_slots_cfg()
+        if not cfg:
+            return super()._max_open_cap_effective(current_time)
+        zombies = self._elastic_zombie_count(current_time)
+        hard = cfg["base"] + cfg["max_expand"]
+        return max(1, min(hard, cfg["base"] + min(zombies, cfg["max_expand"])))
+
+    def _elastic_candidate_score(self, pair: str):
+        """扫描分数（仅回测累积模式有分数）；无分数返回 None（放行，由白名单/趋势闸门把关）。"""
+        scores = getattr(self, "_historical_universe_scores", None)
+        if not isinstance(scores, dict):
+            return None
+        v = scores.get(pair)
+        try:
+            if v is None:
+                return None
+            f = float(v)
+            return f if np.isfinite(f) else None
+        except (TypeError, ValueError):
+            return None
+
+    def _elastic_slot_state(self, pair, current_time) -> str:
+        """返回 'normal' | 'expand' | 'blocked'。
+
+        - normal ：未占满基础上限，走基础名额（不受扩张约束）
+        - expand ：已占满基础上限，但满足扩张条件（扫描分数 ≥ 阈值），可占用扩张槽位
+        - blocked：已占满有效上限，或扫描分数不满足
+        """
+        cfg = self._elastic_slots_cfg()
+        if not cfg:
+            return "normal"
+        try:
+            open_count = len(Trade.get_open_trades())
+        except Exception:
+            open_count = 0
+        if open_count < cfg["base"]:
+            return "normal"
+
+        zombies = self._elastic_zombie_count(current_time)
+        effective = cfg["base"] + min(zombies, cfg["max_expand"])
+        if open_count >= effective:
+            logger.info(
+                f"{GRID_TAG} [{pair}] 弹性仓位拦截：open={open_count} >= 有效上限 {effective}"
+                f"（基础 {cfg['base']} + 僵尸 {zombies}/{cfg['max_expand']}）"
+            )
+            return "blocked"
+
+        # 全部持仓占用率由 confirm_trade_entry 前置的 _grid_margin_limit_block 兜底：
+        # 占用超过「全部持仓占用率」上限时，新开仓（含扩张槽位）会在前置闸门被拦截。
+
+        # 扫描模式：候选分数门槛（分数不可得时不拦截，交给白名单/趋势闸门）
+        score = self._elastic_candidate_score(pair)
+        if score is not None and score < self._ELASTIC_SCORE_MIN:
+            logger.info(
+                f"{GRID_TAG} [{pair}] 弹性槽位扩张被分数拦截：score={score:.1f} < {self._ELASTIC_SCORE_MIN:.1f}"
+            )
+            return "blocked"
+
+        logger.info(
+            f"{GRID_TAG} [{pair}] 弹性槽位扩张通过：open={open_count} 僵尸={zombies} "
+            f"有效上限={cfg['base'] + min(zombies, cfg['max_expand'])} score={score if score is not None else 'n/a'}"
+        )
+        return "expand"
+
     def _trade_margin_usdt(self, trade, price=None) -> float:
         """单个交易的保证金占用（USDT）。优先用 freqtrade 维护的 stake_amount，
         缺失时按 名义价值/杠杆 估算。"""
@@ -3358,6 +3523,20 @@ class GridBotBase(DcaTpBotBase):
                         self._trend_entry_block_logged.add(daily_log_key)
                     return False
                 self._trend_entry_block_logged.discard(f"daily_entry_{pair}")
+
+            # ★ 弹性槽位闸门（僵尸仓位派生扩张）：已占满基础上限时，
+            #   仅当扩张条件满足（扫描分数 ≥ 阈值）才允许新开仓；
+            #   全部持仓占用率由上方 _grid_margin_limit_block 前置拦截。
+            elastic_state = self._elastic_slot_state(pair, current_time)
+            if elastic_state == "blocked":
+                elastic_log_key = f"elastic_block_{pair}"
+                if elastic_log_key not in self._trend_entry_block_logged:
+                    logger.warning(
+                        f"{GRID_TAG} [{pair}] 弹性槽位未放行（基础上限占满且扩张条件未满足），拒绝开仓"
+                    )
+                    self._trend_entry_block_logged.add(elastic_log_key)
+                return False
+            self._trend_entry_block_logged.discard(f"elastic_block_{pair}")
 
             self._last_candle_str[pair] = candle_str
             return True
