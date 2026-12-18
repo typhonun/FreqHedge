@@ -582,7 +582,7 @@
               <el-switch v-model="trendFilterOn" />
               <el-tooltip placement="top" effect="dark">
                 <template #content>
-                  打开后同时启用动量过滤与 EMA 结构过滤（逆势时停止开仓/加仓）：<br/>
+                  打开后同时启用动量过滤与 EMA 结构过滤：仅限制触发币种的加仓，减仓止盈不受影响。<br/>
                   动量层：做空遇暴涨/做多遇暴跌暂停，含 24h 动量 + 快窗口（4h/12h）<br/>
                   + 慢窗口（5日/7日），复位阈值均为暂停值一半<br/>
                   结构层：4h EMA20/50/100 + 日线 EMA20/50 排列逆向时阻断，<br/>
