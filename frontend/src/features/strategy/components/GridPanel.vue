@@ -270,10 +270,8 @@
               <el-tooltip placement="top" effect="dark">
                 <template #content>
                   当有持仓长期失效（僵尸仓位）时，允许临时突破基础最大持仓数开新仓<br/>
-                  有效上限 = 最大持仓数 + min(僵尸数, 扩张上限)，硬上限写入 max_open_trades<br/>
-                  僵尸仓位 = 距上次成交超 N 天，且（浮亏中 或 趋势/EMA 阻断）<br/>
                   扫描模式下仅对评分 ≥ 60 的币种开放扩张槽位；全仓占用率超限时自然拦截<br/>
-                  扩张仅放宽新开仓，不强平既有持仓；僵尸退出后有效上限自然回落
+                  扩张仅放宽新开仓，不强平既有持仓；僵尸仓位退出后有效上限自然回落
                 </template>
                 <el-icon class="section-label__info"><InfoFilled /></el-icon>
               </el-tooltip>
@@ -288,7 +286,7 @@
                 controls-position="right" class="num-input"
                 :disabled="!config.grid.elastic_slots.enable"
               />
-              <el-tooltip placement="top" effect="dark" content="最多允许超出「最大持仓数」的仓位数；保存后写入硬上限 max_open_trades = 最大持仓数 + 扩张上限">
+              <el-tooltip placement="top" effect="dark" content="允许超出「最大持仓数」的仓位数；保存后 实际可持仓数量 = 最大持仓数 + 扩张上限">
                 <el-icon class="section-label__info"><InfoFilled /></el-icon>
               </el-tooltip>
             </div>
