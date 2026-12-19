@@ -53,10 +53,11 @@ round_state.json
 *.pid
 
 # ========== 配置（敏感） ==========
-# 如果 settings.py 含密钥，取消下面注释
-# backend/config/settings.py
-# 保留 example
+# settings.py 本身不含密钥（机密走环境变量），保持入库；真实配置放 backend/.env
+.env
+backend/.env
 !backend/config/settings.example.py
+!.env.example
 
 # 如果 risk_config.json 含用户数据
 # backend/config/risk_config.json

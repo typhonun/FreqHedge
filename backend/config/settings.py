@@ -1,19 +1,52 @@
 # backend/config/settings.py
+# 配置集中入口：路径常量为代码内固定项；机密与环境相关项一律走环境变量。
+# 变量来源优先级：进程环境变量 > backend/.env（若存在）> 代码默认值。
+# backend/.env 不入库（见根目录 .env.example 与 backend/config/settings.example.py）。
 
+import os
+import secrets
 from pathlib import Path
+
+
+def _load_dotenv(path: Path) -> None:
+    """极简 .env 加载：不引入 python-dotenv 依赖，仅解析 KEY=VALUE 行。"""
+    if not path.is_file():
+        return
+    for raw in path.read_text(encoding="utf-8").splitlines():
+        line = raw.strip()
+        if not line or line.startswith("#") or "=" not in line:
+            continue
+        key, _, value = line.partition("=")
+        key = key.strip()
+        value = value.strip().strip('"').strip("'")
+        os.environ.setdefault(key, value)
+
 
 BASE_DIR = Path(__file__).resolve().parents[2]
 
-FREQTRADE_DIR = BASE_DIR / "freqtrade"
+_load_dotenv(BASE_DIR / "backend" / ".env")
+
+
+def _env_bool(name: str, default: bool = False) -> bool:
+    return os.getenv(name, str(default)).strip().lower() in ("1", "true", "yes", "on")
+
+
+def _env_int(name: str, default: int) -> int:
+    raw = os.getenv(name, "").strip()
+    return int(raw) if raw else default
+
+
+FREQTRADE_DIR = Path(os.getenv("FREQHEDGE_FREQTRADE_DIR") or (BASE_DIR / "freqtrade"))
 
 # 每个 bot 占 2 个连续端口：long = base, short = base + 1
-PORT_START = 8100
-PORT_END   = 8900
+PORT_START = _env_int("FREQHEDGE_PORT_START", 8100)
+PORT_END = _env_int("FREQHEDGE_PORT_END", 8900)
 
-AUTH_USER = "freqtrader"
-AUTH_PASSWORD = "password"
+# freqtrade RPC 账号（后端调用各实例 api_server 时使用，须与生成的实例配置一致）
+AUTH_USER = os.getenv("FREQHEDGE_RPC_USER", "freqtrader")
+AUTH_PASSWORD = os.getenv("FREQHEDGE_RPC_PASSWORD") or secrets.token_urlsafe(32)
 
-DATA_DIR = BASE_DIR / "backend" / "data"
+DATA_DIR = Path(os.getenv("FREQHEDGE_DATA_DIR") or (BASE_DIR / "backend" / "data"))
 DATA_DIR.mkdir(parents=True, exist_ok=True)
 DCATP_DB = DATA_DIR / "dcatp.db"
 
@@ -35,23 +68,37 @@ def bot_db_path(bot_id: int, side: str) -> Path:
 CONFIG_TEMPLATE = FREQTRADE_DIR / "user_data" / "config_template.json"
 
 # ===== Auth =====
-SECRET_KEY = "change-me-to-a-random-64-char-string-in-prod"
+SECRET_KEY = os.getenv("FREQHEDGE_SECRET_KEY", "").strip()
+if not SECRET_KEY:
+    raise RuntimeError(
+        "未设置 FREQHEDGE_SECRET_KEY 环境变量，拒绝启动。"
+        "请在 backend/.env 中设置（参考根目录 .env.example 与 "
+        "backend/config/settings.example.py），生成命令："
+        "PowerShell: -join ((48..57)+(97..122)+(65..90) | Get-Random -Count 64 | ForEach-Object {[char]$_}); "
+        "Linux/macOS: openssl rand -hex 32"
+    )
 ALGORITHM = "HS256"
 ACCESS_TOKEN_EXPIRE_MINUTES = 60 * 24 * 7
 RESET_TOKEN_EXPIRE_MINUTES = 30
 
+# 预留给后续密钥加密（见 P0-3）：Fernet 密钥，格式须为 32 字节 urlsafe-base64。
+ENCRYPTION_KEY = os.getenv("FREQHEDGE_ENCRYPTION_KEY", "").strip()
+
 # 前端地址（生成邮件里的链接用）
-FRONTEND_URL = "http://localhost:5173"
+FRONTEND_URL = os.getenv("FREQHEDGE_FRONTEND_URL", "http://localhost:5173")
 
 # 后端 API 地址（用于策略内部调用）
-API_BASE_URL = "http://localhost:9000"
+API_BASE_URL = os.getenv("FREQHEDGE_API_BASE_URL", "http://localhost:9000")
 
-# ===== SMTP =====
-SMTP_HOST = "smtp.qq.com"
-SMTP_PORT = 465
-SMTP_USER = "your@qq.com"
-SMTP_PASSWORD = "smtp-auth-code"
-SMTP_FROM = "your@qq.com"
-SMTP_FROM_NAME = "DcaTp"
-# False: 走真实邮件（上线前必须改 False）
-DEV_MODE = True
+# ===== SMTP（未配齐时自动禁用，邮件功能静默跳过）=====
+SMTP_HOST = os.getenv("FREQHEDGE_SMTP_HOST", "").strip()
+SMTP_PORT = _env_int("FREQHEDGE_SMTP_PORT", 465)
+SMTP_USER = os.getenv("FREQHEDGE_SMTP_USER", "").strip()
+SMTP_PASSWORD = os.getenv("FREQHEDGE_SMTP_PASSWORD", "").strip()
+SMTP_FROM = os.getenv("FREQHEDGE_SMTP_FROM", SMTP_USER).strip()
+SMTP_FROM_NAME = os.getenv("FREQHEDGE_SMTP_FROM_NAME", "DcaTp").strip()
+MAIL_ENABLED = bool(SMTP_HOST and SMTP_USER and SMTP_PASSWORD and SMTP_FROM)
+
+# 演示/开发模式：True 时不真发邮件、重置链接直接回显（仅本地开发使用）
+# 默认 False；未启用 SMTP 时在 auth 层同样按此模式处理，仅用于本地调试
+DEV_MODE = _env_bool("FREQHEDGE_DEMO_MODE", False)

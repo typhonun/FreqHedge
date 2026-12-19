@@ -5,6 +5,8 @@ from typing import Optional
 
 from config.settings import (
     FREQTRADE_DIR,
+    AUTH_USER,
+    AUTH_PASSWORD,
 )
 from app.core.defaults import BOT_DEFAULTS, normalize_grid_trend_filter
 from app.core.strategy_registry import get_strategy, strategy_class
@@ -115,6 +117,9 @@ class ConfigService:
         cfg["db_url"] = f"sqlite:///{db_file}"
         cfg["api_server"]["listen_port"] = port
         cfg["api_server"]["CORS_origins"] = ["*"]
+        # RPC 账号与后端 FreqtradeClient 保持一致（来自环境变量，见 settings.py）
+        cfg["api_server"]["username"] = AUTH_USER
+        cfg["api_server"]["password"] = AUTH_PASSWORD
 
         cfg["bot_id"] = bot_id
         cfg["side"] = side

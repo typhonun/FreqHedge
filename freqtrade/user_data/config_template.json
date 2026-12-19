@@ -81,11 +81,11 @@
         "listen_port": 0,
         "verbosity": "error",
         "enable_openapi": true,
-        "jwt_secret_key": "somethingRandomSomethingRandom123",
-        "ws_token": "somethingRandomSomethingRandom123",
+        "jwt_secret_key": "REPLACE_WITH_RANDOM_SECRET",
+        "ws_token": "REPLACE_WITH_RANDOM_SECRET",
         "CORS_origins": ["*"],
         "username": "freqtrader",
-        "password": "password"
+        "password": "REPLACE_WITH_RANDOM_PASSWORD"
     },
     "bot_name": "",
     "initial_state": "running",

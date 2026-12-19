@@ -5,7 +5,7 @@ from fastapi import APIRouter, Depends, HTTPException, status
 from fastapi.security import HTTPBearer, HTTPAuthorizationCredentials
 from pydantic import BaseModel, EmailStr, Field
 from sqlalchemy.orm import Session
-from config.settings import DEV_MODE, FRONTEND_URL
+from config.settings import DEV_MODE, FRONTEND_URL, MAIL_ENABLED
 from app.db import get_db
 from app.services.auth_service import AuthService
 from app.services.mail_service import MailService
@@ -76,8 +76,8 @@ async def register(body: RegisterIn, db: Session = Depends(get_db)):
         raise HTTPException(400, "该邮箱已被注册")
     user = AuthService.create_user(db, body.email, body.password, body.nickname)
 
-    # ★ 开发模式：不发邮件
-    if not DEV_MODE:
+    # ★ 开发模式或未配置 SMTP 时不发邮件（不报错，避免本地调试被卡住）
+    if MAIL_ENABLED and not DEV_MODE:
         try:
             await MailService.send_verify_email(user.email, user.verify_token)
         except Exception as e:
@@ -179,14 +179,14 @@ async def forgot(body: ForgotIn, db: Session = Depends(get_db)):
     token = AuthService.gen_reset_token(db, user)
     reset_url = f"{FRONTEND_URL}/reset-password?token={token}"
 
-    # ★ 开发模式：不真的发邮件，直接把链接返回
-    if DEV_MODE:
+    # ★ 开发模式或未配置 SMTP：不真发邮件，直接把链接返回仅供本地调试
+    if DEV_MODE or not MAIL_ENABLED:
         print(f"[DEV] 重置链接 for {user.email}: {reset_url}")
         return {
             "success": True,
             "dev_mode": True,
             "dev_reset_url": reset_url,
-            "message": "开发模式：重置链接已生成",
+            "message": "开发/未配置邮件模式：重置链接已生成",
         }
 
     # 生产模式：发邮件

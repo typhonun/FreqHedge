@@ -2,7 +2,7 @@
 from fastapi_mail import FastMail, MessageSchema, ConnectionConfig, MessageType
 from config.settings import (
     SMTP_HOST, SMTP_PORT, SMTP_USER, SMTP_PASSWORD,
-    SMTP_FROM, SMTP_FROM_NAME, FRONTEND_URL,
+    SMTP_FROM, SMTP_FROM_NAME, FRONTEND_URL, MAIL_ENABLED,
 )
 
 conf = ConnectionConfig(
@@ -23,6 +23,9 @@ class MailService:
 
     @staticmethod
     async def _send(to: str, subject: str, html: str):
+        if not MAIL_ENABLED:
+            print(f"[mail] SMTP 未配置，跳过发送: {subject} -> {to}")
+            return
         msg = MessageSchema(
             subject=subject,
             recipients=[to],
