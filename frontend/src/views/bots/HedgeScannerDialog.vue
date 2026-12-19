@@ -51,12 +51,17 @@
           <el-radio
             :model-value="selectedRow === row ? row.symbol : ''"
             :label="row.symbol"
+            :disabled="isRowTaken(row)"
             @change="selectedRow = row"
           />
         </template>
       </el-table-column>
 
-      <el-table-column prop="symbol" label="币种" min-width="130" />
+      <el-table-column prop="symbol" label="币种" min-width="130">
+        <template #default="{ row }">
+          <span :style="isRowTaken(row) ? 'color:var(--el-text-color-disabled)' : ''">{{ row.symbol }}<span v-if="isRowTaken(row)" style="margin-left:6px;font-size:12px;">（已有机器人占用·禁选）</span></span>
+        </template>
+      </el-table-column>
       <el-table-column prop="score" label="对冲评分" width="90" sortable align="center" />
       <el-table-column prop="atr_pct" label="ATR%" width="80" align="center" />
       <el-table-column prop="adx" label="ADX" width="80" align="center" />
@@ -132,7 +137,10 @@ const saveFilters = () => {
 const props = defineProps({
   initialVolumeTopN: { type: Number, default: 200 },
   initialMcapTopN: { type: Number, default: 200 },
+  // 已被占用交易对 {pair: ['long'|'short']}：任一方向已占则对冲双腿会冲突，禁选
+  takenPairs: { type: Object, default: () => ({}) },
 })
+const isRowTaken = (row) => (props.takenPairs?.[row.symbol]?.length || 0) > 0
 const emit = defineEmits(['confirm'])
 const visible = defineModel({ type: Boolean, default: false })
 const filters = ref(loadFilters())
@@ -174,6 +182,7 @@ const startScan = async () => {
 }
 
 const handleRowClick = (row) => {
+  if (isRowTaken(row)) return
   selectedRow.value = row
 }
 

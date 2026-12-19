@@ -63,8 +63,12 @@
       border
       @selection-change="handleSelectionChange"
     >
-      <el-table-column type="selection" width="45" />
-      <el-table-column prop="symbol" label="币种" min-width="130" />
+      <el-table-column type="selection" width="45" :selectable="isRowSelectable" />
+      <el-table-column prop="symbol" label="币种" min-width="130">
+        <template #default="{ row }">
+          <span :style="isRowTaken(row) ? 'color:var(--el-text-color-disabled)' : ''">{{ row.symbol }}<span v-if="isRowTaken(row)" style="margin-left:6px;font-size:12px;">（已有同方向机器人·禁选）</span></span>
+        </template>
+      </el-table-column>
 
       <el-table-column label="建议方向" width="90" align="center">
         <template #default="{ row }">
@@ -177,7 +181,16 @@ const props = defineProps({
   initialAccumulate: { type: Boolean, default: false },
   // 当前机器人交易方向：'long' 只筛做多、'short' 只筛做空、'both' 双向都筛
   direction: { type: String, default: 'both' },
+  // 已被其他机器人同方向占用的交易对 {pair: ['long'|'short']}
+  takenPairs: { type: Object, default: () => ({}) },
 })
+const isRowTaken = (row) => {
+  const sides = props.takenPairs?.[row.symbol]
+  if (!sides?.length) return false
+  const dir = String(row.direction || '').toLowerCase()
+  return dir === 'long' ? sides.includes('long') : dir === 'short' ? sides.includes('short') : true
+}
+const isRowSelectable = (row) => !isRowTaken(row)
 
 const showLong = computed(() => props.direction !== 'short')
 const showShort = computed(() => props.direction !== 'long')

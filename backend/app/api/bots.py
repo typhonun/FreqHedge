@@ -417,6 +417,88 @@ def _validate_grid_capital(data: dict):
 
 
 # =========================================================
+# ★ 新增：同方向同交易对防重校验
+# 同一账户/模式下，已有非草稿机器人占用 (pair, 方向) 时，
+# 不允许另一机器人（DCA/网格不区分）再以同方向占用该交易对。
+# =========================================================
+def _pair_side_occupancy(pairs, enable_long, enable_short):
+    """返回 {pair: {long/short}}；dict 形式的扫描交易对按其自带 direction 占用。"""
+    occ = {}
+    for item in pairs or []:
+        if isinstance(item, dict):
+            name = item.get("name") or item.get("symbol")
+            direction = str(item.get("direction") or "").upper()
+            sides = set()
+            if direction == "LONG":
+                sides.add("long")
+            elif direction == "SHORT":
+                sides.add("short")
+            else:
+                if enable_long:
+                    sides.add("long")
+                if enable_short:
+                    sides.add("short")
+        else:
+            name = item
+            sides = set()
+            if enable_long:
+                sides.add("long")
+            if enable_short:
+                sides.add("short")
+        if isinstance(name, str) and name and sides:
+            occ.setdefault(name, set()).update(sides)
+    return occ
+
+
+def _bot_scope(bot: dict) -> tuple:
+    dry_run = bool((bot or {}).get("dryRun"))
+    account = "" if dry_run else str((bot or {}).get("exchangeAccountId") or "")
+    return (dry_run, account, str((bot or {}).get("tradingMode") or "futures"))
+
+
+def _validate_pair_direction_unique(data: dict, exclude_bot_id: int | None = None):
+    base = data.get("base") or {}
+    # 对冲模式成对创建：另一腿为对冲组内同币反方向，自然不冲突；
+    # 同组同币同方向属组内复制异常，由下方 hedge_group 豁免跳过（不误报合法流程）。
+    grid = ((data.get("gridConfig") or {}).get("grid") or {})
+    new_group = str(grid.get("hedge_group") or "").strip()
+    new_occ = _pair_side_occupancy(
+        base.get("pair"), bool(base.get("enableLong")), bool(base.get("enableShort"))
+    )
+    if not new_occ:
+        return
+    new_bot = {
+        "dryRun": base.get("dryRun"),
+        "exchangeAccountId": base.get("exchangeAccountId"),
+        "tradingMode": base.get("tradingMode"),
+    }
+    side_cn = {"long": "做多", "short": "做空"}
+    for other in BotManager.list_all():
+        if exclude_bot_id is not None and other.get("id") == exclude_bot_id:
+            continue
+        if other.get("status") == "draft":
+            continue
+        if _bot_scope(other) != _bot_scope(new_bot):
+            continue
+        other_grid = ((other.get("gridConfig") or {}).get("grid") or {})
+        other_group = str(other_grid.get("hedge_group") or "").strip()
+        if new_group and other_group and new_group == other_group:
+            continue
+        other_occ = _pair_side_occupancy(
+            other.get("pair"), bool(other.get("enableLong")), bool(other.get("enableShort"))
+        )
+        for pair, sides in new_occ.items():
+            clash = sides & other_occ.get(pair, set())
+            if clash:
+                side_txt = "/".join(side_cn[s] for s in sorted(clash))
+                raise HTTPException(
+                    409,
+                    f"交易对 {pair} 已有同方向机器人占用：机器人 #{other.get('id')}「{other.get('name')}」"
+                    f"（{other.get('strategyType')}·{side_txt}），同方向不能重复开仓，请更换交易对或方向。",
+                )
+
+
+# =========================================================
 # 路由
 # =========================================================
 
@@ -502,6 +584,7 @@ async def create_bot(payload: BotPayload):
 
     # ★ 调用网格资金校验
     _validate_grid_capital(data)
+    _validate_pair_direction_unique(data)
 
     bot = BotManager.create(data)
     ConfigService.generate_configs(bot["id"], data)
@@ -517,6 +600,7 @@ async def update_bot(bot_id: int, payload: BotPayload):
 
     # ★ 调用网格资金校验
     _validate_grid_capital(data)
+    _validate_pair_direction_unique(data, exclude_bot_id=bot_id)
 
     bot = BotManager.update(bot_id, data)
     if not bot:
@@ -592,6 +676,23 @@ async def start_bot(bot_id: int):
     bot = BotManager.get(bot_id)
     if not bot:
         raise HTTPException(404, "bot not found")
+    # 存量/草稿机器人启动前再兜底校验：防止绕过前端重复开仓（排除自身）
+    is_hedge_leg = bool(((bot.get("gridConfig") or {}).get("grid") or {}).get("hedge_group"))
+    if not is_hedge_leg:
+        _validate_pair_direction_unique(
+            {
+                "base": {
+                    "pair": _pair_names_from_bot(bot),
+                    "enableLong": bot.get("enableLong"),
+                    "enableShort": bot.get("enableShort"),
+                    "dryRun": bot.get("dryRun"),
+                    "exchangeAccountId": bot.get("exchangeAccountId"),
+                    "tradingMode": bot.get("tradingMode"),
+                },
+                "gridConfig": bot.get("gridConfig") or {},
+            },
+            exclude_bot_id=bot_id,
+        )
     if bot.get("status") == "draft":
         BotManager.promote(bot_id)
     return BotManager.start(bot_id)

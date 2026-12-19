@@ -105,7 +105,13 @@
                       style="width: 100%"
                       :loading="pairLoading"
                     >
-                      <el-option v-for="p in pairOptions" :key="p.name" :label="p.name" :value="p.name" />
+                      <el-option
+                        v-for="p in pairOptions"
+                        :key="p.name"
+                        :label="pairOptionLabel(p.name)"
+                        :value="p.name"
+                        :disabled="pairOptionTaken(p.name)"
+                      />
                     </el-select>
 
                     <!-- 多因子模式 -->
@@ -1204,6 +1210,7 @@
     <GridScannerDialog
       v-model="scannerVisible"
       :direction="botBaseInfo.direction"
+      :taken-pairs="takenPairsPlain"
       :initial-long="scannerTargets.long"
       :initial-short="scannerTargets.short"
       :initial-volume-top-n="scannerFilters.volumeTopN"
@@ -1214,6 +1221,7 @@
 
     <HedgeScannerDialog
       v-model="hedgeScannerVisible"
+      :taken-pairs="takenPairsPlain"
       :initial-volume-top-n="scannerFilters.volumeTopN"
       :initial-mcap-top-n="scannerFilters.mcapTopN"
       @confirm="handleHedgeConfirm"
@@ -1259,7 +1267,7 @@ const API = 'http://localhost:9000'
 
 const route = useRoute()
 const router = useRouter()
-const { createBot, updateBot } = useBotStore()
+const { createBot, updateBot, fetchBots, state: botState } = useBotStore()
 const {
   accounts: allExchangeAccounts,
   defaultAccount,
@@ -1916,6 +1924,55 @@ watch(
 
 const pairOptions = ref([])
 const pairLoading = ref(false)
+
+// 同方向占用：已有非草稿机器人占用的 (交易对,方向) 在手动选币中灰化禁选；编辑时排除自身
+const takenPairSides = computed(() => {
+  const map = new Map()
+  const selfId = botId.value ? Number(botId.value) : null
+  for (const b of botState.bots || []) {
+    if (b.status === 'draft') continue
+    if (isEdit.value && selfId != null && Number(b.id) === selfId) continue
+    for (const item of b.pair || []) {
+      const name = typeof item === 'string' ? item : item?.name
+      if (!name) continue
+      const sides = new Set(map.get(name) || [])
+      const dir = typeof item === 'object' ? String(item.direction || '').toUpperCase() : ''
+      if (dir === 'LONG') sides.add('long')
+      else if (dir === 'SHORT') sides.add('short')
+      else {
+        if (b.enableLong) sides.add('long')
+        if (b.enableShort) sides.add('short')
+      }
+      map.set(name, sides)
+    }
+  }
+  return map
+})
+// 模板绑定专用：computed 在模板自动解包，Map 需转普通对象给弹窗 prop
+const takenPairsPlain = computed(() => Object.fromEntries([...takenPairSides.value].map(([k, v]) => [k, [...v]])))
+const currentSides = computed(() => {
+  if (isHedgeMode.value) return ['long', 'short']
+  const d = botBaseInfo.value.direction
+  return d === 'both' ? ['long', 'short'] : [d]
+})
+const isPairTaken = (name) => {
+  const taken = takenPairSides.value.get(name)
+  return !!taken && currentSides.value.some(s => taken.has(s))
+}
+const pairTakenHint = (name) => {
+  const taken = takenPairSides.value.get(name)
+  if (!taken) return ''
+  return currentSides.value.filter(s => taken.has(s)).map(s => s === 'long' ? '做多' : '做空').join('/')
+}
+// 对冲模式需多+空均空闲才可选；普通模式按当前方向判断
+const pairOptionTaken = (name) => {
+  if (isHedgeMode.value) {
+    const taken = takenPairSides.value.get(name)
+    return !!taken && taken.size > 0
+  }
+  return isPairTaken(name)
+}
+const pairOptionLabel = (name) => pairOptionTaken(name) ? `${name}（已有${pairTakenHint(name) || '同方向'}机器人·禁选）` : name
 const liveAvailableBalance = ref(null)
 const liveBalanceLoading = ref(false)
 const capitalMin = computed(() => {
@@ -4236,6 +4293,7 @@ watch(botId, (newId, oldId) => {
 
 onMounted(async () => {
   reloadExchangeAccounts()
+  try { await fetchBots({ force: true }) } catch (e) { /* 占用信息仅用于灰化，后端仍兜底校验 */ }
   if (!isEdit.value && !isCopy.value) {
     const account = exchangeAccounts.value.find(item => item.isDefault)
       || exchangeAccounts.value[0]
