@@ -3,6 +3,7 @@ import json
 import math
 import os
 import queue
+import re
 import subprocess
 import threading
 import time
@@ -194,8 +195,29 @@ def create_job(bot_id: int, kind: str = "backtest") -> BacktestJob:
 
 
 # ★ 进度关键词：更贴近 freqtrade 真实输出
+# freqtrade 主循环不输出进度行，BTProgress 按百分比变化输出
+# "BT_PROGRESS <action> <ratio 0..1>"，据此映射真实进度区间：
+#   dataload 5-25% / convert 25-30% / analyze 30% / backtest 30-95% / 报告 95-100%
+_BT_PROGRESS_RE = re.compile(r"BT_PROGRESS\s+(\w+)\s+([0-9]*\.?[0-9]+)")
+_BT_PROGRESS_RANGES = {
+    "dataload": (5.0, 25.0, "加载历史数据"),
+    "convert": (25.0, 30.0, "转换 K 线数据"),
+    "analyze": (30.0, 30.0, "计算指标中"),
+    "backtest": (30.0, 95.0, "回测计算中"),
+}
+
+
 def _parse_progress_line(line: str) -> Optional[tuple]:
     low = line.lower()
+
+    match = _BT_PROGRESS_RE.search(line)
+    if match:
+        action = match.group(1).lower()
+        spec = _BT_PROGRESS_RANGES.get(action)
+        if spec:
+            start, end, stage = spec
+            ratio = min(1.0, max(0.0, float(match.group(2))))
+            return (stage, start + (end - start) * ratio)
 
     # 加载 config / 启动
     if "using config" in low or "parameter" in low:
@@ -207,11 +229,9 @@ def _parse_progress_line(line: str) -> Optional[tuple]:
     if "downloaded" in low and "candles" in low:
         return ("数据已就绪", 28)
 
-    # 回测主体
-    if "running backtest" in low or "backtesting" in low and "start" in low:
-        return ("回测计算中", 40)
-    if "backtest loop" in low or "processing" in low:
-        return ("回测计算中", 55)
+    # 回测主体（BT_PROGRESS 已覆盖主循环，这里仅兜底指标计算阶段）
+    if "running backtesting" in low or "backtesting" in low and "start" in low:
+        return ("计算指标中", 30)
 
     # 统计
     if "generating report" in low or "backtest result" in low:
@@ -306,7 +326,9 @@ def run_job_async(job: BacktestJob, cmd: list, cwd: str, parse_result_fn):
                 if job.kind != "download":
                     parsed = _parse_progress_line(line)
                     if parsed:
-                        job.stage, job.percent = parsed
+                        job.stage = parsed[0]
+                        # 单调不回退：关键词兜底与 BT_PROGRESS 区间交叉时不倒退
+                        job.percent = max(job.percent, parsed[1])
 
                 job.elapsed = time.time() - job.started_at
                 job.log_tail = "".join(stdout_buf[-30:])
@@ -509,7 +531,8 @@ def run_pipeline_async(job: BacktestJob, pipeline_fn):
                 if job.kind == "backtest":
                     parsed = _parse_progress_line(line)
                     if parsed:
-                        job.stage, job.percent = parsed
+                        job.stage = parsed[0]
+                        job.percent = max(job.percent, parsed[1])
                 if job.status == "cancelled":
                     proc.terminate()
                     break
