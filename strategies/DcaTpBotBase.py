@@ -1056,7 +1056,11 @@ class DcaTpBotBase(IStrategy):
         if _direction_cache["data"] and now - _direction_cache["ts"] < ttl:
             return _direction_cache["data"]
         try:
-            r = requests.get(RISK_API_URL, timeout=2)
+            # 服务间密钥：策略进程无用户登录态，带 X-Service-Token 走双通道鉴权
+            import os as _os
+            _svc = _os.environ.get("DCATP_SERVICE_TOKEN", "")
+            _headers = {"X-Service-Token": _svc} if _svc else {}
+            r = requests.get(RISK_API_URL, headers=_headers, timeout=2)
             if r.status_code == 200:
                 data = r.json()
                 _direction_cache["data"] = data
@@ -1307,9 +1311,13 @@ class DcaTpBotBase(IStrategy):
 
             def async_scan():
                 try:
+                    # 服务间密钥：策略进程无用户登录态，带 X-Service-Token 走双通道鉴权
+                    _svc = os.environ.get('DCATP_SERVICE_TOKEN', '')
+                    _headers = {"X-Service-Token": _svc} if _svc else {}
                     response = requests.post(
                         f"{api_base}/bots/{self._bot_id}/dynamic-whitelist-scan",
                         json=payload,
+                        headers=_headers,
                         timeout=240
                     )
 

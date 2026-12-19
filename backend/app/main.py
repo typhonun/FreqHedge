@@ -10,7 +10,7 @@ from contextlib import asynccontextmanager
 from config.settings import CORS_ORIGINS
 from app.models import user as _user_model  # noqa 确保建表
 from app.api import auth
-from app.api.auth import get_current_user
+from app.api.auth import get_current_user, require_auth_or_service_callback
 from app.api.chart import cache_refresh_loop
 from app.services.risk_service import RiskService
 from app.services.risk_config_service import RiskConfigService
@@ -103,10 +103,9 @@ def root():
     return "ok"
 
 
-# 除 /auth 公开端点与根路径外，全部 router 统一要求有效 JWT。
-# /auth 组内公开/受保护端点已在 auth.py 内用 Depends(get_current_user) 区分，
-# 故此处不给 auth.router 加整体依赖，避免公开端点被误拦。
-_protected = [Depends(get_current_user)]
+# 路由级统一鉴权：策略回调白名单（区间预取/持仓方向/事件上报/动态白名单扫描）
+# 认可服务间密钥，其余接口只认用户 JWT（见 auth.require_auth_or_service_callback）。
+_protected = [Depends(require_auth_or_service_callback)]
 
 # =========================================================
 # Routers —— 保留的

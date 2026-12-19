@@ -1,5 +1,6 @@
 # backend/app/api/bots.py
-from fastapi import APIRouter, HTTPException, Query
+from fastapi import APIRouter, Depends, HTTPException, Query
+from app.api.auth import get_service_or_current_user
 from pydantic import BaseModel
 from typing import Optional
 from concurrent.futures import ThreadPoolExecutor
@@ -861,7 +862,7 @@ def _find_hedge_peer(bot: dict, grid_cfg: dict, side: str):
         return None
     return None
 
-@router.post("/{bot_id}/dynamic-whitelist-scan")
+@router.post("/{bot_id}/dynamic-whitelist-scan", dependencies=[Depends(get_service_or_current_user)])
 async def dynamic_whitelist_scan(bot_id: int, payload: DynamicWhitelistRequest):
     """
     动态白名单扫描严格顺序：

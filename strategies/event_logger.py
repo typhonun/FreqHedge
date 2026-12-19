@@ -1,4 +1,5 @@
 # freqtrade/user_data/strategies/event_logger.py
+import os
 import requests
 from datetime import datetime, timezone
 import threading
@@ -24,7 +25,10 @@ def _event_worker():
             # 发送请求，加上重试机制
             for _ in range(3):
                 try:
-                    requests.post(EVENT_API, json=payload, timeout=3)
+                    # 服务间密钥：策略进程无用户登录态，带 X-Service-Token 走双通道鉴权
+                    _svc = os.environ.get("DCATP_SERVICE_TOKEN", "")
+                    _headers = {"X-Service-Token": _svc} if _svc else {}
+                    requests.post(EVENT_API, json=payload, headers=_headers, timeout=3)
                     break  # 成功则跳出重试
                 except Exception:
                     time.sleep(0.5)  # 失败等 0.5 秒重试

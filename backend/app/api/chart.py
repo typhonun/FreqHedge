@@ -14,6 +14,7 @@ from app.schemas.chart import (
     TradeEventCreate,
     TradeEventOut
 )
+from app.api.auth import get_service_or_current_user
 
 BASE_DIR = Path(__file__).resolve().parents[3]
 router = APIRouter()
@@ -212,7 +213,7 @@ def warmup_cache():
     print("===== K线缓存预热完成 =====\n")
 
 
-@router.post("/event")
+@router.post("/event", dependencies=[Depends(get_service_or_current_user)])
 def create_event(event: TradeEventCreate, db: Session = Depends(get_db)):
     # 用 candle_time 去重
     if event.candle_time:

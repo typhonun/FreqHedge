@@ -21,6 +21,9 @@ PORT_END = int(os.getenv("FREQHEDGE_PORT_END") or 8900)
 # ===== freqtrade RPC 账号 =====
 AUTH_USER = os.getenv("FREQHEDGE_RPC_USER", "freqtrader")
 AUTH_PASSWORD = os.getenv("FREQHEDGE_RPC_PASSWORD", "")  # 留空则启动时随机生成，请通过 .env 固定
+RPC_JWT_SECRET = os.getenv("FREQHEDGE_RPC_JWT_SECRET", "")  # ≥32 字符，留空则启动时随机生成
+RPC_WS_TOKEN = os.getenv("FREQHEDGE_RPC_WS_TOKEN", "")  # ≥32 字符，留空则启动时随机生成
+SERVICE_TOKEN = os.getenv("FREQHEDGE_SERVICE_TOKEN", "")  # ≥32 字符，留空则启动时随机生成
 
 # ===== Auth（必填）=====
 SECRET_KEY = os.getenv("FREQHEDGE_SECRET_KEY", "")  # 必填，至少 32 字符随机串

@@ -1,5 +1,6 @@
 # backend/app/api/scanner.py
-from fastapi import APIRouter, Query, HTTPException
+from fastapi import APIRouter, Depends, Query, HTTPException
+from app.api.auth import get_service_or_current_user
 from pydantic import BaseModel
 from typing import Optional
 from app.services.grid_scanner import GridScanner
@@ -49,7 +50,7 @@ async def scan_hedge_pairs(
     return {"candidates": result}
 
 
-@router.post("/range/bot")
+@router.post("/range/bot", dependencies=[Depends(get_service_or_current_user)])
 async def get_bot_range(req: BotBoundsRequest):
     if req.days not in (7, 30, 90):
         raise HTTPException(400, "days 只支持 7 / 30 / 90")

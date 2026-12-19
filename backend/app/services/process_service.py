@@ -5,7 +5,7 @@ import time
 import shutil
 import importlib.util
 
-from config.settings import FREQTRADE_DIR
+from config.settings import FREQTRADE_DIR, SERVICE_TOKEN
 from app.services.freqtrade_client import FreqtradeClient
 from pathlib import Path
 
@@ -86,6 +86,11 @@ class ProcessService:
             # ★ 从 config 里读策略类名（支持 grid / dca）
             strategy = cls._resolve_strategy(cfg, side)
 
+            # 策略进程回调后端需要服务间密钥：用环境变量注入，不写进 config 文件
+            import os as _os
+            _env = dict(_os.environ)
+            _env["DCATP_SERVICE_TOKEN"] = SERVICE_TOKEN
+
             proc = subprocess.Popen(
                 [
                     *cls._freqtrade_command(), "trade",
@@ -95,6 +100,7 @@ class ProcessService:
                     "--logfile", str(log_path),
                 ],
                 cwd=str(base_dir),
+                env=_env,
                 creationflags=subprocess.CREATE_NEW_PROCESS_GROUP,
             )
             print(f"[ProcessService] started bot={bot_id} side={side} strategy={strategy} pid={proc.pid}")
@@ -155,6 +161,10 @@ class ProcessService:
         # ★ 从 config 里读策略类名（支持 grid / dca）
         strategy = cls._resolve_strategy(cfg, side)
 
+        import os as _os
+        _env = dict(_os.environ)
+        _env["DCATP_SERVICE_TOKEN"] = SERVICE_TOKEN
+
         subprocess.Popen(
             [
                 *cls._freqtrade_command(), "trade",
@@ -164,6 +174,7 @@ class ProcessService:
                 "--logfile", str(log_path),
             ],
             cwd=str(base_dir),
+            env=_env,
             creationflags=subprocess.CREATE_NEW_PROCESS_GROUP,
         )
         print(f"[ProcessService] restarted bot={bot_id} side={side} strategy={strategy}")

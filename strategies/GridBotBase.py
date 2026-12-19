@@ -798,7 +798,10 @@ class GridBotBase(DcaTpBotBase):
 
             def _fetch():
                 try:
-                    r = requests.post(f"{api_base}/api/scanner/range/bot", json=payload, timeout=60)
+                    # 服务间密钥：策略进程无用户登录态，带 X-Service-Token 走双通道鉴权
+                    _svc = os.environ.get('DCATP_SERVICE_TOKEN', '')
+                    _headers = {"X-Service-Token": _svc} if _svc else {}
+                    r = requests.post(f"{api_base}/api/scanner/range/bot", json=payload, headers=_headers, timeout=60)
                     logger.info(f"{GRID_TAG} 网格区间预取完成 | status={r.status_code}")
                 except Exception as e:
                     logger.warning(f"{GRID_TAG} 网格区间预取失败: {e}")

@@ -81,8 +81,8 @@
         "listen_port": 0,
         "verbosity": "error",
         "enable_openapi": true,
-        "jwt_secret_key": "REPLACE_WITH_RANDOM_SECRET",
-        "ws_token": "REPLACE_WITH_RANDOM_SECRET",
+        "jwt_secret_key": "REPLACE_WITH_RANDOM_SECRET_AT_LEAST_32_CHARS",
+        "ws_token": "REPLACE_WITH_RANDOM_SECRET_AT_LEAST_32_CHARS",
         "CORS_origins": ["*"],
         "username": "freqtrader",
         "password": "REPLACE_WITH_RANDOM_PASSWORD"

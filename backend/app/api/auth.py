@@ -8,7 +8,7 @@ from fastapi.security import HTTPBearer, HTTPAuthorizationCredentials
 from pydantic import BaseModel, EmailStr, Field
 from sqlalchemy.orm import Session
 from config.settings import (
-    DEV_MODE, FRONTEND_URL, MAIL_ENABLED,
+    DEV_MODE, FRONTEND_URL, MAIL_ENABLED, SERVICE_TOKEN,
     LOGIN_RATE_LIMIT_MAX_FAILS, LOGIN_RATE_LIMIT_WINDOW_SECONDS,
 )
 from app.db import get_db
@@ -113,6 +113,50 @@ def get_current_user(
             headers={"WWW-Authenticate": "Bearer"},
         )
     return user
+
+
+def get_service_or_current_user(
+    request: Request,
+    creds: HTTPAuthorizationCredentials = Depends(security),
+    db: Session = Depends(get_db),
+):
+    """策略进程回调与用户请求共用依赖（二选一通过即放行）。
+
+    - 带 X-Service-Token 且与 SERVICE_TOKEN 常量时间比较相等 → 放行（返回 "service"）；
+    - 否则回退到 JWT 用户校验（get_current_user 逻辑）。
+    仅挂在策略反向调用的白名单端点上，其余接口仍只认 JWT。
+    """
+    svc = request.headers.get("X-Service-Token", "")
+    if svc and secrets.compare_digest(svc, SERVICE_TOKEN):
+        return "service"
+    return get_current_user(creds=creds, db=db)
+
+
+# 策略进程反向调用的回调白名单（method, 路径模式正则）。
+# 路由级依赖聚合判断：名单内路径认可服务密钥，其余仍只认 JWT，
+# 避免“服务密钥可调用所有接口”或“路由级 JWT 先行拦截导致密钥永远走不到”的问题。
+import re as _re
+
+_SERVICE_CALLBACK_PATTERNS = [
+    ("POST", _re.compile(r"^/api/scanner/range/bot$")),
+    ("GET", _re.compile(r"^/api/risk/direction$")),
+    ("POST", _re.compile(r"^/chart/event$")),
+    ("POST", _re.compile(r"^/bots/\d+/dynamic-whitelist-scan$")),
+]
+
+
+def require_auth_or_service_callback(
+    request: Request,
+    creds: HTTPAuthorizationCredentials = Depends(security),
+    db: Session = Depends(get_db),
+):
+    """路由级统一鉴权：回调白名单走服务密钥/JWT 双通道，其余接口只认 JWT。"""
+    svc = request.headers.get("X-Service-Token", "")
+    if svc and secrets.compare_digest(svc, SERVICE_TOKEN):
+        for method, pattern in _SERVICE_CALLBACK_PATTERNS:
+            if request.method == method and pattern.match(request.url.path):
+                return "service"
+    return get_current_user(creds=creds, db=db)
 
 
 # ================= 路由 =================

@@ -57,6 +57,17 @@ if len(RPC_JWT_SECRET) < 32:
 if len(RPC_WS_TOKEN) < 32:
     raise RuntimeError("FREQHEDGE_RPC_WS_TOKEN 长度不足 32 字符，freqtrade 将拒绝启动")
 
+# 服务间密钥：本机 freqtrade 策略进程反向调用后端（区间预取/方向状态/动态白名单扫描/事件上报）
+# 时携带 X-Service-Token。策略进程没有用户登录态，用此密钥与 JWT 并存鉴权，
+# 仅对白名单端点生效。优先环境变量，未设则启动时随机生成（重启后须重新生成实例配置）。
+_SERVICE_TOKEN_ENV = os.getenv("FREQHEDGE_SERVICE_TOKEN", "").strip()
+SERVICE_TOKEN = _SERVICE_TOKEN_ENV or secrets.token_urlsafe(48)
+if len(SERVICE_TOKEN) < 32:
+    raise RuntimeError("FREQHEDGE_SERVICE_TOKEN 长度不足 32 字符")
+if not _SERVICE_TOKEN_ENV:
+    print("[warn] 未设置 FREQHEDGE_SERVICE_TOKEN：策略回调密钥为本次启动随机生成，"
+          "后端重启后须重新生成实例配置才能继续回调（生产环境请在 backend/.env 固定）")
+
 DATA_DIR = Path(os.getenv("FREQHEDGE_DATA_DIR") or (BASE_DIR / "backend" / "data"))
 DATA_DIR.mkdir(parents=True, exist_ok=True)
 DCATP_DB = DATA_DIR / "dcatp.db"
