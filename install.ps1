@@ -26,14 +26,22 @@ if (Test-Path $ftDir) {
 }
 
 # 2) 应用补丁（已应用过则跳过：先 --reverse --check 探测）
+#    注意：探测命令在“未应用”时必然以非 0 退出并向 stderr 写报错，
+#    这是预期流程而非脚本错误。必须用 cmd.exe 或把 stderr 同时重定向到 stdout，
+#    否则 PowerShell 的 $ErrorActionPreference=Stop 会把原生命令的 stderr 当终止错误抛出、
+#    在探测阶段就把脚本打断（表现为 error: patch failed ... interface.py）。
 $patch = (Resolve-Path .\patches\freqtrade-core.patch).Path
 Write-Host "[2/4] 应用 FreqHedge 补丁 ..."
-$rev = & git -C $ftDir apply --reverse --check $patch 2>$null
-if ($LASTEXITCODE -eq 0) {
+$probeOut = & cmd /c git -C $ftDir apply --reverse --check $patch 2>nul
+$probeCode = $LASTEXITCODE
+if ($probeCode -eq 0) {
     Write-Host "  补丁已应用，跳过。"
 } else {
+    # 未应用：先正向 --check，通过后再真正 apply；任一步失败都给出明确可操作提示
     git -C $ftDir apply --check $patch
-    if ($LASTEXITCODE -ne 0) { throw "补丁 --check 失败：freqtrade-src 不是干净的 $version 基线，请删除该目录后重跑。" }
+    if ($LASTEXITCODE -ne 0) {
+        throw "补丁 --check 失败：freqtrade-src 不是干净的 $version 基线，请删除该目录后重跑。"
+    }
     git -C $ftDir apply $patch
     Write-Host "  补丁应用成功。"
 }
