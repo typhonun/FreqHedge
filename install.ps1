@@ -56,7 +56,14 @@ if (Test-Path $ftDir) {
 # 2) 应用补丁（已应用过则跳过：先 --reverse --check 探测）
 #    探测在“未应用”时必然非 0 退出，这是预期分支而非错误：
 #    只看 $LASTEXITCODE；不要用 2>nul（PowerShell 的 Out-File 不支持 NUL 设备，会抛 OpenError）。
-$patch = (Resolve-Path .\patches\freqtrade-core.patch).Path
+#    注意：浅克隆 + git pull 后，补丁文件在本机可能已被 core.autocrlf 转成 CRLF，
+#    而上游源码是 LF，CRLF 补丁的上下文必然对不上而 apply 失败。
+#    因此先把补丁规范化为 LF-only 的临时文件再应用，不修改仓库内的原文件。
+$patchSrc = (Resolve-Path .\patches\freqtrade-core.patch).Path
+$patch = Join-Path $env:TEMP ("freqhedge-" + [guid]::NewGuid().ToString("N").Substring(0,8) + ".patch")
+$patchBytes = [System.IO.File]::ReadAllBytes($patchSrc)
+$patchText = [System.Text.Encoding]::UTF8.GetString($patchBytes).Replace("`r`n", "`n").Replace("`r", "`n")
+[System.IO.File]::WriteAllBytes($patch, [System.Text.Encoding]::UTF8.GetBytes($patchText))
 Write-Host "[2/4] 应用 FreqHedge 补丁 ..."
 $probeCode = Invoke-GitQuiet @("-C",$ftDir,"apply","--reverse","--check",$patch)
 if ($probeCode -eq 0) {
@@ -65,12 +72,13 @@ if ($probeCode -eq 0) {
     # 未应用：先正向 --check，通过后再真正 apply
     $checkCode = Invoke-GitQuiet @("-C",$ftDir,"apply","--check",$patch)
     if ($checkCode -ne 0) {
-        throw "补丁 --check 失败：freqtrade-src 不是干净的 $version 基线，请删除该目录后重跑。"
+        throw "补丁 --check 失败：freqtrade-src 不是干净的 $version 基线（或补丁上下文不匹配），请删除该目录后重跑；仍失败请把这一步的 git 输出贴出协助定位。"
     }
     $applyRc = Invoke-GitNormal @("-C",$ftDir,"apply",$patch)
     if ($applyRc -ne 0) { throw "补丁应用失败（退出码 $applyRc）。" }
     Write-Host "  补丁应用成功。"
 }
+Remove-Item -Force $patch -ErrorAction SilentlyContinue
 
 # 3) 虚拟环境 + 依赖
 Write-Host "[3/4] 创建 venv 并安装依赖 ..."
