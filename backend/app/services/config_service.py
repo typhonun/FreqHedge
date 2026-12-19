@@ -1,5 +1,6 @@
 # backend/app/services/config_service.py
 import json
+import os
 from pathlib import Path
 from typing import Optional
 
@@ -9,6 +10,7 @@ from config.settings import (
     AUTH_PASSWORD,
 )
 from app.core.defaults import BOT_DEFAULTS, normalize_grid_trend_filter
+from app.core.crypto import decrypt_account
 from app.core.strategy_registry import get_strategy, strategy_class
 
 FREQTRADE_ROOT = Path(FREQTRADE_DIR)
@@ -22,6 +24,14 @@ BASE_SHORT = BASE_TEMPLATE
 class ConfigService:
 
     # ================== 多实例配置生成 ==================
+    @staticmethod
+    def _restrict_file_permissions(path: Path):
+        """实例 config 含明文 exchange secret：尽力设为仅当前用户可读写（Windows 上为 best-effort）。"""
+        try:
+            os.chmod(path, 0o600)
+        except Exception:
+            pass
+
     @staticmethod
     def generate_configs(bot_id: int, payload: dict):
         bot_dir = BOTS_DIR / str(bot_id)
@@ -58,6 +68,7 @@ class ConfigService:
                 json.dumps(cfg, indent=4, ensure_ascii=True),
                 encoding="utf-8",
             )
+            ConfigService._restrict_file_permissions(long_path)
 
         if enable_short:
             sp = (
@@ -77,6 +88,7 @@ class ConfigService:
                 json.dumps(cfg, indent=4, ensure_ascii=True),
                 encoding="utf-8",
             )
+            ConfigService._restrict_file_permissions(short_path)
 
         # ---------- 2. 删多余的 ----------
         if not enable_long and long_path.exists():
@@ -268,7 +280,17 @@ class ConfigService:
             pairs = ["BTC/USDT" if trading_mode == "spot" else "BTC/USDT:USDT"]
         cfg["exchange"]["pair_whitelist"] = pairs
 
-        acct = base.get("exchangeAccount") or {}
+        # exchangeAccount 可能来自 DB 读取（已解密）或前端直传（明文/脱敏值）。
+        # 若为脱敏占位 "***"，说明前端未回填密钥，改用库中记录解密后注入全新配置。
+        acct = decrypt_account(base.get("exchangeAccount") or {})
+        if (acct.get("apiSecret") in (None, "", "***")) and bot_id:
+            try:
+                from app.services.bot_manager import BotManager as _BM
+                stored = (_BM.get(bot_id) or {}).get("exchangeAccountJson") or {}
+                if stored.get("apiSecret") and stored.get("apiSecret") != "***":
+                    acct = decrypt_account(stored)
+            except Exception as e:
+                print(f"[config] 读取库中交易所账户失败 bot={bot_id}: {e}")
         if acct.get("exchange"):
             cfg["exchange"]["name"] = acct["exchange"]
             cfg["exchange"]["key"] = acct.get("apiKey", "") or ""

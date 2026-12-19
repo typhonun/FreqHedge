@@ -32,6 +32,7 @@ from app.services.backtest_job import (
     run_pipeline_async,
 )
 from app.services.bot_manager import BotManager
+from app.core.crypto import decrypt_secret
 from app.core.strategy_registry import strategy_class
 from app.core.strategy_registry import get_strategy
 from app.core.defaults import trend_filter_master_enabled
@@ -4368,9 +4369,10 @@ async def run_backtest(bot_id: int, req: BacktestRequest):
     side = _resolve_backtest_side(bot, req.side)
     _require_historic_market_cap_support(bot, side)
 
+    # 仅记录 exchange 相关字段名（不含值），排查配置来源时用，不回吐任何密钥
     print(f"[debug] bot keys = {list(bot.keys())}")
     print(
-        f"[debug] exchange-related = { {k: bot[k] for k in bot if 'xchange' in k or 'api' in k.lower() or 'key' in k.lower() or 'secret' in k.lower()} }")
+        f"[debug] exchange-related fields = {sorted(k for k in bot if 'xchange' in k or 'api' in k.lower())}")
 
     config_path = _prepare_backtest_config(
         bot,
@@ -5264,8 +5266,8 @@ def _get_exchange_account(bot: dict) -> dict:
     return {
         "exchange": acct.get("exchange") or "binance",
         "apiKey": acct.get("apiKey") or "",
-        "apiSecret": acct.get("apiSecret") or "",
-        "passphrase": acct.get("passphrase") or "",
+        "apiSecret": decrypt_secret(acct.get("apiSecret") or ""),
+        "passphrase": decrypt_secret(acct.get("passphrase") or ""),
     }
 
 
@@ -5934,9 +5936,10 @@ async def start_backtest(bot_id: int, req: BacktestRequest):
     side = _resolve_backtest_side(bot, req.side)
     _require_historic_market_cap_support(bot, side)
 
+    # 仅记录 exchange 相关字段名（不含值），排查配置来源时用，不回吐任何密钥
     print(f"[debug] bot keys = {list(bot.keys())}")
     print(
-        f"[debug] exchange-related = { {k: bot[k] for k in bot if 'xchange' in k or 'api' in k.lower() or 'key' in k.lower() or 'secret' in k.lower()} }")
+        f"[debug] exchange-related fields = {sorted(k for k in bot if 'xchange' in k or 'api' in k.lower())}")
 
     enable_long = bool(bot.get("enableLong", True))
     enable_short = bool(bot.get("enableShort", False))

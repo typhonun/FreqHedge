@@ -2,6 +2,7 @@
 from fastapi import APIRouter, Query, Body, HTTPException
 from pydantic import BaseModel
 import ccxt
+from app.core.crypto import encrypt_account, decrypt_account
 from app.services.exchange_service import ExchangeService
 from app.services.bot_manager import BotManager
 from app.services.config_service import ConfigService
@@ -166,13 +167,16 @@ def sync_to_bots(
         if bot.get("exchangeAccountId") != accountId:
             continue
 
-        # 1. 更新 bot 记录里的 exchangeAccountJson
-        old_json = bot.get("exchangeAccountJson") or {}
+        # 1. 更新 bot 记录里的 exchangeAccountJson（明文经 BotManager.update 落库时加密）
+        # 注意：传入的 account 若为前端回显的脱敏值（apiSecret="***"），视为不变，沿用库中原值
+        old_json = decrypt_account(bot.get("exchangeAccountJson") or {})
+        incoming_secret = (account.get("apiSecret") or "").strip()
+        incoming_passphrase = (account.get("passphrase") or "").strip()
         new_json = {
             "exchange": account["exchange"],
             "apiKey": account["apiKey"],
-            "apiSecret": account["apiSecret"],
-            "passphrase": account.get("passphrase", ""),
+            "apiSecret": incoming_secret if incoming_secret and incoming_secret != "***" else (old_json.get("apiSecret") or ""),
+            "passphrase": incoming_passphrase if incoming_passphrase and incoming_passphrase != "***" else (old_json.get("passphrase") or ""),
         }
 
         payload = {

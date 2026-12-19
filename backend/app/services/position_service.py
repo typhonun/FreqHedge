@@ -14,6 +14,7 @@ from app.core import runtime
 from concurrent.futures import ThreadPoolExecutor
 from datetime import datetime, timezone
 from app.services.bot_manager import BotManager
+from app.core.crypto import decrypt_account
 import threading  # ★ 新增：用于并发锁
 
 from app.services.bot_runtime import (
@@ -1407,7 +1408,8 @@ class PositionService:
             bots = [bot for bot in bots if bot.get("id") == bot_id]
         accounts = {}
         for bot in bots:
-            account = bot.get("exchangeAccountJson") or {}
+            # BotManager.get 已解密，此处再兜底解密（覆盖绕过 _normalize 的调用方）
+            account = decrypt_account(bot.get("exchangeAccountJson") or {})
             if (
                 account.get("exchange")
                 and (account_id is None or str(bot.get("exchangeAccountId") or "") == str(account_id))

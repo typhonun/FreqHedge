@@ -6,6 +6,7 @@ from pathlib import Path
 import threading
 import socket
 from config.settings import DCATP_DB
+from app.core.crypto import encrypt_account, decrypt_account, mask_account
 from app.services.freqtrade_client import FreqtradeClient
 from app.services.config_service import ConfigService
 from app.core.defaults import BOT_DEFAULTS, RISK_DEFAULTS, GRID_DEFAULTS
@@ -281,6 +282,17 @@ def _split_payload_config(payload: dict, strategy_type: str):
 class BotManager:
 
     @staticmethod
+    def mask_bot_account(bot: dict) -> dict:
+        """返回脱敏副本（bot 记录 shallow copy）：exchangeAccountJson 中
+        apiSecret/passphrase 置 "***"、apiKey 仅保留后 4 位。
+        所有对外接口返回 bot 前必须过此函数，禁止回吐明文密钥。"""
+        out = dict(bot)
+        acct = out.get("exchangeAccountJson")
+        if isinstance(acct, dict):
+            out["exchangeAccountJson"] = mask_account(acct)
+        return out
+
+    @staticmethod
     def _normalize(row: dict) -> dict:
         bot = dict(row)
         bot["port"] = int(bot.get("port") or 0) or None
@@ -289,7 +301,11 @@ class BotManager:
         bot["dryRun"] = bool(bot.get("dryRun", 1))
         
         bot["maxOpenTrades"] = int(bot.get("maxOpenTrades") or BOT_DEFAULTS["maxOpenTrades"])
-        bot["exchangeAccountJson"] = _parse_json_field(bot.get("exchangeAccountJson"))
+        # exchangeAccountJson 落库时 apiSecret/passphrase 已加密；
+        # 内部读取（生成配置、查余额）需要明文，在此统一解密。
+        # 对外接口请用 mask_bot_account() 脱敏后再返回。
+        _acct = _parse_json_field(bot.get("exchangeAccountJson"))
+        bot["exchangeAccountJson"] = decrypt_account(_acct) if isinstance(_acct, dict) else _acct
         trading_mode = str(bot.get("tradingMode") or BOT_DEFAULTS["tradingMode"]).lower()
         if trading_mode in ("future", "contract", "swap"):
             trading_mode = "futures"
@@ -418,7 +434,7 @@ class BotManager:
                     extra_config_json,          # ★ 新增
                     strategy_type,
                     base.get("exchangeAccountId"),
-                    json.dumps(base.get("exchangeAccount") or {}),
+                    json.dumps(encrypt_account(base.get("exchangeAccount") or {})),
 
                     base.get("tradingMode", BOT_DEFAULTS["tradingMode"]),
                     base.get("marginMode", BOT_DEFAULTS["marginMode"]),
@@ -498,7 +514,7 @@ class BotManager:
                     extra_config_json,          # ★ 新增
                     strategy_type,
                     base.get("exchangeAccountId"),
-                    json.dumps(base.get("exchangeAccount") or {}),
+                    json.dumps(encrypt_account(base.get("exchangeAccount") or {})),
                     base.get("tradingMode", BOT_DEFAULTS["tradingMode"]),
                     base.get("marginMode", BOT_DEFAULTS["marginMode"]),
                     int(base.get("hedgeMode", False)),

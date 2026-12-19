@@ -180,6 +180,8 @@ class BotPayload(BaseModel):
 # ★ 给单个 bot 补上收益字段（累计 / 多头 / 空头）
 # =========================================================
 def _attach_profit(bot: dict) -> dict:
+    # 对外返回前先脱敏：apiSecret/passphrase 绝不下发（见 core/crypto.mask_account）
+    bot = BotManager.mask_bot_account(bot)
     bot_id = bot.get("id")
     try:
         summary = PositionService.get_total_profit_summary(bot_id=bot_id)
