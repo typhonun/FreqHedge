@@ -1,11 +1,16 @@
 # backend/app/api/auth.py
 import secrets
+import time
+from collections import defaultdict
 from datetime import datetime
-from fastapi import APIRouter, Depends, HTTPException, status
+from fastapi import APIRouter, Depends, HTTPException, Request, status
 from fastapi.security import HTTPBearer, HTTPAuthorizationCredentials
 from pydantic import BaseModel, EmailStr, Field
 from sqlalchemy.orm import Session
-from config.settings import DEV_MODE, FRONTEND_URL, MAIL_ENABLED
+from config.settings import (
+    DEV_MODE, FRONTEND_URL, MAIL_ENABLED,
+    LOGIN_RATE_LIMIT_MAX_FAILS, LOGIN_RATE_LIMIT_WINDOW_SECONDS,
+)
 from app.db import get_db
 from app.services.auth_service import AuthService
 from app.services.mail_service import MailService
@@ -13,6 +18,29 @@ from typing import Optional
 
 router = APIRouter()
 security = HTTPBearer(auto_error=False)
+
+# 登录失败计数：key = (ip, email)，value = [失败次数, 窗口起始时间戳]
+# 纯内存实现，进程重启清零；窗口外自动重置
+_login_fails: dict = defaultdict(lambda: [0, 0.0])
+
+
+def _check_login_rate_limit(ip: str, email: str) -> None:
+    count, window_start = _login_fails[(ip, email.lower())]
+    if count >= LOGIN_RATE_LIMIT_MAX_FAILS and (time.time() - window_start) < LOGIN_RATE_LIMIT_WINDOW_SECONDS:
+        raise HTTPException(429, "登录失败次数过多，请稍后再试")
+
+
+def _record_login_failure(ip: str, email: str) -> None:
+    now = time.time()
+    entry = _login_fails[(ip, email.lower())]
+    if now - entry[1] >= LOGIN_RATE_LIMIT_WINDOW_SECONDS:
+        entry[0] = 0
+        entry[1] = now
+    entry[0] += 1
+
+
+def _clear_login_failures(ip: str, email: str) -> None:
+    _login_fails.pop((ip, email.lower()), None)
 
 
 # ================= Schemas =================
@@ -59,13 +87,31 @@ def get_current_user(
     db: Session = Depends(get_db),
 ):
     if not creds:
-        raise HTTPException(status.HTTP_401_UNAUTHORIZED, "Not authenticated")
+        raise HTTPException(
+            status.HTTP_401_UNAUTHORIZED, "Not authenticated",
+            headers={"WWW-Authenticate": "Bearer"},
+        )
+    # decode_token 内部已校验签名与 exp（SECRET_KEY 来自环境变量）：
+    # 签名错误 / 已过期一律返回 None，此处统一归并为 401
     payload = AuthService.decode_token(creds.credentials)
-    if not payload:
-        raise HTTPException(status.HTTP_401_UNAUTHORIZED, "Invalid token")
-    user = AuthService.get_by_id(db, int(payload["sub"]))
+    if not payload or "sub" not in payload:
+        raise HTTPException(
+            status.HTTP_401_UNAUTHORIZED, "Invalid or expired token",
+            headers={"WWW-Authenticate": "Bearer"},
+        )
+    try:
+        uid = int(payload["sub"])
+    except (TypeError, ValueError):
+        raise HTTPException(
+            status.HTTP_401_UNAUTHORIZED, "Invalid token",
+            headers={"WWW-Authenticate": "Bearer"},
+        )
+    user = AuthService.get_by_id(db, uid)
     if not user or not user.is_active:
-        raise HTTPException(status.HTTP_401_UNAUTHORIZED, "User not found")
+        raise HTTPException(
+            status.HTTP_401_UNAUTHORIZED, "User not found",
+            headers={"WWW-Authenticate": "Bearer"},
+        )
     return user
 
 
@@ -98,13 +144,18 @@ async def register(body: RegisterIn, db: Session = Depends(get_db)):
 
 
 @router.post("/login")
-def login(body: LoginIn, db: Session = Depends(get_db)):
+def login(body: LoginIn, request: Request, db: Session = Depends(get_db)):
+    ip = request.client.host if request.client else "unknown"
+    _check_login_rate_limit(ip, body.email)
+
     user = AuthService.get_by_email(db, body.email)
     if not user or not AuthService.verify_password(body.password, user.password_hash):
+        _record_login_failure(ip, body.email)
         raise HTTPException(401, "邮箱或密码错误")
     if not user.is_active:
         raise HTTPException(403, "账号已被禁用")
 
+    _clear_login_failures(ip, body.email)
     user.last_login = datetime.utcnow()
     db.commit()
 

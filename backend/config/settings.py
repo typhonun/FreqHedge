@@ -102,3 +102,11 @@ MAIL_ENABLED = bool(SMTP_HOST and SMTP_USER and SMTP_PASSWORD and SMTP_FROM)
 # 演示/开发模式：True 时不真发邮件、重置链接直接回显（仅本地开发使用）
 # 默认 False；未启用 SMTP 时在 auth 层同样按此模式处理，仅用于本地调试
 DEV_MODE = _env_bool("FREQHEDGE_DEMO_MODE", False)
+
+# ===== CORS 白名单（逗号分隔多个 Origin；默认保留本地开发值）=====
+_raw_cors = os.getenv("FREQHEDGE_CORS_ORIGINS", "http://localhost:5173,http://127.0.0.1:5173")
+CORS_ORIGINS = [o.strip() for o in _raw_cors.split(",") if o.strip()]
+
+# ===== 登录失败限速（内存计数，按 IP+邮箱；进程重启后清零）=====
+LOGIN_RATE_LIMIT_MAX_FAILS = _env_int("FREQHEDGE_LOGIN_RATE_LIMIT_MAX_FAILS", 5)
+LOGIN_RATE_LIMIT_WINDOW_SECONDS = _env_int("FREQHEDGE_LOGIN_RATE_LIMIT_WINDOW_SECONDS", 300)

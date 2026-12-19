@@ -1,30 +1,9 @@
 // src/stores/authStore.js
 import { defineStore } from 'pinia'
-import axios from 'axios'
+import { TOKEN_KEY } from '@/api/http'
+import { authApi } from '@/api/http-auth'
 
-const API = 'http://localhost:9000'
-const TOKEN_KEY = 'dcatp_token'
-
-const api = axios.create({ baseURL: API })
-
-// 请求拦截：自动带 token
-api.interceptors.request.use((config) => {
-  const token = localStorage.getItem(TOKEN_KEY)
-  if (token) config.headers.Authorization = `Bearer ${token}`
-  return config
-})
-
-// 响应拦截：401 跳登录
-api.interceptors.response.use(
-  (res) => res,
-  (err) => {
-    if (err.response?.status === 401) {
-      localStorage.removeItem(TOKEN_KEY)
-      if (location.pathname !== '/login') location.href = '/login'
-    }
-    return Promise.reject(err)
-  }
-)
+const api = authApi
 
 export const useAuthStore = defineStore('auth', {
   state: () => ({
@@ -90,4 +69,4 @@ export const useAuthStore = defineStore('auth', {
   },
 })
 
-export { api as authApi }
+export { authApi }

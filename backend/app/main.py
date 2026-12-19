@@ -1,14 +1,16 @@
 # app/main.py
 
-from fastapi import FastAPI
+from fastapi import Depends, FastAPI
 from fastapi.middleware.cors import CORSMiddleware
 
 from threading import Thread
 import threading
 
 from contextlib import asynccontextmanager
+from config.settings import CORS_ORIGINS
 from app.models import user as _user_model  # noqa 确保建表
 from app.api import auth
+from app.api.auth import get_current_user
 from app.api.chart import cache_refresh_loop
 from app.services.risk_service import RiskService
 from app.services.risk_config_service import RiskConfigService
@@ -80,10 +82,7 @@ app = FastAPI(lifespan=lifespan)
 
 app.add_middleware(
     CORSMiddleware,
-    allow_origins=[
-        "http://localhost:5173",
-        "http://127.0.0.1:5173",
-    ],
+    allow_origins=CORS_ORIGINS,
     allow_credentials=True,
     allow_methods=["*"],
     allow_headers=["*"],
@@ -93,20 +92,26 @@ app.add_middleware(
 
 @app.get("/")
 def root():
+    # 健康检查豁免鉴权：仅返回 ok，不暴露任何信息
     return "ok"
 
+
+# 除 /auth 公开端点与根路径外，全部 router 统一要求有效 JWT。
+# /auth 组内公开/受保护端点已在 auth.py 内用 Depends(get_current_user) 区分，
+# 故此处不给 auth.router 加整体依赖，避免公开端点被误拦。
+_protected = [Depends(get_current_user)]
 
 # =========================================================
 # Routers —— 保留的
 # =========================================================
 
-app.include_router(position_router, prefix="/position", tags=["position"])
-app.include_router(chart_router,    prefix="/chart", tags=["chart"])
-app.include_router(bots.router,     prefix="/bots", tags=["bots"])
-app.include_router(backtest.router, prefix="/bots", tags=["backtest"])
-app.include_router(risk_router,     prefix="/api/risk", tags=["risk"])
-app.include_router(logs.router,     prefix="/logs", tags=["logs"])
-app.include_router(exchange.router, prefix="/exchange", tags=["exchange"])
+app.include_router(position_router, prefix="/position", tags=["position"], dependencies=_protected)
+app.include_router(chart_router,    prefix="/chart", tags=["chart"], dependencies=_protected)
+app.include_router(bots.router,     prefix="/bots", tags=["bots"], dependencies=_protected)
+app.include_router(backtest.router, prefix="/bots", tags=["backtest"], dependencies=_protected)
+app.include_router(risk_router,     prefix="/api/risk", tags=["risk"], dependencies=_protected)
+app.include_router(logs.router,     prefix="/logs", tags=["logs"], dependencies=_protected)
+app.include_router(exchange.router, prefix="/exchange", tags=["exchange"], dependencies=_protected)
 app.include_router(auth.router,     prefix="/auth", tags=["auth"])
-app.include_router(scanner.router,  prefix="/api/scanner", tags=["scanner"])
-app.include_router(combo.router,    prefix="/combo", tags=["combo"])
+app.include_router(scanner.router,  prefix="/api/scanner", tags=["scanner"], dependencies=_protected)
+app.include_router(combo.router,    prefix="/combo", tags=["combo"], dependencies=_protected)

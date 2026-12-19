@@ -7,6 +7,7 @@ import "element-plus/dist/index.css"
 import App from "./App.vue"
 import router from "./router"
 import { useAuthStore } from '@/stores/authStore'
+import '@/api/http' // 全局拦截器：所有 axios 请求自动带 token，401 跳登录
 
 import { use } from "echarts/core"
 import { CanvasRenderer } from "echarts/renderers"

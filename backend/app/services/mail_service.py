@@ -5,13 +5,15 @@ from config.settings import (
     SMTP_FROM, SMTP_FROM_NAME, FRONTEND_URL, MAIL_ENABLED,
 )
 
+# SMTP 未配置时用占位值构造配置（发送时 _send 会提前短路，不会真的发信），
+# 避免 pydantic EmailStr 校验在 import 阶段失败导致服务无法启动
 conf = ConnectionConfig(
-    MAIL_USERNAME=SMTP_USER,
-    MAIL_PASSWORD=SMTP_PASSWORD,
-    MAIL_FROM=SMTP_FROM,
+    MAIL_USERNAME=SMTP_USER or "noreply@example.com",
+    MAIL_PASSWORD=SMTP_PASSWORD or "unused",
+    MAIL_FROM=SMTP_FROM or "noreply@example.com",
     MAIL_FROM_NAME=SMTP_FROM_NAME,
     MAIL_PORT=SMTP_PORT,
-    MAIL_SERVER=SMTP_HOST,
+    MAIL_SERVER=SMTP_HOST or "localhost",
     MAIL_STARTTLS=False,
     MAIL_SSL_TLS=True,
     USE_CREDENTIALS=True,
