@@ -267,27 +267,23 @@ Install the following software:
 FreqHedge runs on a locally patched Freqtrade (hedge-mode position limits, backtest logging/progress, config encoding fixes). The upstream source is **not** vendored in this repo — clone it separately, check out the pinned version, apply `patches/`, then install editable:
 
 ```powershell
-git clone https://github.com/typhonun/FreqHedge
+git clone --depth 1 https://github.com/typhonun/FreqHedge
 cd FreqHedge
 
-# 1) Fetch upstream freqtrade at the pinned version (see freqtrade_version.txt)
-git clone https://github.com/freqtrade/freqtrade.git freqtrade-src
-git -C freqtrade-src checkout 2026.5.1
-New-Item -ItemType Junction -Path freqtrade -Target (Resolve-Path .\freqtrade-src)
+# One-command install: shallow-clone upstream freqtrade -> apply patches -> venv + deps -> backend/.env
+powershell -ExecutionPolicy Bypass -File .\install.ps1
 
-# 2) Apply FreqHedge patches (idempotent check first: --check, then apply)
-git -C freqtrade apply --check ..\patches\freqtrade-core.patch
-git -C freqtrade apply ..\patches\freqtrade-core.patch
-
-py -3.12 -m venv venv
-venv\Scripts\activate
-python -m pip install --upgrade pip
-python -m pip install -r freqtrade\requirements.txt
-python -m pip install -e .\freqtrade
-
-cd frontend
-pnpm install
+# Then fill at least these two values in the generated backend/.env (the script prints this too):
+#   FREQHEDGE_SECRET_KEY=<random string, at least 32 chars>
+#   FREQHEDGE_FREQTRADE_DIR=<absolute path to .\freqtrade-src>
+notepad backend\.env
 ```
+
+> **Notes**
+> - `install.ps1` handles every failure-prone step: the pinned upstream version `2026.5.1` (see `freqtrade_version.txt`), already-applied-patch detection, venv + editable install, and frontend `pnpm install`. Re-running is safe (existing pieces are skipped).
+> - Do NOT create a junction/symlink named `freqtrade` in this repo — that directory already exists (it holds the tracked `requirements.txt`) and the shortcut fails with “DirectoryNotEmpty”. Point the backend at the separate `freqtrade-src` checkout via `FREQHEDGE_FREQTRADE_DIR` (must be an **absolute** path).
+> - A full `git clone` of this repo is ~170 MiB because its git history still contains the pre-de-vendoring snapshots; `--depth 1` above avoids downloading that history. A full freqtrade clone is ~800 MiB; the script uses `--depth 1 --branch 2026.5.1` to fetch only the pinned version.
+> - Manual equivalent without the script: `git clone --depth 1 --branch 2026.5.1 https://github.com/freqtrade/freqtrade.git freqtrade-src` → inside the checkout `git apply patches\freqtrade-core.patch` → `py -3.12 -m venv venv` and activate → `pip install -r freqtrade\requirements.txt && pip install -e .\freqtrade-src` → copy `.env.example` to `backend/.env` and fill the two values above → `cd frontend; pnpm install`.
 
 > Strategies live in `strategies/` at the repo root (single source of truth). The backend copies them into `freqtrade/user_data/strategies/` on startup and before generating configs / launching bots — no manual linking step needed. If you fork and modify strategies, edit files under `strategies/` only.
 

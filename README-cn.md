@@ -265,29 +265,20 @@ FreqHedge 使用 Vue 3、FastAPI、SQLite、SQLAlchemy、APScheduler 和 Freqtra
 FreqHedge 运行在本地打过 patch 的 Freqtrade 之上（双向持仓限制、回测日志/进度、配置编码修复等）。上游源码**不**随本仓库分发——需单独克隆、checkout 钉死版本、应用 `patches/` 后再 editable 安装：
 
 ```powershell
-git clone https://github.com/typhonun/FreqHedge
+git clone --depth 1 https://github.com/typhonun/FreqHedge
 cd FreqHedge
 
-# 1) 拉取上游 freqtrade 并 checkout 钉死版本（见 freqtrade_version.txt）
-git clone https://github.com/freqtrade/freqtrade.git freqtrade-src
-git -C freqtrade-src checkout 2026.5.1
-New-Item -ItemType Junction -Path freqtrade -Target (Resolve-Path .\freqtrade-src)
+# 一键安装：浅克隆上游 freqtrade → 打 patches → 建 venv 并装依赖 → 生成 backend/.env
+powershell -ExecutionPolicy Bypass -File .\install.ps1
 
-# 2) 应用 FreqHedge patch（先 --check 再正式应用）
-git -C freqtrade apply --check ..\patches\freqtrade-core.patch
-git -C freqtrade apply ..\patches\freqtrade-core.patch
-
-py -3.12 -m venv venv
-venv\Scripts\activate
-python -m pip install --upgrade pip
-python -m pip install -r freqtrade\requirements.txt
-python -m pip install -e .\freqtrade
-
-cd frontend
-pnpm install
+# 然后在生成的 backend/.env 里至少填写这两项（脚本已打印提示）：
+#   FREQHEDGE_SECRET_KEY=<随机字符串，至少 32 字符>
+#   FREQHEDGE_FREQTRADE_DIR=<指向 .\freqtrade-src 的绝对路径>
+notepad backend\.env
 ```
 
-> 策略文件统一维护在仓库根目录 `strategies/`（唯一事实来源）。后端在启动及生成配置/拉起机器人时会自动将其同步到 `freqtrade/user_data/strategies/`，无需手动链接。二次开发请只改 `strategies/` 下的文件，不要改 freqtrade 副本里的同步产物。
+> **说明**
+> - 如果不想用一键脚本，手动等价步骤：`git clone --depth 1 --branch 2026.5.1 https://github.com/freqtrade/freqtrade.git freqtrade-src` → 在 checkout 内 `git apply patches\freqtrade-core.patch` → `py -3.12 -m venv venv` 并激活 → `pip install -r freqtrade\requirements.txt && pip install -e .\freqtrade-src` → 复制 `.env.example` 为 `backend/.env` 并填上面两项 → `cd frontend; pnpm install`。
 
 ### 启动服务
 
