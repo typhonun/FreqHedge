@@ -8,6 +8,8 @@ from config.settings import (
     FREQTRADE_DIR,
     AUTH_USER,
     AUTH_PASSWORD,
+    RPC_JWT_SECRET,
+    RPC_WS_TOKEN,
     CONFIG_TEMPLATE,
 )
 from app.core.defaults import BOT_DEFAULTS, normalize_grid_trend_filter
@@ -137,9 +139,13 @@ class ConfigService:
         cfg["db_url"] = f"sqlite:///{db_file}"
         cfg["api_server"]["listen_port"] = port
         cfg["api_server"]["CORS_origins"] = ["*"]
-        # RPC 账号与后端 FreqtradeClient 保持一致（来自环境变量，见 settings.py）
+        # RPC 账号/密钥与后端 FreqtradeClient 保持一致（来自环境变量，见 settings.py）
+        # 注意：模板内的占位符（REPLACE_WITH_*）长度不足 32 会被 freqtrade schema
+        # 以 minLength 拒绝并使进程无法启动，这里必须无条件覆盖为真实值。
         cfg["api_server"]["username"] = AUTH_USER
         cfg["api_server"]["password"] = AUTH_PASSWORD
+        cfg["api_server"]["jwt_secret_key"] = RPC_JWT_SECRET
+        cfg["api_server"]["ws_token"] = RPC_WS_TOKEN
 
         cfg["bot_id"] = bot_id
         cfg["side"] = side

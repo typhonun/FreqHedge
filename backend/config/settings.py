@@ -46,6 +46,17 @@ PORT_END = _env_int("FREQHEDGE_PORT_END", 8900)
 AUTH_USER = os.getenv("FREQHEDGE_RPC_USER", "freqtrader")
 AUTH_PASSWORD = os.getenv("FREQHEDGE_RPC_PASSWORD") or secrets.token_urlsafe(32)
 
+# freqtrade RPC JWT/WS 密钥（schema 要求 jwt_secret_key ≥32 字符，ws_token 同理不低于 32）
+# 优先走环境变量，未设则启动时随机生成回退（进程内固定，重启后变化需重建实例配置）
+_RPC_JWT_SECRET_ENV = os.getenv("FREQHEDGE_RPC_JWT_SECRET", "").strip()
+RPC_JWT_SECRET = _RPC_JWT_SECRET_ENV or secrets.token_urlsafe(48)
+_RPC_WS_TOKEN_ENV = os.getenv("FREQHEDGE_RPC_WS_TOKEN", "").strip()
+RPC_WS_TOKEN = _RPC_WS_TOKEN_ENV or secrets.token_urlsafe(48)
+if len(RPC_JWT_SECRET) < 32:
+    raise RuntimeError("FREQHEDGE_RPC_JWT_SECRET 长度不足 32 字符，freqtrade 将拒绝启动")
+if len(RPC_WS_TOKEN) < 32:
+    raise RuntimeError("FREQHEDGE_RPC_WS_TOKEN 长度不足 32 字符，freqtrade 将拒绝启动")
+
 DATA_DIR = Path(os.getenv("FREQHEDGE_DATA_DIR") or (BASE_DIR / "backend" / "data"))
 DATA_DIR.mkdir(parents=True, exist_ok=True)
 DCATP_DB = DATA_DIR / "dcatp.db"
