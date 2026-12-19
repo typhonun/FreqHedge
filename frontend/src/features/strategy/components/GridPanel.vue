@@ -186,7 +186,7 @@
           </el-form-item>
         </div>
 
-        <!-- 第四行：加仓冷却 -->
+        <!-- 第四组：加仓冷却 -->
         <div class="form-row">
           <el-form-item label="加仓冷却时间" class="form-item-half">
             <div class="input-with-icon">
@@ -575,6 +575,22 @@
           </el-form-item>
         </div>
 
+        <!-- 行6（所有模式）：动态金额（本机锚点）+ 趋势过滤的提示锚 -->
+        <div class="form-row">
+          <el-form-item label="动态每格金额" class="form-item-half">
+            <div class="input-with-icon">
+              <el-switch v-model="config.grid.dynamic_amount_enable" />
+              <el-tooltip placement="top" effect="dark">
+                <template #content>
+                  开启后每格按本机器人自身资金等比缩放：每格 = (初始资金 + 本机累计盈亏) ÷ (网格数 × 最大持仓数)<br/>
+                  只统计本机盈亏（已实现 + 浮动），其他机器人盈亏不影响本机；仅对新建仓/加仓格生效，已开格位不回溯调整；关闭时用保存时静态每格金额
+                </template>
+                <el-icon class="section-label__info"><InfoFilled /></el-icon>
+              </el-tooltip>
+            </div>
+          </el-form-item>
+        </div>
+
         <!-- 行5（所有模式）：趋势过滤与 EMA 结构过滤完全耦合，只保留一个前端开关 -->
         <div class="form-row">
           <el-form-item label="趋势过滤" class="form-item-full">
@@ -844,8 +860,13 @@ const perGrid = computed(() => {
   const count = Math.max(1, Number(c.grid_count || 0))
   const cap = Number(props.capital || 0)
   // 与策略 _grid_pair_allocated_capital 一致：显式单格金额优先
+  // 动态金额开启时预览也显示「当前资金」下的每格，并标注「（动态）」
   const amountPerGrid = Number(c.amount_per_grid || 0)
   if (Number.isFinite(amountPerGrid) && amountPerGrid > 0) return amountPerGrid
+  if (c.dynamic_amount_enable) {
+    const maxOpen = Math.max(1, Number(props.maxOpenTrades || 1))
+    return cap / (count * maxOpen)
+  }
   return cap / count
 })
 
@@ -1520,6 +1541,8 @@ watch(
     if (g.add_size_decay_factor === undefined) g.add_size_decay_factor = 0.9
     // 加仓冷却兜底（老配置无此字段）
     if (g.add_cooldown_minutes === undefined) g.add_cooldown_minutes = 10
+    // 动态金额兜底（老配置无此字段）
+    if (g.dynamic_amount_enable === undefined) g.dynamic_amount_enable = false
     // 自适应区间兜底（老配置无此字段）
     if (g.adaptive_range_enable === undefined) g.adaptive_range_enable = false
     if (g.adaptive_range_min_pct === undefined) g.adaptive_range_min_pct = 0.02

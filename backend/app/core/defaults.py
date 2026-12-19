@@ -143,6 +143,9 @@ GRID_DEFAULTS = {
     # ★ 加仓冷却（击穿加仓线但距上次建仓/加仓不足该分钟数时忽略，冷却结束后补加）
     "add_cooldown_minutes": 10.0,          # 加仓冷却时间（分钟），默认 10；0=关闭
 
+    # ★ 动态金额：每格 = (dry_run_wallet + 本机累计盈亏) / (网格数 × 最大持仓数)，只随本机盈亏缩放，关闭走静态 stake_amount
+    "dynamic_amount_enable": False,
+
     # ★ 自适应区间（基于波动率 ATR 动态放大加仓间距，只扩大不缩小；
     #   不再改变网格上下限，减仓间距不受影响）
     "adaptive_range_enable": False,         # 自适应区间开关

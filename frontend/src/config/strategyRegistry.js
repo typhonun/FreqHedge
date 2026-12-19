@@ -6,7 +6,7 @@ import GridPanel from '@features/strategy/components/GridPanel.vue'
 
 export const STRATEGY_DEFS = {
   dca: {
-    label: 'DCA 机器人',
+    label: 'DCA 策略',
     desc: '经典马丁格尔加仓策略，支持 RSI/KDJ 过滤、动态止盈、等配置',
     icon: 'TrendCharts',
     color: '#409EFF',
@@ -23,7 +23,7 @@ export const STRATEGY_DEFS = {
     // 目前 BotConfig 里 DCA 特有的一些逻辑通过 v-if 判断 isDca 保留
   },
   grid: {
-    label: '网格机器人',
+    label: '网格策略',
     desc: '在设定价格区间内自动低买高卖，适合震荡行情',
     icon: 'Grid',
     color: '#67C23A',

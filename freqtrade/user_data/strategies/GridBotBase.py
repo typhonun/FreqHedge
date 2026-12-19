@@ -5271,6 +5271,52 @@ class GridBotBase(DcaTpBotBase):
     # 工具函数
     # ============================================================
 
+    def _calc_bot_anchor_equity(self, price: float) -> float:
+        """动态金额锚点：初始资金(dry_run_wallet) + 本机器人累计盈亏(分格口径已实现 + 浮动)。
+
+        只统计本进程 trades（单方向进程一份 DB），不读账户总权益：
+        - trading：Trade.get_trades_proxy 读真实 DB；
+        - backtest：同名代理读回测内存 trades，同一分格口径公式，与实盘一致。
+        已实现沿用 grid_realized_profit 累计记账（开仓 trade 的分格减仓 +
+        已关闭 trade 的尾仓平仓结算），浮动沿用 _grid_unrealized_usdt，
+        与单币止盈 (5203) 同口径，不用 trade 级 realized_profit（加权均价偏差）。
+        注意：已关闭 trade 的中间减仓已累计在 grid_realized_profit，尾仓全平
+        时 (4658) 又把剩余格位盈亏累加进去，故关闭后读到的值即其全部累计实现损益。
+        """
+        try:
+            initial = float((self.config or {}).get("dry_run_wallet", 0) or 0)
+        except (TypeError, ValueError):
+            initial = 0.0
+        if not np.isfinite(initial) or initial <= 0:
+            return 0.0
+        total_pnl = 0.0
+        try:
+            trades = list(Trade.get_trades_proxy())
+        except Exception:
+            return initial
+        for t in trades or []:
+            try:
+                total_pnl += self._get_float(t, "grid_realized_profit", 0.0)
+            except Exception:
+                pass
+            if bool(getattr(t, "is_open", True)):
+                # rate 优先用本进程当前价（trade 自带），缺失时用入参 price
+                rate = float(getattr(t, "open_rate", 0) or 0) or float(price or 0)
+                try:
+                    dp_rate = self.dp.current_rate(t.pair) if self.dp else 0
+                except Exception:
+                    dp_rate = 0
+                if dp_rate and float(dp_rate) > 0:
+                    rate = float(dp_rate)
+                try:
+                    u = self._grid_unrealized_usdt(t, rate)
+                    if np.isfinite(u):
+                        total_pnl += u
+                except Exception:
+                    pass
+        anchor = initial + total_pnl
+        return anchor if np.isfinite(anchor) else initial
+
     def _calc_grid_amount(self, trade, price: float, decay: bool = False) -> float:
         g = self._grid_cfg()
         amount_per_grid = self._cfg_float(g, "amount_per_grid", 0.0)
@@ -5281,6 +5327,23 @@ class GridBotBase(DcaTpBotBase):
                 per_grid = amount_per_grid
             else:
                 per_grid = self._collateral_total() * (amount_per_grid / 100.0)
+        elif bool(g.get("dynamic_amount_enable", False)):
+            # 动态金额（机器人锚点，非账户总权益）：
+            #   每格 = (dry_run_wallet + 本机累计盈亏) / (网格数 × 最大持仓数)
+            # 他机盈亏不影响本机；本机盈利放大、亏损缩小。例：初始 1000、20 格、单币
+            #   无盈亏 → 50；本机累计 +500 → 75；本机累计 -200 → 40。
+            # 锚点不可用（dry_run_wallet<=0）或 <=0 时回退静态 stake_amount。
+            anchor = self._calc_bot_anchor_equity(price)
+            grid_count = max(1, self._cfg_int(g, "grid_count", 20))
+            try:
+                max_open = int((self.config or {}).get("max_open_trades", 1) or 1)
+            except (TypeError, ValueError):
+                max_open = 1
+            divisor = grid_count * max(1, max_open)
+            if anchor > 0 and np.isfinite(anchor):
+                per_grid = anchor / divisor
+            else:
+                per_grid = float((self.config or {}).get("stake_amount", 0) or 0)
         else:
             per_grid = float((self.config or {}).get("stake_amount", 0) or 0)
             if per_grid <= 0 or pd.isna(per_grid):
