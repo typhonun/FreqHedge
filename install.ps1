@@ -9,6 +9,30 @@ param(
     [switch]$Force
 )
 $ErrorActionPreference = "Stop"
+# PS 7.3+：原生命令非 0 退出默认抛终止错误；本脚本多处需要按退出码分支，显式关闭。
+if ($PSVersionTable.PSVersion.Major -ge 7) { $PSNativeCommandUseErrorActionPreference = $false }
+
+# 按退出码分支执行 git：暂时把 ErrorActionPreference 降为 Continue，
+# 避免 git 的 stderr（克隆进度、patch 失败信息等）在 Stop 模式下被当终止错误打断；
+# 调用方通过 $LASTEXITCODE 拿到真实退出码。PS5.1 与 PS7 行为一致。
+function Invoke-GitQuiet {
+    param([string[]]$GitArgs)
+    $old = $ErrorActionPreference
+    $ErrorActionPreference = "Continue"
+    $null = & git @GitArgs 2>&1 | Out-Null
+    $code = $LASTEXITCODE
+    $ErrorActionPreference = $old
+    return $code
+}
+function Invoke-GitNormal {
+    param([string[]]$GitArgs)
+    $old = $ErrorActionPreference
+    $ErrorActionPreference = "Continue"
+    & git @GitArgs
+    $code = $LASTEXITCODE
+    $ErrorActionPreference = $old
+    return $code
+}
 
 $repoRoot = Split-Path -Parent $MyInvocation.MyCommand.Path
 Set-Location $repoRoot
@@ -19,30 +43,29 @@ if (-not $version) { $version = "2026.5.1" }
 $ftDir = Join-Path $repoRoot "freqtrade-src"
 if (Test-Path $ftDir) {
     Write-Host "[1/4] freqtrade-src 已存在，检查是否为干净的 $version ..."
-    git -C $ftDir status --porcelain | ForEach-Object { Write-Host "  $_" }
+    Invoke-GitNormal @("-C",$ftDir,"status","--porcelain") | ForEach-Object { Write-Host "  $_" }
 } else {
     Write-Host "[1/4] 浅克隆上游 freqtrade $version 到 freqtrade-src ..."
-    git clone --depth 1 --branch $version https://github.com/freqtrade/freqtrade.git freqtrade-src
+    $cloneRc = Invoke-GitNormal @("clone","--depth","1","--branch",$version,"https://github.com/freqtrade/freqtrade.git",$ftDir)
+    if ($cloneRc -ne 0) { throw "克隆 freqtrade 失败（退出码 $cloneRc），请检查网络后删除 freqtrade-src 重跑。" }
 }
 
 # 2) 应用补丁（已应用过则跳过：先 --reverse --check 探测）
-#    注意：探测命令在“未应用”时必然以非 0 退出并向 stderr 写报错，
-#    这是预期流程而非脚本错误。必须用 cmd.exe 或把 stderr 同时重定向到 stdout，
-#    否则 PowerShell 的 $ErrorActionPreference=Stop 会把原生命令的 stderr 当终止错误抛出、
-#    在探测阶段就把脚本打断（表现为 error: patch failed ... interface.py）。
+#    探测在“未应用”时必然非 0 退出，这是预期分支而非错误：
+#    只看 $LASTEXITCODE；不要用 2>nul（PowerShell 的 Out-File 不支持 NUL 设备，会抛 OpenError）。
 $patch = (Resolve-Path .\patches\freqtrade-core.patch).Path
 Write-Host "[2/4] 应用 FreqHedge 补丁 ..."
-$probeOut = & cmd /c git -C $ftDir apply --reverse --check $patch 2>nul
-$probeCode = $LASTEXITCODE
+$probeCode = Invoke-GitQuiet @("-C",$ftDir,"apply","--reverse","--check",$patch)
 if ($probeCode -eq 0) {
     Write-Host "  补丁已应用，跳过。"
 } else {
-    # 未应用：先正向 --check，通过后再真正 apply；任一步失败都给出明确可操作提示
-    git -C $ftDir apply --check $patch
-    if ($LASTEXITCODE -ne 0) {
+    # 未应用：先正向 --check，通过后再真正 apply
+    $checkCode = Invoke-GitQuiet @("-C",$ftDir,"apply","--check",$patch)
+    if ($checkCode -ne 0) {
         throw "补丁 --check 失败：freqtrade-src 不是干净的 $version 基线，请删除该目录后重跑。"
     }
-    git -C $ftDir apply $patch
+    $applyRc = Invoke-GitNormal @("-C",$ftDir,"apply",$patch)
+    if ($applyRc -ne 0) { throw "补丁应用失败（退出码 $applyRc）。" }
     Write-Host "  补丁应用成功。"
 }
 
