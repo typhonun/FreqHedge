@@ -12,23 +12,26 @@ $ErrorActionPreference = "Stop"
 # PS 7.3+：原生命令非 0 退出默认抛终止错误；本脚本多处需要按退出码分支，显式关闭。
 if ($PSVersionTable.PSVersion.Major -ge 7) { $PSNativeCommandUseErrorActionPreference = $false }
 
-# 按退出码分支执行 git：暂时把 ErrorActionPreference 降为 Continue，
-# 避免 git 的 stderr（克隆进度、patch 失败信息等）在 Stop 模式下被当终止错误打断；
-# 调用方通过 $LASTEXITCODE 拿到真实退出码。PS5.1 与 PS7 行为一致。
+# 按退出码分支执行 git：经 cmd.exe 子进程执行，重定向参数在 cmd 内解析，
+# 退出码直接由子进程返回，不经 PowerShell 管道（避免 PS5.1 把 stderr 当终止错误、
+# 以及 2>&1 | Out-Null 时 $LASTEXITCODE 被管道命令覆盖的问题）。
+# PS5.1 与 PS7 行为一致；探测/校验丢弃输出，克隆/status 保留输出。
 function Invoke-GitQuiet {
     param([string[]]$GitArgs)
+    $argStr = ($GitArgs | ForEach-Object { '"' + ($_ -replace '"', '\"') + '"' }) -join ' '
     $old = $ErrorActionPreference
     $ErrorActionPreference = "Continue"
-    $null = & git @GitArgs 2>&1 | Out-Null
+    $null = & cmd /c "git $argStr 2>nul"
     $code = $LASTEXITCODE
     $ErrorActionPreference = $old
     return $code
 }
 function Invoke-GitNormal {
     param([string[]]$GitArgs)
+    $argStr = ($GitArgs | ForEach-Object { '"' + ($_ -replace '"', '\"') + '"' }) -join ' '
     $old = $ErrorActionPreference
     $ErrorActionPreference = "Continue"
-    & git @GitArgs
+    & cmd /c "git $argStr"
     $code = $LASTEXITCODE
     $ErrorActionPreference = $old
     return $code
@@ -43,7 +46,7 @@ if (-not $version) { $version = "2026.5.1" }
 $ftDir = Join-Path $repoRoot "freqtrade-src"
 if (Test-Path $ftDir) {
     Write-Host "[1/4] freqtrade-src 已存在，检查是否为干净的 $version ..."
-    Invoke-GitNormal @("-C",$ftDir,"status","--porcelain") | ForEach-Object { Write-Host "  $_" }
+    $null = Invoke-GitNormal @("-C",$ftDir,"status","--porcelain")
 } else {
     Write-Host "[1/4] 浅克隆上游 freqtrade $version 到 freqtrade-src ..."
     $cloneRc = Invoke-GitNormal @("clone","--depth","1","--branch",$version,"https://github.com/freqtrade/freqtrade.git",$ftDir)
