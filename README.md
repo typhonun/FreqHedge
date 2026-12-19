@@ -264,9 +264,20 @@ Install the following software:
 
 ### Install dependencies
 
+FreqHedge runs on a locally patched Freqtrade (hedge-mode position limits, backtest logging/progress, config encoding fixes). The upstream source is **not** vendored in this repo — clone it separately, check out the pinned version, apply `patches/`, then install editable:
+
 ```powershell
 git clone https://github.com/typhonun/FreqHedge
 cd FreqHedge
+
+# 1) Fetch upstream freqtrade at the pinned version (see freqtrade_version.txt)
+git clone https://github.com/freqtrade/freqtrade.git freqtrade-src
+git -C freqtrade-src checkout 2026.5.1
+New-Item -ItemType Junction -Path freqtrade -Target (Resolve-Path .\freqtrade-src)
+
+# 2) Apply FreqHedge patches (idempotent check first: --check, then apply)
+git -C freqtrade apply --check ..\patches\freqtrade-core.patch
+git -C freqtrade apply ..\patches\freqtrade-core.patch
 
 py -3.12 -m venv venv
 venv\Scripts\activate
@@ -277,6 +288,8 @@ python -m pip install -e .\freqtrade
 cd frontend
 pnpm install
 ```
+
+> Strategies live in `strategies/` at the repo root (single source of truth). The backend copies them into `freqtrade/user_data/strategies/` on startup and before generating configs / launching bots — no manual linking step needed. If you fork and modify strategies, edit files under `strategies/` only.
 
 ### Start the services
 
@@ -317,12 +330,14 @@ FreqHedge/
 │   ├── config/                  # frontend strategy registry and default configs
 │   ├── api/                     # backend API wrappers
 │   └── stores/                  # Pinia state management
-└── freqtrade/user_data/
-    ├── strategies/              # DCA/grid strategy bases, direction strategies, event recorder
-    │   ├── DcaTpBotBase.py      # DCA bot base strategy
-    │   └── GridBotBase.py       # grid bot base strategy
-    ├── bots/{bot_id}/           # per-instance configs, logs and trade databases
-    └── config_template.json     # Freqtrade config template
+├── strategies/                  # DCA/grid strategy bases, direction strategies, event recorder (source of truth)
+│   ├── DcaTpBotBase.py          # DCA bot base strategy
+│   ├── GridBotBase.py           # grid bot base strategy
+│   └── config_template.json     # Freqtrade config template
+├── patches/                     # Local patches applied to upstream freqtrade (see patches/README.md)
+├── freqtrade_version.txt        # Pinned upstream freqtrade version
+└── freqtrade/                   # Upstream freqtrade checkout (not tracked; see Quick Start)
+    └── user_data/bots/{bot_id}/ # per-instance configs, logs and trade databases (runtime-generated)
 ```
 
 ## Disclaimer

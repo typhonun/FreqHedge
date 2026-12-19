@@ -262,9 +262,20 @@ FreqHedge 使用 Vue 3、FastAPI、SQLite、SQLAlchemy、APScheduler 和 Freqtra
 
 ### 安装项目依赖
 
+FreqHedge 运行在本地打过 patch 的 Freqtrade 之上（双向持仓限制、回测日志/进度、配置编码修复等）。上游源码**不**随本仓库分发——需单独克隆、checkout 钉死版本、应用 `patches/` 后再 editable 安装：
+
 ```powershell
 git clone https://github.com/typhonun/FreqHedge
 cd FreqHedge
+
+# 1) 拉取上游 freqtrade 并 checkout 钉死版本（见 freqtrade_version.txt）
+git clone https://github.com/freqtrade/freqtrade.git freqtrade-src
+git -C freqtrade-src checkout 2026.5.1
+New-Item -ItemType Junction -Path freqtrade -Target (Resolve-Path .\freqtrade-src)
+
+# 2) 应用 FreqHedge patch（先 --check 再正式应用）
+git -C freqtrade apply --check ..\patches\freqtrade-core.patch
+git -C freqtrade apply ..\patches\freqtrade-core.patch
 
 py -3.12 -m venv venv
 venv\Scripts\activate
@@ -275,6 +286,8 @@ python -m pip install -e .\freqtrade
 cd frontend
 pnpm install
 ```
+
+> 策略文件统一维护在仓库根目录 `strategies/`（唯一事实来源）。后端在启动及生成配置/拉起机器人时会自动将其同步到 `freqtrade/user_data/strategies/`，无需手动链接。二次开发请只改 `strategies/` 下的文件，不要改 freqtrade 副本里的同步产物。
 
 ### 启动服务
 
@@ -315,12 +328,14 @@ FreqHedge/
 │   ├── config/                  # 前端策略注册表与默认配置
 │   ├── api/                     # 后端接口封装
 │   └── stores/                  # Pinia 状态管理
-└── freqtrade/user_data/
-    ├── strategies/              # DCA/网格策略基类、方向策略和事件记录器
-    │   ├── DcaTpBotBase.py      # DCA 机器人基础策略
-    │   └── GridBotBase.py       # 网格机器人基础策略
-    ├── bots/{bot_id}/           # 实例配置、日志和交易数据库
-    └── config_template.json     # Freqtrade 配置模板
+├── strategies/                  # DCA/网格策略基类、方向策略、事件记录器（唯一事实来源）
+│   ├── DcaTpBotBase.py          # DCA 机器人基础策略
+│   ├── GridBotBase.py           # 网格机器人基础策略
+│   └── config_template.json     # Freqtrade 配置模板
+├── patches/                     # 对上游 freqtrade 的本地修改（说明见 patches/README.md）
+├── freqtrade_version.txt        # 钉死的上游 freqtrade 版本
+└── freqtrade/                   # 上游 freqtrade checkout（不入库，见快速开始）
+    └── user_data/bots/{bot_id}/ # 实例配置、日志与交易数据库（运行时生成）
 ```
 
 ## 免责声明

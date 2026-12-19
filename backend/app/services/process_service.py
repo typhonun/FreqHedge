@@ -54,6 +54,12 @@ class ProcessService:
     @classmethod
     def start_bot(cls, bot: dict):
         from app.services.config_service import ConfigService
+        # 启动前同步策略文件（根目录 strategies/ 为事实来源），失败不阻断启动
+        try:
+            from app.core.strategy_sync import sync_strategies
+            sync_strategies()
+        except Exception as e:
+            print(f"[ProcessService] 策略同步失败（非致命）: {e}")
 
         bot_id = bot["id"]
         base_dir = Path(FREQTRADE_DIR)

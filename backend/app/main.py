@@ -49,6 +49,13 @@ async def lifespan(app: FastAPI):
     except Exception as e:
         print(f"[startup] cleanup_stale_drafts failed: {e}")
 
+    # 启动时把根目录 strategies/ 同步进 freqtrade 的 user_data/strategies/
+    try:
+        from app.core.strategy_sync import sync_strategies
+        sync_strategies()
+    except Exception as e:
+        print(f"[startup] strategy sync failed: {e}")
+
     # 历史数据保留清理：启动后空闲时执行（内部会等待在跑任务结束）
     try:
         backtest.schedule_retention_cleanup(delay=15)

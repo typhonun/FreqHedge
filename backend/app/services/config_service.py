@@ -8,6 +8,7 @@ from config.settings import (
     FREQTRADE_DIR,
     AUTH_USER,
     AUTH_PASSWORD,
+    CONFIG_TEMPLATE,
 )
 from app.core.defaults import BOT_DEFAULTS, normalize_grid_trend_filter
 from app.core.crypto import decrypt_account
@@ -16,7 +17,8 @@ from app.core.strategy_registry import get_strategy, strategy_class
 FREQTRADE_ROOT = Path(FREQTRADE_DIR)
 USER_DATA = FREQTRADE_ROOT / "user_data"
 BOTS_DIR = USER_DATA / "bots"
-BASE_TEMPLATE = USER_DATA / "config_template.json"
+# 模板唯一事实来源在 strategies/config_template.json（见 settings.CONFIG_TEMPLATE）
+BASE_TEMPLATE = Path(CONFIG_TEMPLATE)
 BASE_LONG = BASE_TEMPLATE
 BASE_SHORT = BASE_TEMPLATE
 
@@ -34,6 +36,12 @@ class ConfigService:
 
     @staticmethod
     def generate_configs(bot_id: int, payload: dict):
+        # 生成实例配置前先把根目录 strategies/ 同步进 freqtrade，保证策略文件为最新
+        try:
+            from app.core.strategy_sync import sync_strategies
+            sync_strategies()
+        except Exception as e:
+            print(f"[config] 策略同步失败（非致命）: {e}")
         bot_dir = BOTS_DIR / str(bot_id)
         bot_dir.mkdir(parents=True, exist_ok=True)
         (bot_dir / "logs").mkdir(exist_ok=True)

@@ -64,8 +64,9 @@ def bot_db_path(bot_id: int, side: str) -> Path:
     return FREQTRADE_DIR / "user_data" / "bots" / str(bot_id) / f"tradesv3_bot{bot_id}_{side}.sqlite"
 
 
-# ===== config 模板（唯一的模板）=====
-CONFIG_TEMPLATE = FREQTRADE_DIR / "user_data" / "config_template.json"
+# ===== config 模板（唯一事实来源在仓库根目录 strategies/）=====
+STRATEGIES_DIR = Path(os.getenv("FREQHEDGE_STRATEGIES_DIR") or (BASE_DIR / "strategies"))
+CONFIG_TEMPLATE = STRATEGIES_DIR / "config_template.json"
 
 # ===== Auth =====
 SECRET_KEY = os.getenv("FREQHEDGE_SECRET_KEY", "").strip()

@@ -344,7 +344,12 @@ class RiskService:
         import sys
         from pathlib import Path
         from datetime import datetime
-        EVENT_LOGGER_DIR = Path(__file__).resolve().parents[3] / "freqtrade" / "user_data" / "strategies"
+        # 策略文件唯一事实来源在仓库根目录 strategies/，同步后从 freqtrade user_data 读取
+        try:
+            from app.core.strategy_sync import STRATEGIES_DST as _dst
+            EVENT_LOGGER_DIR = _dst
+        except Exception:
+            EVENT_LOGGER_DIR = Path(__file__).resolve().parents[3] / "freqtrade" / "user_data" / "strategies"
         if str(EVENT_LOGGER_DIR) not in sys.path:
             sys.path.insert(0, str(EVENT_LOGGER_DIR))
         try:

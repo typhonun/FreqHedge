@@ -1,0 +1,6 @@
+# 上游 freqtrade 版本钉子
+# 基线版本（freqtrade/freqtrade/__init__.py 中 __version__）：
+2026.5.1
+# 基线 commit 特征：f63b64d（本仓库历史中 submodule 转目录时的上游快照）
+# 说明：安装时 checkout 该版本的 tag 后，apply patches/freqtrade-core.patch，
+# 再 pip install -e ./freqtrade。升级基线时必须同步重新导出 patch 并回归测试。

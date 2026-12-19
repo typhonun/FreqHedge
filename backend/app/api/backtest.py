@@ -1581,6 +1581,12 @@ def _scanner_worker_init(
     global _SCANNER_WORKER_VIEWS, _SCANNER_WORKER_FV1H, _SCANNER_WORKER_FV8H
     if str(FREQTRADE_DIR) not in sys.path:
         sys.path.insert(0, str(FREQTRADE_DIR))
+    # 确保 user_data.strategies 为最新同步版本（根目录 strategies/ 为事实来源）
+    try:
+        from app.core.strategy_sync import sync_strategies
+        sync_strategies()
+    except Exception:
+        pass
     from user_data.strategies.HistoricalScanner import (
         historical_direction_scores,
         historical_funding_rates_prepared,
@@ -1697,6 +1703,12 @@ def _precompute_historical_scanner(
 
     if str(FREQTRADE_DIR) not in sys.path:
         sys.path.insert(0, str(FREQTRADE_DIR))
+    # 确保 user_data.strategies 为最新同步版本（根目录 strategies/ 为事实来源）
+    try:
+        from app.core.strategy_sync import sync_strategies
+        sync_strategies()
+    except Exception:
+        pass
     if str(bot.get("tradingMode") or "futures").lower() == "futures":
         from user_data.strategies.HistoricalScanner import (
             historical_direction_scores,

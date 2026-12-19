@@ -60,7 +60,77 @@ backend/.env
 !.env.example
 
 # 如果 risk_config.json 含用户数据
-# backend/config/risk_config.json
+backend/config/combo_profit.json
+backend/config/risk_config.json
+
+# 本地笔记（正式文档 数据库设计.md / 核心业务流程.md 入库）
+启动.txt
+回测.txt
+工作.txt
+需求.txt
+
+# ========== Freqtrade 运行数据（上游源码为外部依赖，不入库）==========
+freqtrade/freqtrade/
+freqtrade/pyproject.toml
+freqtrade/requirements-*.txt
+freqtrade/user_data/bots/
+freqtrade/user_data/data/
+freqtrade/user_data/backtest_results/
+freqtrade/user_data/logs/
+freqtrade/user_data/*.sqlite
+freqtrade/user_data/strategies/
+freqtrade/user_data/core/
+freqtrade/user_data/config_template.json
+freqtrade/user_data/freqaimodels/
+freqtrade/user_data/notebooks/
+freqtrade/user_data/hyperopts/
+freqtrade/user_data/__init__.py
+freqtrade/*.zip
+freqtrade/.coveragerc
+freqtrade/.devcontainer/
+freqtrade/.dockerignore
+freqtrade/.gitattributes
+freqtrade/.gitignore
+freqtrade/.pre-commit-config.yaml
+freqtrade/.pylintrc
+freqtrade/.readthedocs.yml
+freqtrade/CONTRIBUTING.md
+freqtrade/Dockerfile
+freqtrade/MANIFEST.in
+freqtrade/README.md
+freqtrade/build_helpers/
+freqtrade/config_examples/
+freqtrade/docker-compose.yml
+freqtrade/docker/
+freqtrade/docs/
+freqtrade/ft_client/
+freqtrade/mkdocs.yml
+freqtrade/scripts/
+freqtrade/setup.ps1
+freqtrade/setup.sh
+freqtrade/tests/
+freqtrade/freqtrade.service
+freqtrade/freqtrade.service.watchdog
+freqtrade/LICENSE
+freqtrade/body.json
+
+# ========== 根目录前端残留（正式前端在 frontend/）==========
+/index.html
+/vite.config.js
+/package.json
+/package-lock.json
+/pnpm-lock.yaml
+/nul
+
+# ========== 本地笔记与环境 ==========
+.proxyai/
+environment.yml
+backend/data/
+run.txt
+启动.txt
+回测.txt
+工作.txt
+需求.txt
 
 # ========== IDE ==========
 .vscode/
