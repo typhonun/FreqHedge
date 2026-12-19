@@ -272,6 +272,31 @@ def _normalize_grid_trend_filter(data: dict) -> dict:
     return data
 
 
+def _normalize_scanner_direction_targets(data: dict) -> dict:
+    """多因子目标数量按交易方向单选归一化落库。
+
+    enableLong/enableShort 单选时，反方向 scanner_target_* 强制清零，
+    与选币面板行为一致；双向（both/对冲）不处理。覆盖 grid 与 DCA
+    pair_switch 两处配置，保证旧配置/API 客户端保存后实盘与回测一致。
+    """
+    base = data.get("base") or {}
+    if not isinstance(base, dict):
+        return data
+    enable_long = bool(base.get("enableLong", True))
+    enable_short = bool(base.get("enableShort", False))
+    if enable_long and enable_short:
+        return data
+    zeroed_key = "scanner_target_short" if enable_long else "scanner_target_long"
+    grid = ((data.get("gridConfig") or {}).get("grid") or {})
+    if isinstance(grid, dict):
+        grid[zeroed_key] = 0
+    for cfg_key in ("longConfig", "shortConfig"):
+        pair_switch = ((data.get(cfg_key) or {}).get("pair_switch") or {})
+        if isinstance(pair_switch, dict):
+            pair_switch[zeroed_key] = 0
+    return data
+
+
 def _normalize_manual_grid_config(data: dict) -> dict:
     """手动网格落库前强制清理动态白名单/扫描/对冲标记。
 
@@ -473,7 +498,7 @@ async def get_bot(bot_id: int):
 
 @router.post("")
 async def create_bot(payload: BotPayload):
-    data = _normalize_grid_trend_filter(_normalize_manual_grid_config(payload.model_dump()))
+    data = _normalize_scanner_direction_targets(_normalize_grid_trend_filter(_normalize_manual_grid_config(payload.model_dump())))
 
     # ★ 调用网格资金校验
     _validate_grid_capital(data)
@@ -487,7 +512,7 @@ async def create_bot(payload: BotPayload):
 
 @router.put("/{bot_id}")
 async def update_bot(bot_id: int, payload: BotPayload):
-    data = _normalize_grid_trend_filter(_normalize_manual_grid_config(payload.model_dump()))
+    data = _normalize_scanner_direction_targets(_normalize_grid_trend_filter(_normalize_manual_grid_config(payload.model_dump())))
     previous_bot = BotManager.get(bot_id)
 
     # ★ 调用网格资金校验

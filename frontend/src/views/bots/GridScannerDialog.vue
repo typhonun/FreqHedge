@@ -23,16 +23,16 @@
       </div>
 
       <div class="control-block">
-        <div class="block-title">目标筛选数量</div>
+        <div class="block-title">目标筛选数量{{ directionHint }}</div>
         <div class="fields">
-          <div class="field">
+          <div class="field" v-if="showLong">
             <span class="field-label">做多</span>
             <el-input-number
               v-model="longCount" :min="0" :max="10"
               size="small" controls-position="right" class="num-input short"
             />
           </div>
-          <div class="field">
+          <div class="field" v-if="showShort">
             <span class="field-label">做空</span>
             <el-input-number
               v-model="shortCount" :min="0" :max="10"
@@ -124,7 +124,7 @@
       <el-button @click="onClose">取消</el-button>
       <el-button
         type="primary"
-        :disabled="longCount + shortCount === 0"
+        :disabled="effectiveLongCount + effectiveShortCount === 0"
         @click="confirm"
       >
         {{ selectedRows.length ? `确认选择 (已选 ${selectedRows.length} 个)` : '保存目标并启动动态筛选' }}
@@ -134,7 +134,7 @@
 </template>
 
 <script setup>
-import { ref, watch } from 'vue'
+import { ref, watch, computed } from 'vue'
 import axios from 'axios'
 import { ElMessage } from 'element-plus'
 
@@ -175,11 +175,31 @@ const props = defineProps({
   initialVolumeTopN: { type: Number, default: 200 },
   initialMcapTopN: { type: Number, default: 200 },
   initialAccumulate: { type: Boolean, default: false },
+  // 当前机器人交易方向：'long' 只筛做多、'short' 只筛做空、'both' 双向都筛
+  direction: { type: String, default: 'both' },
 })
+
+const showLong = computed(() => props.direction !== 'short')
+const showShort = computed(() => props.direction !== 'long')
+const directionHint = computed(() => (
+  props.direction === 'long' ? '（当前方向：做多，仅筛选做多）'
+    : props.direction === 'short' ? '（当前方向：做空，仅筛选做空）'
+      : ''
+))
+const effectiveLongCount = computed(() => (showLong.value ? (Number(longCount.value) || 0) : 0))
+const effectiveShortCount = computed(() => (showShort.value ? (Number(shortCount.value) || 0) : 0))
 
 const longCount = ref(props.initialLong || 0)
 const shortCount = ref(props.initialShort || 0)
 const accumulate = ref(Boolean(props.initialAccumulate))
+
+// 方向为单选时反方向目标数强制清零（界面隐藏且不下发 params；切回双向需重新填）
+const enforceDirectionCounts = () => {
+  if (props.direction === 'long') shortCount.value = 0
+  if (props.direction === 'short') longCount.value = 0
+}
+enforceDirectionCounts()
+watch(() => props.direction, enforceDirectionCounts)
 
 // 切换机器人/重新打开时同步已保存的目标数量
 watch(
@@ -187,6 +207,7 @@ watch(
   ([l, s]) => {
     longCount.value = l || 0
     shortCount.value = s || 0
+    enforceDirectionCounts()
   }
 )
 watch(
@@ -208,8 +229,12 @@ const results = ref([])
 const selectedRows = ref([])
 
 const startScan = async () => {
-  if (longCount.value + shortCount.value === 0) {
-    ElMessage.warning('请至少设置一个做多或做空目标数量')
+  if (effectiveLongCount.value + effectiveShortCount.value === 0) {
+    ElMessage.warning(
+      props.direction === 'long' ? '请设置做多目标数量'
+        : props.direction === 'short' ? '请设置做空目标数量'
+          : '请至少设置一个做多或做空目标数量',
+    )
     return
   }
 
@@ -218,9 +243,10 @@ const startScan = async () => {
   saveFilters()
   try {
     const f = filters.value
+    // 单向模式只下发该方向数量（另一方向恒 0），后端只返回该方向候选
     const params = {
-      long_count: longCount.value,
-      short_count: shortCount.value,
+      long_count: effectiveLongCount.value,
+      short_count: effectiveShortCount.value,
       volume_top_n: f.volumeTopN,
       mcap_max_rank: f.mcapTopN,
     }
@@ -251,7 +277,7 @@ const confirm = () => {
   emit(
     'confirm',
     selectedRows.value,
-    { long: longCount.value, short: shortCount.value, accumulate: accumulate.value },
+    { long: effectiveLongCount.value, short: effectiveShortCount.value, accumulate: accumulate.value },
     { ...filters.value }
   )
   onClose()

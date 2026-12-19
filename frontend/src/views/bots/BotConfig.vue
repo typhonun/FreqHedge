@@ -1203,6 +1203,7 @@
 
     <GridScannerDialog
       v-model="scannerVisible"
+      :direction="botBaseInfo.direction"
       :initial-long="scannerTargets.long"
       :initial-short="scannerTargets.short"
       :initial-volume-top-n="scannerFilters.volumeTopN"
@@ -1306,6 +1307,10 @@ const scannerAccumulate = computed(() => {
     : (strategyConfig.pair_switch || {})
   return Boolean(config.scanner_accumulate)
 })
+
+// 注：交易方向→多因子目标数的清零 watcher 放在 botBaseInfo 声明之后注册，
+// 提前注册会在 setup 求值 getter 时命中 TDZ（Cannot access 'botBaseInfo' before initialization）。
+
 
 const DRY_RUN_VALUE = '__dry_run__'
 
@@ -1892,6 +1897,22 @@ const strategyConfig = reactive(strategyDef.value.defaultConfig('long'))
 // ★ 兼容旧命名（DCA 特有的 amount_mode、currentConfig.entry 等仍在用）
 const currentConfig = computed(() => strategyConfig)
 const currentStrategy = computed(() => strategyConfig)
+
+// 交易方向单选（做多/做空）时，多因子目标数只保留该方向，反方向清零并同步落库字段，
+// 避免面板隐藏后旧目标数仍被保存/校验/后端扫描读到。
+// ⚠️ 必须注册在 botBaseInfo/strategyConfig 声明之后：watch getter 在 setup 期立即求值，
+// 提前注册会命中 const TDZ（Cannot access 'botBaseInfo' before initialization）。
+watch(
+  () => botBaseInfo.value.direction,
+  (dir) => {
+    if (dir === 'long') scannerTargets.value.short = 0
+    else if (dir === 'short') scannerTargets.value.long = 0
+    else return
+    const zeroed = dir === 'long' ? 'scanner_target_short' : 'scanner_target_long'
+    if (strategyConfig.grid) strategyConfig.grid[zeroed] = 0
+    if (strategyConfig.pair_switch) strategyConfig.pair_switch[zeroed] = 0
+  },
+)
 
 const pairOptions = ref([])
 const pairLoading = ref(false)
@@ -3275,8 +3296,11 @@ const handleScannerConfirm = (selected, targets = {}, filters = {}) => {
   const newPairs = selected.map(s => ({ name: s.symbol, direction: s.direction }))
 
   // ★ 持久化多因子目标数量与累积最优开关：grid 存 grid.*，DCA 存 pair_switch.*
-  const tLong = Number(targets.long) || 0
-  const tShort = Number(targets.short) || 0
+  // 方向单选时面板已清零反方向，这里再兜底（确认时方向可能刚被切换）。
+  let tLong = Number(targets.long) || 0
+  let tShort = Number(targets.short) || 0
+  if (botBaseInfo.value.direction === 'long') tShort = 0
+  else if (botBaseInfo.value.direction === 'short') tLong = 0
   const tAccumulate = Boolean(targets.accumulate)
   scannerTargets.value = { long: tLong, short: tShort }
   const volumeTopN = Math.min(2000, Math.max(0, Number(filters.volumeTopN ?? scannerFilters.value.volumeTopN)))
