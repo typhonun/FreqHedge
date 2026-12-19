@@ -1218,15 +1218,80 @@ def _download_timeframes(
     return list(dict.fromkeys(tf for tf in timeframes if tf))
 
 
+def _scanner_selection_identity(scanner) -> dict:
+    """快照选币身份白名单：只收真正影响历史选币结果的字段。
+
+    以前整份 grid 配置进哈希，改 time_stop/elastic_slots/趋势过滤等交易参数
+    也会使快照失效并用当时数据重算，选币漂移导致历史回测不可复现。
+    白名单须覆盖所有选币消费点（hedge/accumulate/targets/smart_range_mode
+    与 filters 的 volume/mcap TopN）；smart_range_mode 本身只影响运行时
+    区间边界计算（不进快照），保留进身份是保守做法，切换区间策略时最多
+    多重算一次。新增任何影响选币的字段必须同步加进这里。
+    """
+    if not isinstance(scanner, dict):
+        return {}
+
+    def _int(key):
+        try:
+            return int(float(scanner.get(key, 0) or 0))
+        except (TypeError, ValueError):
+            return 0
+
+    def _float(key):
+        try:
+            return float(scanner.get(key, 0) or 0)
+        except (TypeError, ValueError):
+            return 0.0
+
+    return {
+        "hedge_mode": bool(scanner.get("hedge_mode", False)),
+        "scanner_enabled": bool(scanner.get("scanner_enabled", False)),
+        "dynamic_whitelist": bool(scanner.get("dynamic_whitelist", False)),
+        "dynamic_whitelist_interval_hours": _float("dynamic_whitelist_interval_hours"),
+        "scanner_accumulate": bool(scanner.get("scanner_accumulate", False)),
+        "scanner_target_long": _int("scanner_target_long"),
+        "scanner_target_short": _int("scanner_target_short"),
+        "smart_range_mode": str(scanner.get("smart_range_mode", "") or "").lower(),
+    }
+
+
+def _file_content_signature(path: Path) -> list:
+    """数据文件内容签名 [文件名, 大小, sha256]；文件缺失时后两项为 None。
+
+    以前只用 size+mtime，重下载修正同尺寸内容可能撞签名、反之同内容
+    重下载又会白白失效。内容哈希保证签名只随真实数据变化。
+    """
+    try:
+        stat = path.stat()
+    except OSError:
+        return [path.name, None, None]
+    digest = hashlib.sha256()
+    try:
+        with path.open("rb") as fh:
+            for chunk in iter(lambda: fh.read(1024 * 1024), b""):
+                digest.update(chunk)
+    except OSError:
+        return [path.name, None, None]
+    return [path.name, stat.st_size, digest.hexdigest()]
+
+
+def _mcap_supply_cache_fetched_at() -> str | None:
+    """读取 CoinGecko 供应量缓存的拉取时间（manifest 溯源用），无缓存返回 None。"""
+    try:
+        cached = json.loads(_MCAP_SUPPLY_CACHE_PATH.read_text(encoding="utf-8"))
+        fetched_at = cached.get("fetched_at")
+        return str(fetched_at) if fetched_at else None
+    except (OSError, json.JSONDecodeError):
+        return None
+
+
 def _scanner_manifest_index_identity(
     bot: dict, bot_id: int, side: str, timerange: str, timeframe: str
 ) -> dict:
     scanner = _scanner_config(bot, side) or {}
-    scanner_identity = {
-        key: value for key, value in scanner.items() if key != "grid_mode"
-    }
+    scanner_identity = _scanner_selection_identity(scanner)
     return {
-        "version": 2,
+        "version": 3,
         "bot_id": bot_id,
         "side": "hedge" if scanner.get("hedge_mode") else side,
         "timerange": timerange,
@@ -1293,32 +1358,31 @@ def _scanner_manifest_context(
     exchange_name = "binance"
     data_dir = _get_data_dir(exchange_name, trading_mode)
     scanner = _scanner_config(bot, side) or {}
-    scanner_identity = {
-        key: value for key, value in scanner.items() if key != "grid_mode"
-    }
+    scanner_identity = _scanner_selection_identity(scanner)
     settings = _scanner_filter_settings(bot, side) or {}
     data_signature = []
-    candle_specs = [("4h", trading_mode)]
+    # 4h 参与选币打分、1d 参与 smart_range 区间边界，两者内容变化都须使快照失效
+    candle_specs = [("4h", trading_mode), ("1d", trading_mode)]
     for pair in pairs:
         stem = _pair_to_filename(pair)
         for tf, candle_type in candle_specs:
             path = data_dir / f"{stem}-{tf}-{candle_type}.feather"
-            try:
-                stat = path.stat()
-                data_signature.append([path.name, stat.st_size, stat.st_mtime_ns])
-            except OSError:
-                data_signature.append([path.name, None, None])
+            data_signature.append(_file_content_signature(path))
     if settings.get("mcap_top_n"):
-        # 市值代理依赖流通供应量缓存，文件更新需使快照 manifest 失效重算
+        # 市值代理依赖流通供应量：用供应量值内容哈希进签名（非缓存文件 stat），
+        # 缓存文件被重写但数值不变时不误失效，数值变化时必然失效重算。
         try:
-            stat = _MCAP_SUPPLY_CACHE_PATH.stat()
-            data_signature.append(
-                [_MCAP_SUPPLY_CACHE_PATH.name, stat.st_size, stat.st_mtime_ns]
-            )
-        except OSError:
-            data_signature.append([_MCAP_SUPPLY_CACHE_PATH.name, None, None])
+            supplies_cached = json.loads(
+                _MCAP_SUPPLY_CACHE_PATH.read_text(encoding="utf-8")
+            ).get("supplies") or {}
+        except (OSError, json.JSONDecodeError):
+            supplies_cached = {}
+        supplies_digest = hashlib.sha256(
+            json.dumps(supplies_cached, sort_keys=True, default=str).encode("utf-8")
+        ).hexdigest()
+        data_signature.append([_MCAP_SUPPLY_CACHE_PATH.name, supplies_digest])
     identity = {
-        "version": 2,
+        "version": 3,
         "bot_id": bot_id,
         "side": "hedge" if scanner.get("hedge_mode") else side,
         "timerange": timerange,
@@ -1381,11 +1445,7 @@ def _funding_data_signature(pairs: list[str], data_dir: Path, include_funding: b
         stem = _pair_to_filename(pair)
         for tf in (LEGACY_FUNDING_RATE_TIMEFRAME, FUNDING_RATE_TIMEFRAME):
             path = data_dir / f"{stem}-{tf}-funding_rate.feather"
-            try:
-                stat = path.stat()
-                signature.append([path.name, stat.st_size, stat.st_mtime_ns])
-            except OSError:
-                signature.append([path.name, None, None])
+            signature.append(_file_content_signature(path))
     return signature
 
 
@@ -1413,7 +1473,7 @@ def _load_selection_store(path: Path, selection_identity: dict) -> dict:
         store = json.loads(path.read_text(encoding="utf-8"))
     except (OSError, json.JSONDecodeError):
         return {}
-    if store.get("version") != 3 or store.get("identity") != selection_identity:
+    if store.get("version") != 4 or store.get("identity") != selection_identity:
         return {}
     cutoffs = store.get("cutoffs")
     if not isinstance(cutoffs, dict):
@@ -1440,7 +1500,7 @@ def _save_selection_store(path: Path, selection_identity: dict, cutoffs: dict) -
     temporary.write_text(
         json.dumps(
             {
-                "version": 3,
+                "version": 4,
                 "identity": selection_identity,
                 "cutoffs": cutoffs,
             },
@@ -1726,7 +1786,7 @@ def _precompute_historical_scanner(
         mcap_supplies = _pair_mcap_supplies(pairs, supplies)
 
     selection_identity = {
-        "version": 3,
+        "version": 4,
         "side": identity["side"],
         "trading_mode": identity["trading_mode"],
         "scanner": identity["scanner"],
@@ -1902,7 +1962,7 @@ def _precompute_historical_scanner(
     temporary_snapshots.write_text("\n".join(snapshots) + "\n", encoding="utf-8")
     os.replace(temporary_snapshots, snapshots_path)
     manifest = {
-        "version": 2,
+        "version": 3,
         "identity": identity,
         "source": "local Freqtrade feather cache (4h OHLCV; optional historical funding)",
         "candidate_pairs": pairs,
@@ -1928,6 +1988,11 @@ def _precompute_historical_scanner(
             if settings.get("mcap_top_n")
             else "disabled"
         ),
+        # 溯源/冻结：本次选币实际使用的流通供应量（pair→supply）随 manifest 落盘，
+        # 配置准备阶段复用此冻结值而非重拉当前值，保证同快照可复现；
+        # fetched_at 记录拉取时点（CoinGecko 缓存时间），供报告审计。
+        "mcap_supplies": mcap_supplies or {},
+        "mcap_supplies_fetched_at": _mcap_supply_cache_fetched_at() if mcap_top_n > 0 else None,
     }
     temporary_manifest = manifest_path.with_suffix(".json.tmp")
     manifest_path.parent.mkdir(parents=True, exist_ok=True)
@@ -2036,19 +2101,28 @@ def _prepare_backtest_config(
     else:
         custom_params.pop("historical_scanner_universe", None)
         custom_params.pop("historical_scanner_snapshots", None)
-    # 市值 TopN 启用时注入流通供应量映射，供策略侧 fallback 重算路径
-    # 使用与预计算相同的「已收盘价 x 当前供应量」proxy 口径
+    # 市值 TopN 启用时注入流通供应量映射，供策略侧 fallback 重算路径。
+    # 优先复用 manifest 冻结值（与预计算选币同一组供应量，跨缓存刷新也可复现）；
+    # 仅旧 manifest 无冻结值时才拉当前 CoinGecko 缓存补齐。
     settings = _scanner_filter_settings(bot, side)
     if settings and settings["mcap_top_n"] > 0:
-        supplies = _fetch_circulating_supplies()
         supply_pairs = (
             manifest["candidate_pairs"]
             if manifest
             else exchange_config["pair_whitelist"]
         )
-        custom_params["historical_mcap_supplies"] = (
-            _pair_mcap_supplies(supply_pairs, supplies) if supplies else {}
-        )
+        frozen_supplies = manifest.get("mcap_supplies") if manifest else None
+        if isinstance(frozen_supplies, dict) and frozen_supplies:
+            custom_params["historical_mcap_supplies"] = {
+                pair: frozen_supplies[pair]
+                for pair in supply_pairs
+                if pair in frozen_supplies
+            }
+        else:
+            supplies = _fetch_circulating_supplies()
+            custom_params["historical_mcap_supplies"] = (
+                _pair_mcap_supplies(supply_pairs, supplies) if supplies else {}
+            )
     else:
         custom_params.pop("historical_mcap_supplies", None)
     for pairlist in config.get("pairlists", []):
@@ -4867,7 +4941,9 @@ async def download_data_start(bot_id: int, req: DownloadDataRequest):
                 f"有效资金费率数据 {manifest['available_funding_count']} 个，"
                 f"缺失资金费率数据 {manifest['missing_funding_count']} 个，"
                 f"历史时点 {manifest['snapshot_count']} 个，"
-                f"交易对并集 {len(manifest['selected_union'])} 个。\n"
+                f"交易对并集 {len(manifest['selected_union'])} 个，"
+                f"供应量冻结时点 {manifest.get('mcap_supplies_fetched_at') or '未启用市值过滤'}，"
+                f"manifest {manifest.get('snapshot_path')}。\n"
             )
             job.set_progress(
                 "历史名单预计算完成",
@@ -4992,6 +5068,11 @@ async def download_data_start(bot_id: int, req: DownloadDataRequest):
                 "missing_funding_count": manifest["missing_funding_count"],
                 "selected_union_count": len(selected_pairs),
                 "snapshot_count": manifest["snapshot_count"],
+                # 溯源：同一配置回放时可与历史报告对比候选池/入选集/数据签名是否漂移
+                "candidate_pairs": manifest.get("candidate_pairs"),
+                "selected_union": selected_pairs,
+                "mcap_supplies_fetched_at": manifest.get("mcap_supplies_fetched_at"),
+                "data_signature": (manifest.get("identity") or {}).get("data"),
                 "screening_files": len(screen_tasks),
                 "screening_files_completed": screening_completed,
                 "trading_files": len(trade_tasks),
