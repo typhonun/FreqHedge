@@ -703,6 +703,13 @@
             </el-button>
           </el-alert>
 
+          <div v-if="backtestJobId && !backtesting" class="bt-progress__actions" style="margin-bottom:8px;">
+            <span style="font-size:12px;color:var(--el-text-color-secondary);">上次回测已保存在服务端日志（30 分钟内）</span>
+            <el-button size="small" text :icon="View" @click="toggleBacktestLogs">
+              {{ backtestLogsVisible ? '隐藏上次回测日志' : '查看上次回测日志' }}
+            </el-button>
+          </div>
+
           <pre
             v-if="!backtesting && backtestLogsVisible"
             ref="backtestLogPanel"
@@ -849,6 +856,16 @@
                   @click="handleDownloadBacktestLogs"
                 >
                   {{ downloadingLogs ? '生成中…' : '下载回测日志' }}
+                </el-button>
+                <el-button
+                  class="bt-report-button"
+                  type="info"
+                  size="small"
+                  text
+                  :icon="View"
+                  @click="toggleBacktestLogs"
+                >
+                  {{ backtestLogsVisible ? '隐藏回测日志' : '查看回测日志' }}
                 </el-button>
               </div>
             </div>
@@ -2316,9 +2333,15 @@ const restoreActiveJobs = async () => {
     const jobs = result?.jobs || []
     let foundDownload = false
     let foundBacktest = false
+    // 最近已完成任务（后端保留 30 分钟）：只认领 jobId 供「查看上次日志」，不启动轮询、不覆盖进行中任务
+    const latestFinished = { download: null, backtest: null }
 
     for (const job of jobs) {
-      if (job.status !== 'running' && job.status !== 'pending') continue
+      if (job.status !== 'running' && job.status !== 'pending') {
+        const kind = job.kind === 'download' ? 'download' : 'backtest'
+        if (!latestFinished[kind]) latestFinished[kind] = job.job_id
+        continue
+      }
 
       if (job.kind === 'download') {
         foundDownload = true
@@ -2347,14 +2370,24 @@ const restoreActiveJobs = async () => {
       }
     }
 
-    // API 成功但没有运行中任务：清理 sessionStorage 兜底
+    // 无运行任务时改认领最近完成任务（否则刷新后 toggleBacktestLogs 因 jobId 为空失效）
     if (!foundDownload) {
-      clearJobId('download', id)
-      if (!downloading.value) downloadJobId.value = null
+      if (latestFinished.download && !downloading.value) {
+        downloadJobId.value = latestFinished.download
+        saveJobId('download', id, latestFinished.download)
+      } else {
+        clearJobId('download', id)
+        if (!downloading.value) downloadJobId.value = null
+      }
     }
     if (!foundBacktest) {
-      clearJobId('backtest', id)
-      if (!backtesting.value) backtestJobId.value = null
+      if (latestFinished.backtest && !backtesting.value) {
+        backtestJobId.value = latestFinished.backtest
+        saveJobId('backtest', id, latestFinished.backtest)
+      } else {
+        clearJobId('backtest', id)
+        if (!backtesting.value) backtestJobId.value = null
+      }
     }
   } catch (e) {
     console.warn('[restore jobs] API 查询失败，尝试 sessionStorage 兜底', e)

@@ -19,7 +19,7 @@
             />
           </div>
         </div>
-        <div class="filter-hint">市值 TopN 设为 0 可关闭市值过滤；历史回测使用「已收盘价 × 流通供应量」在永续全集内排名，与实盘全球榜口径略有差异。</div>
+        <div class="filter-hint">市值 TopN 设为 0 可关闭市值过滤；历史回测使用「已收盘价 × 流通供应量」在永续全集内排名。</div>
       </div>
 
       <div class="control-block">
