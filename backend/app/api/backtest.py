@@ -26,10 +26,13 @@ from app.core.strategy_registry import get_strategy, strategy_class
 from app.services import backtest_job
 from app.services.backtest_config import (
     FREQTRADE_EXE,
+    _backtest_universe_candidates,
     _backtest_universe_pairs,
+    _bot_pairs,
     _combo_profit_groups,
     _download_timeframes,
     _extend_timerange_start,
+    _filter_download_pairs,
     _get_htf_timeframes,
     _grid_grid_config,
     _grid_range_warmup_days,
@@ -39,6 +42,7 @@ from app.services.backtest_config import (
     _preflight_backtest_config,
     _require_config_path,
     _require_futures_backtest,
+    _require_historic_market_cap_support,
     _resolve_backtest_side,
     _scanner_config,
     _scanner_filter_settings,
@@ -66,18 +70,26 @@ from app.services.backtest_job import (
     run_pipeline_async,
 )
 from app.services.backtest_report import (
+    _build_backtest_report_text,
     _cleanup_old_results,
     _daily_trade_ratios,
     _equity_curve_ratios,
     _find_latest_backtest_result,
     _merge_hedge_results,
+    _note_data_usage,
     _parse_stdout_report,
     _parse_summary,
     _read_backtest_result_json,
     _read_wallet_equity_curve,
+    _replay_hedge_combo_triggers,
+    _report_timestamp_ms,
     _run_freqtrade_backtest,
+    _safe_float,
+    _safe_int,
+    _usage_stems_for,
+    schedule_retention_cleanup,
 )
-from app.services.backtest_scanner import _precompute_historical_scanner
+from app.services.backtest_scanner import _load_scanner_manifest, _precompute_historical_scanner
 from app.services.bot_manager import BotManager
 from app.services.config_service import BASE_TEMPLATE, ConfigService
 from config.settings import BASE_DIR, FREQTRADE_DIR
