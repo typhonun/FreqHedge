@@ -99,15 +99,8 @@
       </el-button>
     </el-alert>
 
-    <div v-if="backtestJobId && !backtesting" class="bt-progress__actions" style="margin-bottom:8px;">
-      <span style="font-size:12px;color:var(--el-text-color-secondary);">上次回测已保存在服务端日志（30 分钟内）</span>
-      <el-button size="small" text :icon="View" @click="toggleBacktestLogs">
-        {{ backtestLogsVisible ? '隐藏上次回测日志' : '查看上次回测日志' }}
-      </el-button>
-    </div>
-
     <pre
-      v-if="!backtesting && backtestLogsVisible"
+      v-if="backtestError && backtestLogsVisible"
       ref="backtestLogPanel"
       class="bt-log-view"
       @scroll="handleBacktestLogScroll"
@@ -605,7 +598,11 @@ function bridge(key) {
       const v = props.jobs[key]
       return v && typeof v === 'object' && 'value' in v ? v.value : v
     },
-    set: (v) => { props.jobs[key] = v },
+    set: (v) => {
+      const target = props.jobs[key]
+      if (target && typeof target === 'object' && 'value' in target) target.value = v
+      else props.jobs[key] = v
+    },
   })
 }
 const backtesting = bridge('backtesting')
