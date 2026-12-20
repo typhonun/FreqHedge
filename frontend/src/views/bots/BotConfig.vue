@@ -574,6 +574,9 @@ const loadLiveBalance = async () => {
   }
 }
 
+const loaded = ref(false)
+const isInitialLoaded = ref(false)
+
 watch(
   [modeStore.mode, () => botBaseInfo.value.exchangeAccountId, () => botBaseInfo.value.tradingMode],
   async () => {
@@ -588,10 +591,6 @@ watch(
     }
   }
 )
-
-
-const loaded = ref(false)
-const isInitialLoaded = ref(false)
 
 /* ══════════════════════════════════════════════════════════════════
  * 8. 方向相关字段
@@ -966,6 +965,9 @@ watch(pairSelectMode, (mode, oldMode) => {
  * 15. 回测（编排已外提至 composables/useBacktestJobs.js，P1-4A；
  * 此处装配：依赖注入 + 回测结束补同步接线）
  * ══════════════════════════════════════════════════════════════════ */
+// loaded/isInitialLoaded 必须在所有 watch/getter 求值之前声明：
+// watch 回调引用它们虽属惰性，但 9.5/15 装配注入对象在 setup 期立即读取
+// loaded（经 useBotSaveFlow 的 deps.loaded），TDZ 会抛 ReferenceError。
 const backtestJobs = useBacktestJobs({
   botId,
   getSyncConfig: (opts) => syncConfig(opts),
