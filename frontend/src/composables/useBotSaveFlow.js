@@ -121,6 +121,19 @@ export function useBotSaveFlow(deps) {
     const acct = getExchangeAccount(botBaseInfo.value.exchangeAccountId)
     const dryRun = isDryRun.value
 
+    // ★ scanner 模式统一守护：scannerTargets ref 在「未经扫描器确认」或「详情
+    // 加载未初始化」时值为 0；直接把 0 盖写到 cfg.scanner_target_* 会清零目标
+    // 数量，后端 _check_scanner_targets 据此抛 422。仅当 ref>0 时才覆盖，
+    // 否则保留 cfg 里已加载的持久化值。Grid 与 DCA 两条分支共用。
+    if (pairSelectMode.value === 'scanner') {
+      const st = scannerTargets.value
+      const cfg = strategyType.value === 'grid' ? strategyConfig.grid : strategyConfig.pair_switch
+      if (cfg) {
+        if (Number(st.long) > 0) cfg.scanner_target_long = Number(st.long)
+        if (Number(st.short) > 0) cfg.scanner_target_short = Number(st.short)
+      }
+    }
+
     const isGridScanner = ['scanner', 'hedge'].includes(pairSelectMode.value) && strategyType.value === 'grid'
 
     if (strategyType.value === 'dca') {
@@ -608,10 +621,14 @@ export function useBotSaveFlow(deps) {
     }
   }
 
-  const syncConfig = async ({ silent = true } = {}) => {
+    const syncConfig = async ({ silent = true } = {}) => {
     if (!botId.value || !loaded.value) return false
     if (botBaseInfo.value.capital == null || Number(botBaseInfo.value.capital) <= 0) return false
     if (!isDryRun.value && !botBaseInfo.value.exchangeAccountId) return false
+
+    // 基线未初始化（新建未保存走 createBot、编辑页首屏 loadBotDetail 未完成）时
+    // 快照为空，buildPayload 的 scanner_target_* 将以 0 发出，导致后端 422。
+    if (!savedPayload.value) return false
 
     if (strategyType.value === 'grid') {
       if (minGridCapital.value <= 0) {

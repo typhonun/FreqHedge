@@ -1,6 +1,5 @@
 <template>
   <el-card class="backtest-card" shadow="never" :class="{ 'is-running': isAnyRunning }">
-  <el-card class="backtest-card" shadow="never" :class="{ 'is-running': isAnyRunning }">
     <template #header>
       <div class="bt-header">
         <span class="bt-header__title">回测</span>
@@ -586,7 +585,6 @@
         </el-button>
       </div>
     </div>
-  </el-card>
   </el-card>
 </template>
 
