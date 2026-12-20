@@ -745,6 +745,11 @@ const formatElapsed = (sec) => {
   return `${m}m ${r}s`
 }
 
+/** 策略面板 @save 占位回显（策略参数变更即时由实时同步落库，无需整表保存）。 */
+const handleSaveStrategy = () => {
+  ElMessage.success('策略已更新')
+}
+
 /**
  * 退出原因枚举 → 中文标签
  * 对应后端 DcaTpBotBase 里 order_filled / custom_exit 写入的 tag

@@ -1256,6 +1256,7 @@ export function useBacktestJobs(deps) {
     hedgeLegProfitText,
     // 方法
     fetchJobLogs,
+    formatElapsed,
     handleDownloadLogScroll,
     handleBacktestLogScroll,
     toggleDownloadLogs,

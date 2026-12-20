@@ -592,6 +592,7 @@
 
 <script setup>
 import { computed } from 'vue'
+import { Loading, Calendar, InfoFilled } from '@element-plus/icons-vue'
 
 const props = defineProps({
   jobs: { type: Object, required: true },
