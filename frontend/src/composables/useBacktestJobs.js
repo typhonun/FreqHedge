@@ -1002,12 +1002,26 @@ export function useBacktestJobs(deps) {
 
   const handleCancelBacktest = async () => {
     if (!backtestJobId.value || !botId.value) return
+    const id = botId.value
+    const jobId = backtestJobId.value
     try {
-      await cancelBacktest(botId.value, backtestJobId.value)
+      await cancelBacktest(id, jobId)
       ElMessage.info('已请求取消回测')
     } catch (e) {
       logger.error(e)
+      clearBacktestTimers()
+      backtesting.value = false
+      clearJobId('backtest', id)
+      backtestJobId.value = null
+      ElMessage.warning('任务已丢失（后端可能已重启），已在本地清理状态')
+      return
     }
+    // 后端取消是置状态 + 杀子进程；本地立即回落，避免轮询失败时界面粘住
+    clearBacktestTimers()
+    backtesting.value = false
+    clearJobId('backtest', id)
+    backtestJobId.value = null
+    backtestStage.value = '已取消'
   }
 
   const handleDownloadBacktestReport = async () => {
@@ -1183,12 +1197,25 @@ export function useBacktestJobs(deps) {
 
   const handleCancelDownload = async () => {
     if (!downloadJobId.value || !botId.value) return
+    const id = botId.value
+    const jobId = downloadJobId.value
     try {
-      await cancelDownload(botId.value, downloadJobId.value)
+      await cancelDownload(id, jobId)
       ElMessage.info('已请求取消下载')
     } catch (e) {
       logger.error(e)
+      clearDownloadTimers()
+      downloading.value = false
+      clearJobId('download', id)
+      downloadJobId.value = null
+      ElMessage.warning('任务已丢失（后端可能已重启），已在本地清理状态')
+      return
     }
+    clearDownloadTimers()
+    downloading.value = false
+    clearJobId('download', id)
+    downloadJobId.value = null
+    downloadStage.value = '已取消'
   }
 
   const setOnBacktestResync = (fn) => {

@@ -599,11 +599,14 @@ const props = defineProps({
 })
 
 // jobs 对象包含全部回测/下载状态与方法；模板原样引用各名字，
-// 通过本地 computed 桥逐个还原（只读透传，写入经 jobs.* 触发）。
-const j = computed(() => props.jobs)
+// 通过本地 computed 桥逐个还原。⚠️ bridge 的 get 必须解包 ref（jobs[key] 本身
+// 是 ref 时模板拿到的是 ref 对象：v-if 恒真、Math.round(ref)=NaN）。
 function bridge(key) {
   return computed({
-    get: () => props.jobs[key],
+    get: () => {
+      const v = props.jobs[key]
+      return v && typeof v === 'object' && 'value' in v ? v.value : v
+    },
     set: (v) => { props.jobs[key] = v },
   })
 }
