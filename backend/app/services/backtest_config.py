@@ -1059,9 +1059,12 @@ def _prepare_backtest_config(
             bot, bot_id, side, timerange, timeframe
         )
     if require_scanner_manifest and manifest is None:
+        from app.services.backtest_scanner import _latest_scanner_manifest_hint
+        hint = _latest_scanner_manifest_hint(bot, bot_id, side)
         raise HTTPException(
             400,
-            "动态白名单筛选数据尚未准备好或配置已变化，请先按当前区间和周期重新下载数据。",
+            "动态白名单筛选数据尚未准备好或配置已变化，请按当前区间和周期重新下载数据。"
+            + (f" {hint}" if hint else ""),
         )
     exchange_config = config.setdefault("exchange", {})
     exchange_config["pair_whitelist"] = (
@@ -1191,9 +1194,12 @@ def _default_timerange() -> str:
             bot, bot_id, side, timerange, timeframe
         )
     if require_scanner_manifest and manifest is None:
+        from app.services.backtest_scanner import _latest_scanner_manifest_hint
+        hint = _latest_scanner_manifest_hint(bot, bot_id, side)
         raise HTTPException(
             400,
-            "动态白名单筛选数据尚未准备好或配置已变化，请先按当前区间和周期重新下载数据。",
+            "动态白名单筛选数据尚未准备好或配置已变化，请按当前区间和周期重新下载数据。"
+            + (f" {hint}" if hint else ""),
         )
     exchange_config = config.setdefault("exchange", {})
     exchange_config["pair_whitelist"] = (

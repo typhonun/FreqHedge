@@ -272,6 +272,42 @@ def _load_scanner_manifest(
     return manifest
 
 
+def _latest_scanner_manifest_hint(bot: dict, bot_id: int, side: str) -> str:
+    """找出与当前 bot/side 的 scanner 身份一致的最近一次 manifest 区间，
+    供回测失败文案提示用户用同一区间回测或重新下载。无匹配返回空串。"""
+    root = FREQTRADE_DIR / "user_data" / "backtest_results" / "historical_scanner"
+    if not root.exists():
+        return ""
+    scanner = _scanner_config(bot, side)
+    if scanner is None:
+        return ""
+    try:
+        from app.services.backtest_scanner import _scanner_selection_identity as _ident_fn
+    except Exception:
+        return ""
+    want = _ident_fn(scanner)
+    best = None
+    for idx_path in root.glob("*.index.json"):
+        try:
+            idx = json.loads(idx_path.read_text(encoding="utf-8"))
+        except (OSError, json.JSONDecodeError):
+            continue
+        ident = idx.get("identity") or {}
+        if ident.get("bot_id") != bot_id or ident.get("side") != side:
+            continue
+        if (ident.get("scanner") or {}) != want:
+            continue
+        tr, tf = ident.get("timerange"), ident.get("timeframe")
+        if not tr or not tf:
+            continue
+        mtime = idx_path.stat().st_mtime
+        if best is None or mtime > best[0]:
+            best = (mtime, tr, tf)
+    if best is None:
+        return ""
+    return f"最近一次可用区间为 {best[1]}（周期 {best[2]}），请用该区间重新回测，或重新下载数据。"
+
+
 def _funding_data_signature(pairs: list[str], data_dir: Path, include_funding: bool) -> list:
     """资金费率 feather 文件指纹：funding 参与选币打分，数据更新须使快照复用失效。"""
     if not include_funding:

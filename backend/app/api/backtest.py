@@ -744,6 +744,17 @@ async def download_data_start(bot_id: int, req: DownloadDataRequest):
                     trade_tasks, data_dir, "交易周期数据"
                 ),
             )
+            # ★ 阶段间签名保护：阶段 1 预计算已对 4h/1d 文件签名冻结，
+            # 阶段 2 若再下载同文件（区间重叠时 freqtrade 会重写 feather 并追加新 K 线），
+            # 签名即失效、回测必然报「数据尚未准备好」。故对已覆盖的任务直接过滤，
+            # 仅下载真正缺失的 (pair, tf)；计数仍按全量 trade_tasks 统计。
+            trade_tasks = [
+                t for t in trade_tasks if not t.get("covered")
+            ]
+            job.append_log(
+                "[Stage2] 已过滤阶段 1 已覆盖的回测周期文件，"
+                f"待下载 {len(trade_tasks)} 个。\n"
+            )
             trade_specs = [
                 {
                     "config_path": trade_config,
