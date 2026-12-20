@@ -1276,6 +1276,7 @@ import { Aim } from '@element-plus/icons-vue'
 import { useBotStore } from '@/stores/botStore.js'
 import { useModeStore } from '@/stores/modeStore'
 import axios from 'axios'
+import { logger } from '@/utils/logger'
 
 /* ══════════════════════════════════════════════════════════════════
  * 2. 常量 / 路由 / Store
@@ -2354,7 +2355,7 @@ const restoreActiveJobs = async () => {
           downloadProgressTotal.value = job.progress_total || 0
           saveJobId('download', id, job.job_id)
           startDownloadPolling(id, job.job_id)
-          console.log('[restore] 恢复下载任务', job.job_id)
+          logger.log('[restore] 恢复下载任务', job.job_id)
         }
       } else if (job.kind === 'backtest') {
         foundBacktest = true
@@ -2365,7 +2366,7 @@ const restoreActiveJobs = async () => {
           backtestPercent.value = job.percent || 0
           saveJobId('backtest', id, job.job_id)
           startPolling(id, job.job_id)
-          console.log('[restore] 恢复回测任务', job.job_id)
+          logger.log('[restore] 恢复回测任务', job.job_id)
         }
       }
     }
@@ -2398,14 +2399,14 @@ const restoreActiveJobs = async () => {
         downloadJobId.value = savedDownloadJobId
         downloading.value = true
         startDownloadPolling(id, savedDownloadJobId)
-        console.log('[restore] sessionStorage 恢复下载任务', savedDownloadJobId)
+        logger.log('[restore] sessionStorage 恢复下载任务', savedDownloadJobId)
       }
       const savedBacktestJobId = loadJobId('backtest', id)
       if (savedBacktestJobId && !backtesting.value) {
         backtestJobId.value = savedBacktestJobId
         backtesting.value = true
         startPolling(id, savedBacktestJobId)
-        console.log('[restore] sessionStorage 恢复回测任务', savedBacktestJobId)
+        logger.log('[restore] sessionStorage 恢复回测任务', savedBacktestJobId)
       }
     }
   }
@@ -2926,7 +2927,7 @@ const revertToSnapshot = async () => {
     } else {
       await axios.put(`${API}/bots/${botId.value}`, savedPayload.value)
     }
-    console.log('[leave] 已恢复到上次保存状态')
+    logger.log('[leave] 已恢复到上次保存状态')
   } catch (e) {
     console.warn('[leave] 恢复失败', e)
   }
@@ -3204,7 +3205,7 @@ watch(
 
     if (backtesting.value) {
       configDirtyDuringBacktest.value = true
-      console.log('[backtest] 回测中，配置改动已记录待同步')
+      logger.log('[backtest] 回测中，配置改动已记录待同步')
       return
     }
 
@@ -3311,7 +3312,7 @@ watch(
     }
 
     strategyConfig.side = configDir            // ★ localConfig → strategyConfig
-    console.log(`[direction] 切换到 ${configDir}，已换入方向相关字段`)
+    logger.log(`[direction] 切换到 ${configDir}，已换入方向相关字段`)
   }
 )
 
@@ -3666,7 +3667,7 @@ const startPolling = (id, jobId) => {
           configDirtyDuringBacktest.value = false
           try {
             await syncConfig()
-            console.log('[backtest] 回测结束，已补同步 config')
+            logger.log('[backtest] 回测结束，已补同步 config')
           } catch (e) {
             console.warn('[backtest] 回测结束补同步失败', e)
           }
@@ -4180,7 +4181,7 @@ const discardDraftIfNeeded = async () => {
   if (!botId.value) return
   try {
     await axios.delete(`${API}/bots/${botId.value}/draft`)
-    console.log('[leave] 已清理草稿', botId.value)
+    logger.log('[leave] 已清理草稿', botId.value)
   } catch (e) {
     console.warn('[leave] 清理草稿失败', e)
   }
