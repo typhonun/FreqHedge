@@ -1,0 +1,3116 @@
+<template>
+  <el-card class="backtest-card" shadow="never" :class="{ 'is-running': isAnyRunning }">
+  <el-card class="backtest-card" shadow="never" :class="{ 'is-running': isAnyRunning }">
+    <template #header>
+      <div class="bt-header">
+        <span class="bt-header__title">回测</span>
+        <div class="bt-date-picker">
+          <el-radio-group
+            v-model="rangePreset"
+            size="small"
+            @change="onPresetChange"
+          >
+            <el-radio-button value="7">7天</el-radio-button>
+            <el-radio-button value="30">30天</el-radio-button>
+            <el-radio-button value="60">60天</el-radio-button>
+            <el-radio-button value="90">90天</el-radio-button>
+            <el-radio-button value="180">半年</el-radio-button>
+            <el-radio-button value="365">一年</el-radio-button>
+            <el-radio-button value="custom">自定义</el-radio-button>
+          </el-radio-group>
+
+          <div v-if="rangePreset === 'custom'" class="bt-date-row">
+            <el-date-picker
+              v-model="customStart"
+              type="date"
+              placeholder="开始日期"
+              value-format="YYYYMMDD"
+              format="YYYY-MM-DD"
+              :disabled-date="disabledStartDate"
+              :disabled="backtesting"
+              size="small"
+              class="bt-date-single"
+              @change="onCustomDateChange"
+            />
+
+            <span class="bt-range-sep">至</span>
+
+            <el-date-picker
+              v-model="customEnd"
+              type="date"
+              placeholder="结束日期"
+              value-format="YYYYMMDD"
+              format="YYYY-MM-DD"
+              :disabled-date="disabledEndDate"
+              :disabled="backtesting"
+              size="small"
+              class="bt-date-single"
+              @change="onCustomDateChange"
+            />
+          </div>
+
+          <div class="bt-range-display">
+            <span class="bt-range-display__label">当前区间（滚动窗口）：</span>
+            <span class="bt-range-display__value">{{ displayRange }}</span>
+          </div>
+        </div>
+      </div>
+    </template>
+
+    <el-alert
+      v-if="downloadExcludedPairs.length && !isAnyRunning"
+      class="bt-preflight-alert"
+      type="warning"
+      :closable="true"
+      :title="`下载预检已过滤 ${downloadExcludedPairs.length} 个不支持的交易对`"
+      :description="downloadExcludedSummary"
+      @close="downloadExcludedPairs = []"
+    />
+
+    <el-alert
+      v-if="backtestExcludedPairs.length && !isAnyRunning"
+      class="bt-preflight-alert"
+      type="warning"
+      :closable="true"
+      :title="`预检已过滤 ${backtestExcludedPairs.length} 个交易对`"
+      :description="backtestExcludedSummary"
+      @close="backtestExcludedPairs = []"
+    />
+
+    <el-alert
+      v-if="backtestError && !isAnyRunning"
+      class="bt-failure-alert"
+      type="error"
+      :closable="true"
+      title="回测失败"
+      @close="backtestError = ''"
+    >
+      <div v-if="backtestErrorStage" class="bt-failure__stage">
+        阶段：{{ backtestErrorStage }}
+      </div>
+      <pre class="bt-failure__text">{{ backtestError }}</pre>
+      <el-button
+        v-if="backtestJobId"
+        size="small"
+        text
+        :icon="View"
+        @click="toggleBacktestLogs"
+      >
+        {{ backtestLogsVisible ? '隐藏回测日志' : '查看回测日志' }}
+      </el-button>
+    </el-alert>
+
+    <div v-if="backtestJobId && !backtesting" class="bt-progress__actions" style="margin-bottom:8px;">
+      <span style="font-size:12px;color:var(--el-text-color-secondary);">上次回测已保存在服务端日志（30 分钟内）</span>
+      <el-button size="small" text :icon="View" @click="toggleBacktestLogs">
+        {{ backtestLogsVisible ? '隐藏上次回测日志' : '查看上次回测日志' }}
+      </el-button>
+    </div>
+
+    <pre
+      v-if="!backtesting && backtestLogsVisible"
+      ref="backtestLogPanel"
+      class="bt-log-view"
+      @scroll="handleBacktestLogScroll"
+    >{{ backtestLogText }}</pre>
+
+    <div v-if="downloading" class="bt-progress">
+      <el-progress
+        :percentage="Math.min(100, Math.round(downloadPercent))"
+        :stroke-width="10"
+        :status="downloadPercent >= 100 ? 'success' : undefined"
+        striped
+        striped-flow
+      >
+        <span class="bt-progress__pct">
+          {{ Math.round(downloadPercent) }}%
+        </span>
+      </el-progress>
+
+      <div class="bt-progress__row">
+        <span class="bt-progress__stage">
+          <el-icon class="is-loading"><Loading /></el-icon>
+          {{ downloadStage || '下载中…' }}
+        </span>
+        <span class="bt-progress__elapsed">
+          ⏱ {{ formatElapsed(downloadElapsed) }}
+        </span>
+        <span v-if="downloadProgressTotal" class="bt-progress__count">
+          {{ downloadProgressCurrent }}/{{ downloadProgressTotal }} 文件
+        </span>
+      </div>
+
+      <div class="bt-progress__tip">
+        多因子模式先准备全市场筛选数据，再下载历史入选交易对的回测周期；进度按数据文件统计
+      </div>
+
+      <div class="bt-progress__actions">
+        <el-button
+          size="small"
+          text
+          :icon="View"
+          @click="toggleDownloadLogs"
+        >
+          {{ downloadLogsVisible ? '隐藏日志' : '查看实时日志' }}
+        </el-button>
+        <el-button size="small" @click="handleCancelDownload">
+          取消下载
+        </el-button>
+      </div>
+      <pre
+        v-if="downloadLogsVisible"
+        ref="downloadLogPanel"
+        class="bt-log-view"
+        @scroll="handleDownloadLogScroll"
+      >{{ downloadLogText }}</pre>
+    </div>
+
+    <div v-else-if="backtesting" class="bt-progress">
+      <el-progress
+        :percentage="Math.min(100, Math.round(backtestPercent))"
+        :stroke-width="10"
+        :status="backtestPercent >= 100 ? 'success' : undefined"
+        striped
+        striped-flow
+      >
+        <span class="bt-progress__pct">
+          {{ Math.round(backtestPercent) }}%
+        </span>
+      </el-progress>
+
+      <div class="bt-progress__row">
+        <span class="bt-progress__stage">
+          <el-icon class="is-loading"><Loading /></el-icon>
+          {{ backtestStage || '准备中…' }}
+        </span>
+        <span class="bt-progress__elapsed">
+          ⏱ {{ formatElapsed(backtestElapsed) }}
+        </span>
+      </div>
+
+      <div class="bt-progress__tip">
+        回测运行中，可继续调整左侧参数；本次结果使用点「回测」瞬间的参数快照
+      </div>
+
+      <div class="bt-progress__actions">
+        <el-button
+          size="small"
+          text
+          :icon="View"
+          @click="toggleBacktestLogs"
+        >
+          {{ backtestLogsVisible ? '隐藏日志' : '查看实时日志' }}
+        </el-button>
+        <el-button size="small" @click="handleCancelBacktest">
+          取消回测
+        </el-button>
+      </div>
+      <pre
+        v-if="backtestLogsVisible"
+        ref="backtestLogPanel"
+        class="bt-log-view"
+        @scroll="handleBacktestLogScroll"
+      >{{ backtestLogText }}</pre>
+    </div>
+
+    <el-empty
+      v-else-if="!backtestResult && !backtestError"
+      :image-size="72"
+      description="选择时间区间后，点击下方「回测」按钮查看结果"
+    />
+
+    <div v-else-if="backtestResult" class="backtest-result">
+      <div class="bt-result-actions">
+        <div class="bt-result-actions__info">
+          <span class="bt-result-actions__title">回测结果</span>
+          <span
+            v-if="backtestResult.summary?.backtest_start"
+            class="bt-result-actions__range"
+          >
+            <el-icon><Calendar /></el-icon>
+            {{ backtestResult.summary.backtest_start }} ~ {{ backtestResult.summary.backtest_end }}
+          </span>
+        </div>
+        <div class="bt-result-actions">
+          <el-button
+            class="bt-report-button"
+            type="primary"
+            size="small"
+            :icon="Download"
+            :loading="downloadingReport"
+            title="下载包含汇总指标与逐笔订单明细的 TXT 报告"
+            @click="handleDownloadBacktestReport"
+          >
+            {{ downloadingReport ? '生成中…' : '下载回测报告' }}
+          </el-button>
+          <el-button
+            class="bt-report-button"
+            type="info"
+            size="small"
+            :icon="Download"
+            :loading="downloadingLogs"
+            title="下载回测运行日志"
+            @click="handleDownloadBacktestLogs"
+          >
+            {{ downloadingLogs ? '生成中…' : '下载回测日志' }}
+          </el-button>
+          <el-button
+            class="bt-report-button"
+            type="info"
+            size="small"
+            text
+            :icon="View"
+            @click="toggleBacktestLogs"
+          >
+            {{ backtestLogsVisible ? '隐藏回测日志' : '查看回测日志' }}
+          </el-button>
+        </div>
+      </div>
+
+      <!-- 对冲双腿回测：模式说明 + 两腿摘要 -->
+      <div v-if="backtestResult.hedge" class="bt-section bt-hedge">
+        <div class="bt-section__title">对冲双腿回测</div>
+        <el-alert
+          type="info"
+          :closable="false"
+          show-icon
+          class="bt-hedge__alert"
+        >
+          <template #title>
+            {{ backtestResult.hedge.switch_enabled
+              ? '共享钱包双腿 + 联合止盈换币（仿真）'
+              : (backtestResult.hedge.combo_close_enabled
+                ? '共享钱包双腿 + 联合止盈平仓（不换币）'
+                : '共享钱包双腿固定单币') }}
+          </template>
+          <div class="bt-hedge__desc">
+            {{ backtestResult.hedge.switch_enabled
+              ? '单策略同时回测多空两腿，共享同一钱包/时钟/风险敞口；组合利润触达目标时强平全部持仓，双腿空仓后按历史扫描排名换币。'
+              : (backtestResult.hedge.combo_close_enabled
+                ? '单策略同时回测多空两腿，共享同一钱包/时钟/风险敞口；组合利润触达目标时强平全部持仓，按配置不换币。'
+                : '单策略同时回测多空两腿，共享同一钱包/时钟/风险敞口；未启用联合止盈，不模拟平仓换币。') }}
+          </div>
+          <div v-if="backtestResult.hedge.group_name || backtestResult.hedge.pair || backtestResult.hedge.temporary" class="bt-hedge__meta">
+            <span v-if="backtestResult.hedge.temporary">草稿临时配置（未创建机器人）</span>
+            <span v-if="backtestResult.hedge.group_name">对冲组：{{ backtestResult.hedge.group_name }}</span>
+            <span v-if="backtestResult.hedge.pair">固定交易对：{{ backtestResult.hedge.pair }}</span>
+          </div>
+        </el-alert>
+        <div class="bt-hedge__legs">
+          <div
+            v-for="leg in (backtestResult.hedge.legs || [])"
+            :key="`${leg.bot_id || 'temp'}-${leg.side}`"
+            class="bt-hedge__leg"
+          >
+            <span class="bt-hedge__leg-name">{{ leg.label || leg.side }}</span>
+            <span>{{ hedgeLegTrades(leg) }} 笔</span>
+            <span :class="profitClass(hedgeLegProfit(leg))">
+              {{ hedgeLegProfitText(leg) }} USDT
+            </span>
+          </div>
+        </div>
+        <div
+          v-if="backtestResult.hedge.combo_replay"
+          class="bt-hedge__replay"
+        >
+          <div class="bt-hedge__replay-title">
+            {{ backtestResult.hedge.combo_replay.simulated ? '联合止盈仿真' : '联合止盈回放' }}：触发 {{ backtestResult.hedge.combo_replay.trigger_count || 0 }} 次
+            <span class="bt-hedge__replay-target">
+              （目标 {{ backtestResult.hedge.combo_replay.target_profit }} USDT{{ backtestResult.hedge.combo_replay.simulated ? '' : '，已实现盈亏口径' }}）
+            </span>
+          </div>
+          <div
+            v-if="!(backtestResult.hedge.combo_replay.events || []).length"
+            class="bt-hedge__replay-empty"
+          >
+            {{ backtestResult.hedge.combo_replay.simulated
+              ? '回测区间内组合权益未达到目标，未触发联合止盈。'
+              : '回放区间内组合已实现盈亏未达到目标，未触发联合止盈。' }}
+          </div>
+          <el-table
+            v-else
+            :data="backtestResult.hedge.combo_replay.events || []"
+            size="small"
+            max-height="320"
+          >
+            <el-table-column label="#" width="50" align="center">
+              <template #default="{ row }">{{ row.index }}</template>
+            </el-table-column>
+            <el-table-column label="触发时间(UTC)" min-width="160">
+              <template #default="{ row }">{{ row.time }}</template>
+            </el-table-column>
+            <el-table-column label="本轮利润" width="110" align="right">
+              <template #default="{ row }">
+                <span :class="profitClass(row.round_profit)">
+                  {{ Number(row.round_profit || 0).toFixed(2) }}
+                </span>
+              </template>
+            </el-table-column>
+            <el-table-column label="多腿" min-width="140">
+              <template #default="{ row }">
+                {{ (row.legs && row.legs.long && row.legs.long.current_pair) || '-' }}
+                <span class="bt-hedge__leg-state">
+                  {{ row.legs && row.legs.long && row.legs.long.flat ? '空仓' : '持仓' }}
+                </span>
+              </template>
+            </el-table-column>
+            <el-table-column label="空腿" min-width="140">
+              <template #default="{ row }">
+                {{ (row.legs && row.legs.short && row.legs.short.current_pair) || '-' }}
+                <span class="bt-hedge__leg-state">
+                  {{ row.legs && row.legs.short && row.legs.short.flat ? '空仓' : '持仓' }}
+                </span>
+              </template>
+            </el-table-column>
+            <el-table-column label="换币条件" width="120" align="center">
+              <template #default="{ row }">
+                <el-tag
+                  :type="(row.both_flat || row.simulated) ? 'success' : 'warning'"
+                  size="small"
+                >
+                  {{ row.simulated ? `已换币→${row.switch_pair || '-'}` : (row.both_flat ? '可直接换币' : `强平${row.force_close_count || 0}笔`) }}
+                </el-tag>
+              </template>
+            </el-table-column>
+          </el-table>
+          <div class="bt-hedge__replay-note">
+            {{ backtestResult.hedge.combo_replay.note }}
+            <template v-if="backtestResult.hedge.combo_replay.truncated">
+              （事件过多，仅展示前 100 条）
+            </template>
+          </div>
+        </div>
+      </div>
+
+      <div class="bt-summary">
+        <!-- ★ 新增：初始资金 -->
+        <div class="bt-metric">
+          <div class="bt-metric__label">初始资金 (USDT)</div>
+          <div class="bt-metric__value bt-metric__value--neutral">
+            {{ backtestResult.summary.starting_balance?.toFixed(2) }}
+          </div>
+        </div>
+
+        <!-- ★ 新增：结束资金 -->
+        <div class="bt-metric">
+          <div class="bt-metric__label">结束资金 (USDT)</div>
+          <div class="bt-metric__value" :class="profitClass(backtestResult.summary.final_balance - backtestResult.summary.starting_balance)">
+            {{ backtestResult.summary.final_balance?.toFixed(2) }}
+          </div>
+        </div>
+
+        <div class="bt-metric">
+          <div class="bt-metric__label">
+            总收益 (%)
+            <el-tooltip placement="top" content="回测区间内累计收益率">
+              <el-icon class="bt-metric__info"><InfoFilled /></el-icon>
+            </el-tooltip>
+          </div>
+          <div class="bt-metric__value" :class="profitClass(backtestResult.summary.total_profit_pct)">
+            {{ backtestResult.summary.total_profit_pct?.toFixed(2) }}%
+          </div>
+        </div>
+
+        <div class="bt-metric">
+          <div class="bt-metric__label">绝对收益 (USDT)</div>
+          <div class="bt-metric__value" :class="profitClass(backtestResult.summary.absolute_profit)">
+            {{ backtestResult.summary.absolute_profit?.toFixed(2) }}
+          </div>
+        </div>
+
+        <!-- 把年化移到这里，比较显眼 -->
+        <div class="bt-metric">
+          <div class="bt-metric__label">
+            年化收益 CAGR (%)
+            <el-tooltip placement="top" content="年化复合增长率">
+              <el-icon class="bt-metric__info"><InfoFilled /></el-icon>
+            </el-tooltip>
+          </div>
+          <div class="bt-metric__value" :class="profitClass(backtestResult.summary.cagr)">
+            {{ backtestResult.summary.cagr?.toFixed(2) }}%
+          </div>
+        </div>
+
+        <div class="bt-metric">
+          <div class="bt-metric__label">交易次数</div>
+          <div class="bt-metric__value">{{ backtestResult.summary.total_trades }}</div>
+        </div>
+        <div class="bt-metric">
+          <div class="bt-metric__label">胜率</div>
+          <div class="bt-metric__value">{{ backtestResult.summary.win_rate?.toFixed(1) }}%</div>
+        </div>
+        <div class="bt-metric">
+          <div class="bt-metric__label">
+            最大回撤（浮盈计算） (%)
+            <el-tooltip placement="top" content="含未实现盈亏的权益曲线从峰值的最大回落">
+              <el-icon class="bt-metric__info"><InfoFilled /></el-icon>
+            </el-tooltip>
+          </div>
+          <div class="bt-metric__value bt-metric__value--neutral">
+            {{ backtestResult.summary.max_drawdown?.toFixed(2) }}%
+          </div>
+        </div>
+        <div class="bt-metric">
+          <div class="bt-metric__label">
+            Sharpe（浮盈计算）
+            <el-tooltip placement="top" content="基于含未实现盈亏的权益曲线计算的风险调整后收益">
+              <el-icon class="bt-metric__info"><InfoFilled /></el-icon>
+            </el-tooltip>
+          </div>
+          <div class="bt-metric__value">{{ backtestResult.summary.sharpe?.toFixed(2) }}</div>
+          <div class="bt-metric__sub">
+            实盈计算: {{ backtestResult.summary.sharpe_realized?.toFixed(2) ?? '-' }}
+          </div>
+        </div>
+        <div class="bt-metric">
+          <div class="bt-metric__label">
+            Profit Factor
+            <el-tooltip placement="top" content="总盈利 / 总亏损">
+              <el-icon class="bt-metric__info"><InfoFilled /></el-icon>
+            </el-tooltip>
+          </div>
+          <div class="bt-metric__value">{{ backtestResult.summary.profit_factor_infinite ? '∞' : backtestResult.summary.profit_factor?.toFixed(2) }}</div>
+        </div>
+        <div class="bt-metric">
+          <div class="bt-metric__label">
+            Sortino（浮盈计算）
+            <el-tooltip placement="top" content="基于含未实现盈亏的权益曲线，仅考虑下行波动的风险调整收益">
+              <el-icon class="bt-metric__info"><InfoFilled /></el-icon>
+            </el-tooltip>
+          </div>
+          <div class="bt-metric__value">{{ backtestResult.summary.sortino?.toFixed(2) }}</div>
+          <div class="bt-metric__sub">
+            实盈计算: {{ backtestResult.summary.sortino_realized?.toFixed(2) ?? '-' }}
+          </div>
+        </div>
+      </div>
+
+      <div class="bt-section">
+        <div class="bt-section__title">交易对</div>
+        <el-table
+          :data="backtestResult.pairs"
+          size="small"
+          class="bt-table"
+          :header-cell-style="{ background: 'var(--el-fill-color-light)' }"
+        >
+          <el-table-column prop="pair" label="交易对" min-width="130" />
+          <el-table-column prop="trades" label="笔数" width="60" align="center" />
+          <el-table-column label="平均收益%" width="100" align="right">
+            <template #default="{ row }">
+              <span :class="profitClass(row.avg_profit_pct)">
+                {{ row.avg_profit_pct?.toFixed(2) }}
+              </span>
+            </template>
+          </el-table-column>
+          <el-table-column label="总收益 USDT" width="110" align="right">
+            <template #default="{ row }">
+              <span :class="profitClass(row.total_profit_usdt)">
+                {{ row.total_profit_usdt?.toFixed(2) }}
+              </span>
+            </template>
+          </el-table-column>
+          <el-table-column prop="avg_duration" label="平均持仓" width="130" />
+          <el-table-column label="胜率" width="80" align="right">
+            <template #default="{ row }">
+              {{ row.win_rate?.toFixed(1) }}%
+            </template>
+          </el-table-column>
+        </el-table>
+      </div>
+
+      <div class="bt-section">
+        <div class="bt-section__title">退出原因</div>
+        <el-table
+          :data="backtestResult.exit_reasons"
+          size="small"
+          class="bt-table"
+          :header-cell-style="{ background: 'var(--el-fill-color-light)' }"
+        >
+          <el-table-column label="退出原因" min-width="140">
+            <template #default="{ row }">
+              {{ exitReasonLabel(row.reason) }}
+            </template>
+          </el-table-column>
+          <el-table-column prop="exits" label="笔数" width="60" align="center" />
+          <el-table-column label="平均收益%" width="100" align="right">
+            <template #default="{ row }">
+              <span :class="profitClass(row.avg_profit_pct)">
+                {{ row.avg_profit_pct?.toFixed(2) }}
+              </span>
+            </template>
+          </el-table-column>
+          <el-table-column label="总收益 USDT" width="110" align="right">
+            <template #default="{ row }">
+              <span :class="profitClass(row.total_profit_usdt)">
+                {{ row.total_profit_usdt?.toFixed(2) }}
+              </span>
+            </template>
+          </el-table-column>
+          <el-table-column prop="avg_duration" label="平均持仓" width="130" />
+          <el-table-column label="胜率" width="80" align="right">
+            <template #default="{ row }">
+              {{ row.win_rate?.toFixed(1) }}%
+            </template>
+          </el-table-column>
+        </el-table>
+      </div>
+
+      <div v-if="equityCurve.length" class="bt-chart">
+        <div class="bt-chart__title">资金曲线（含浮动盈亏）</div>
+        <svg :viewBox="`0 0 ${chartWidth} ${chartHeight}`" class="bt-chart__svg">
+          <polyline
+            :points="equityCurvePoints"
+            fill="none"
+            stroke="var(--el-color-primary)"
+            stroke-width="2"
+          />
+        </svg>
+      </div>
+
+      <div class="bt-result-footer">
+        <el-button
+          type="primary"
+          :icon="Download"
+          :loading="downloadingReport"
+          @click="handleDownloadBacktestReport"
+        >
+          {{ downloadingReport ? '生成中…' : '下载回测报告' }}
+        </el-button>
+        <el-button
+          type="info"
+          :icon="Download"
+          :loading="downloadingLogs"
+          @click="handleDownloadBacktestLogs"
+        >
+          {{ downloadingLogs ? '生成中…' : '下载回测日志' }}
+        </el-button>
+      </div>
+    </div>
+  </el-card>
+  </el-card>
+</template>
+
+<script setup>
+import { computed } from 'vue'
+
+const props = defineProps({
+  jobs: { type: Object, required: true },
+})
+
+// jobs 对象包含全部回测/下载状态与方法；模板原样引用各名字，
+// 通过本地 computed 桥逐个还原（只读透传，写入经 jobs.* 触发）。
+const j = computed(() => props.jobs)
+function bridge(key) {
+  return computed({
+    get: () => props.jobs[key],
+    set: (v) => { props.jobs[key] = v },
+  })
+}
+const backtesting = bridge('backtesting')
+const backtestResult = bridge('backtestResult')
+const backtestJobId = bridge('backtestJobId')
+const backtestStage = bridge('backtestStage')
+const backtestPercent = bridge('backtestPercent')
+const backtestElapsed = bridge('backtestElapsed')
+const backtestError = bridge('backtestError')
+const backtestErrorStage = bridge('backtestErrorStage')
+const downloadingReport = bridge('downloadingReport')
+const downloadingLogs = bridge('downloadingLogs')
+const isAnyRunning = computed(() => props.jobs.isAnyRunning)
+const backtestExcludedPairs = bridge('backtestExcludedPairs')
+const backtestExcludedSummary = computed(() => props.jobs.backtestExcludedSummary)
+const downloadExcludedPairs = bridge('downloadExcludedPairs')
+const downloadExcludedSummary = computed(() => props.jobs.downloadExcludedSummary)
+const downloading = bridge('downloading')
+const downloadJobId = bridge('downloadJobId')
+const downloadStage = bridge('downloadStage')
+const downloadPercent = bridge('downloadPercent')
+const downloadElapsed = bridge('downloadElapsed')
+const downloadProgressCurrent = bridge('downloadProgressCurrent')
+const downloadProgressTotal = bridge('downloadProgressTotal')
+const downloadLogsVisible = bridge('downloadLogsVisible')
+const downloadLogText = bridge('downloadLogText')
+const downloadLogPanel = bridge('downloadLogPanel')
+const backtestLogsVisible = bridge('backtestLogsVisible')
+const backtestLogText = bridge('backtestLogText')
+const backtestLogPanel = bridge('backtestLogPanel')
+const rangePreset = bridge('rangePreset')
+const backtestRange = bridge('backtestRange')
+const customStart = bridge('customStart')
+const customEnd = bridge('customEnd')
+const displayRange = computed(() => props.jobs.displayRange)
+const equityCurve = computed(() => props.jobs.equityCurve)
+const equityCurvePoints = computed(() => props.jobs.equityCurvePoints)
+const hedgeLegTrades = (leg) => props.jobs.hedgeLegTrades(leg)
+const hedgeLegProfit = (leg) => props.jobs.hedgeLegProfit(leg)
+const hedgeLegProfitText = (leg) => props.jobs.hedgeLegProfitText(leg)
+const handleBacktest = () => props.jobs.handleBacktest()
+const handleCancelBacktest = () => props.jobs.handleCancelBacktest()
+const handleDownloadData = () => props.jobs.handleDownloadData()
+const handleCancelDownload = () => props.jobs.handleCancelDownload()
+const handleDownloadBacktestReport = () => props.jobs.handleDownloadBacktestReport()
+const handleDownloadBacktestLogs = () => props.jobs.handleDownloadBacktestLogs()
+const toggleDownloadLogs = () => props.jobs.toggleDownloadLogs()
+const toggleBacktestLogs = () => props.jobs.toggleBacktestLogs()
+const handleDownloadLogScroll = () => props.jobs.handleDownloadLogScroll()
+const handleBacktestLogScroll = () => props.jobs.handleBacktestLogScroll()
+const onPresetChange = (v) => props.jobs.onPresetChange(v)
+const onBacktestRangeChange = (v) => props.jobs.onBacktestRangeChange(v)
+const onCustomDateChange = () => props.jobs.onCustomDateChange()
+const disabledStartDate = (d) => props.jobs.disabledStartDate(d)
+const disabledEndDate = (d) => props.jobs.disabledEndDate(d)
+const formatElapsed = (s) => props.jobs.formatElapsed(s)
+</script>
+
+<style scoped>
+.backtest-card {
+  border-radius: 12px;
+}
+
+.backtest-card :deep(.el-card__header) {
+  padding: 10px 16px 12px;
+  background: var(--el-fill-color-light);
+}
+
+.backtest-card .bt-header__title {
+  font-size: 16px;
+}
+
+.backtest-card :deep(.el-radio-button__inner) {
+  font-size: 14px !important;
+  padding: 6px 12px;
+}
+
+.backtest-card :deep(.bt-date-single .el-input__inner) {
+  font-size: 13px;
+}
+.backtest-card .bt-range-sep {
+  font-size: 13px;
+}
+.backtest-card .bt-range-display,
+.backtest-card .bt-range-display__label,
+.backtest-card .bt-range-display__value {
+  font-size: 13px;
+}
+
+.backtest-card .bt-metric__label {
+  font-size: 14px;
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+}
+.backtest-card .bt-metric__value {
+  font-size: 18px;
+}
+
+.backtest-card .bt-section__title {
+  font-size: 14px;
+}
+
+.backtest-card :deep(.el-table) {
+  font-size: 13px;
+}
+.backtest-card :deep(.el-table th.el-table__cell) {
+  font-size: 13px;
+}
+
+.backtest-card .bt-progress__pct,
+.backtest-card .bt-progress__row,
+.backtest-card .bt-progress__tip,
+.backtest-card .bt-progress__stage,
+.backtest-card .bt-progress__elapsed {
+  font-size: 14px;
+}
+
+.backtest-card :deep(.el-empty__description p) {
+  font-size: 14px;
+}
+
+.backtest-card {
+  min-height: calc(100vh - 200px);
+  display: flex;
+  flex-direction: column;
+}
+/* 内容自上而下排列，避免整体居中导致各区块挤在一起 */
+.backtest-card :deep(.el-card__body) {
+  flex: 1;
+  display: flex;
+  flex-direction: column;
+  justify-content: flex-start;
+  gap: 12px;
+  overflow: auto;
+}
+/* 仅空状态时居中展示 */
+.backtest-card:not(.is-running) :deep(.el-card__body) > .el-empty {
+  flex: 1;
+  align-self: stretch;
+  display: flex;
+  justify-content: center;
+}
+
+.backtest-card {
+  border-radius: 12px;
+}
+
+.backtest-card :deep(.el-card__header) {
+  padding: 10px 16px 12px;
+  background: var(--el-fill-color-light);
+}
+
+.backtest-card .bt-header__title {
+  font-size: 16px;
+}
+
+.backtest-card :deep(.el-radio-button__inner) {
+  font-size: 14px !important;
+  padding: 6px 12px;
+}
+
+.backtest-card :deep(.bt-date-single .el-input__inner) {
+  font-size: 13px;
+}
+.backtest-card .bt-range-sep {
+  font-size: 13px;
+}
+.backtest-card .bt-range-display,
+.backtest-card .bt-range-display__label,
+.backtest-card .bt-range-display__value {
+  font-size: 13px;
+}
+
+.backtest-card .bt-metric__label {
+  font-size: 14px;
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+}
+.backtest-card .bt-metric__value {
+  font-size: 18px;
+}
+
+.backtest-card .bt-section__title {
+  font-size: 14px;
+}
+
+.backtest-card :deep(.el-table) {
+  font-size: 13px;
+}
+.backtest-card :deep(.el-table th.el-table__cell) {
+  font-size: 13px;
+}
+
+.backtest-card .bt-progress__pct,
+.backtest-card .bt-progress__row,
+.backtest-card .bt-progress__tip,
+.backtest-card .bt-progress__stage,
+.backtest-card .bt-progress__elapsed {
+  font-size: 14px;
+}
+
+.backtest-card :deep(.el-empty__description p) {
+  font-size: 14px;
+}
+
+.backtest-card {
+  min-height: calc(100vh - 200px);
+  display: flex;
+  flex-direction: column;
+}
+/* 内容自上而下排列，避免整体居中导致各区块挤在一起 */
+.backtest-card :deep(.el-card__body) {
+  flex: 1;
+  display: flex;
+  flex-direction: column;
+  justify-content: flex-start;
+  gap: 12px;
+  overflow: auto;
+}
+/* 仅空状态时居中展示 */
+.backtest-card:not(.is-running) :deep(.el-card__body) > .el-empty {
+  flex: 1;
+  align-self: stretch;
+  display: flex;
+  justify-content: center;
+}
+
+.backtest-card {
+  border-radius: 12px;
+}
+
+.backtest-card :deep(.el-card__header) {
+  padding: 10px 16px 12px;
+  background: var(--el-fill-color-light);
+}
+
+.backtest-card .bt-header__title {
+  font-size: 16px;
+}
+
+.backtest-card :deep(.el-radio-button__inner) {
+  font-size: 14px !important;
+  padding: 6px 12px;
+}
+
+.backtest-card :deep(.bt-date-single .el-input__inner) {
+  font-size: 13px;
+}
+.backtest-card .bt-range-sep {
+  font-size: 13px;
+}
+.backtest-card .bt-range-display,
+.backtest-card .bt-range-display__label,
+.backtest-card .bt-range-display__value {
+  font-size: 13px;
+}
+
+.backtest-card .bt-metric__label {
+  font-size: 14px;
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+}
+.backtest-card .bt-metric__value {
+  font-size: 18px;
+}
+
+.backtest-card .bt-section__title {
+  font-size: 14px;
+}
+
+.backtest-card :deep(.el-table) {
+  font-size: 13px;
+}
+.backtest-card :deep(.el-table th.el-table__cell) {
+  font-size: 13px;
+}
+
+.backtest-card .bt-progress__pct,
+.backtest-card .bt-progress__row,
+.backtest-card .bt-progress__tip,
+.backtest-card .bt-progress__stage,
+.backtest-card .bt-progress__elapsed {
+  font-size: 14px;
+}
+
+.backtest-card :deep(.el-empty__description p) {
+  font-size: 14px;
+}
+
+.backtest-card {
+  min-height: calc(100vh - 200px);
+  display: flex;
+  flex-direction: column;
+}
+/* 内容自上而下排列，避免整体居中导致各区块挤在一起 */
+.backtest-card :deep(.el-card__body) {
+  flex: 1;
+  display: flex;
+  flex-direction: column;
+  justify-content: flex-start;
+  gap: 12px;
+  overflow: auto;
+}
+/* 仅空状态时居中展示 */
+.backtest-card:not(.is-running) :deep(.el-card__body) > .el-empty {
+  flex: 1;
+  align-self: stretch;
+  display: flex;
+  justify-content: center;
+}
+
+.backtest-card {
+  border-radius: 12px;
+}
+
+.backtest-card :deep(.el-card__header) {
+  padding: 10px 16px 12px;
+  background: var(--el-fill-color-light);
+}
+
+.backtest-card .bt-header__title {
+  font-size: 16px;
+}
+
+.backtest-card :deep(.el-radio-button__inner) {
+  font-size: 14px !important;
+  padding: 6px 12px;
+}
+
+.backtest-card :deep(.bt-date-single .el-input__inner) {
+  font-size: 13px;
+}
+.backtest-card .bt-range-sep {
+  font-size: 13px;
+}
+.backtest-card .bt-range-display,
+.backtest-card .bt-range-display__label,
+.backtest-card .bt-range-display__value {
+  font-size: 13px;
+}
+
+.backtest-card .bt-metric__label {
+  font-size: 14px;
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+}
+.backtest-card .bt-metric__value {
+  font-size: 18px;
+}
+
+.backtest-card .bt-section__title {
+  font-size: 14px;
+}
+
+.backtest-card :deep(.el-table) {
+  font-size: 13px;
+}
+.backtest-card :deep(.el-table th.el-table__cell) {
+  font-size: 13px;
+}
+
+.backtest-card .bt-progress__pct,
+.backtest-card .bt-progress__row,
+.backtest-card .bt-progress__tip,
+.backtest-card .bt-progress__stage,
+.backtest-card .bt-progress__elapsed {
+  font-size: 14px;
+}
+
+.backtest-card :deep(.el-empty__description p) {
+  font-size: 14px;
+}
+
+.backtest-card {
+  min-height: calc(100vh - 200px);
+  display: flex;
+  flex-direction: column;
+}
+/* 内容自上而下排列，避免整体居中导致各区块挤在一起 */
+.backtest-card :deep(.el-card__body) {
+  flex: 1;
+  display: flex;
+  flex-direction: column;
+  justify-content: flex-start;
+  gap: 12px;
+  overflow: auto;
+}
+/* 仅空状态时居中展示 */
+.backtest-card:not(.is-running) :deep(.el-card__body) > .el-empty {
+  flex: 1;
+  align-self: stretch;
+  display: flex;
+  justify-content: center;
+}
+
+.backtest-card {
+  border-radius: 12px;
+}
+
+.backtest-card :deep(.el-card__header) {
+  padding: 10px 16px 12px;
+  background: var(--el-fill-color-light);
+}
+
+.backtest-card .bt-header__title {
+  font-size: 16px;
+}
+
+.backtest-card :deep(.el-radio-button__inner) {
+  font-size: 14px !important;
+  padding: 6px 12px;
+}
+
+.backtest-card :deep(.bt-date-single .el-input__inner) {
+  font-size: 13px;
+}
+.backtest-card .bt-range-sep {
+  font-size: 13px;
+}
+.backtest-card .bt-range-display,
+.backtest-card .bt-range-display__label,
+.backtest-card .bt-range-display__value {
+  font-size: 13px;
+}
+
+.backtest-card .bt-metric__label {
+  font-size: 14px;
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+}
+.backtest-card .bt-metric__value {
+  font-size: 18px;
+}
+
+.backtest-card .bt-section__title {
+  font-size: 14px;
+}
+
+.backtest-card :deep(.el-table) {
+  font-size: 13px;
+}
+.backtest-card :deep(.el-table th.el-table__cell) {
+  font-size: 13px;
+}
+
+.backtest-card .bt-progress__pct,
+.backtest-card .bt-progress__row,
+.backtest-card .bt-progress__tip,
+.backtest-card .bt-progress__stage,
+.backtest-card .bt-progress__elapsed {
+  font-size: 14px;
+}
+
+.backtest-card :deep(.el-empty__description p) {
+  font-size: 14px;
+}
+
+.backtest-card {
+  min-height: calc(100vh - 200px);
+  display: flex;
+  flex-direction: column;
+}
+/* 内容自上而下排列，避免整体居中导致各区块挤在一起 */
+.backtest-card :deep(.el-card__body) {
+  flex: 1;
+  display: flex;
+  flex-direction: column;
+  justify-content: flex-start;
+  gap: 12px;
+  overflow: auto;
+}
+/* 仅空状态时居中展示 */
+.backtest-card:not(.is-running) :deep(.el-card__body) > .el-empty {
+  flex: 1;
+  align-self: stretch;
+  display: flex;
+  justify-content: center;
+}
+
+.backtest-card {
+  border-radius: 12px;
+}
+
+.backtest-card :deep(.el-card__header) {
+  padding: 10px 16px 12px;
+  background: var(--el-fill-color-light);
+}
+
+.backtest-card .bt-header__title {
+  font-size: 16px;
+}
+
+.backtest-card :deep(.el-radio-button__inner) {
+  font-size: 14px !important;
+  padding: 6px 12px;
+}
+
+.backtest-card :deep(.bt-date-single .el-input__inner) {
+  font-size: 13px;
+}
+.backtest-card .bt-range-sep {
+  font-size: 13px;
+}
+.backtest-card .bt-range-display,
+.backtest-card .bt-range-display__label,
+.backtest-card .bt-range-display__value {
+  font-size: 13px;
+}
+
+.backtest-card .bt-metric__label {
+  font-size: 14px;
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+}
+.backtest-card .bt-metric__value {
+  font-size: 18px;
+}
+
+.backtest-card .bt-section__title {
+  font-size: 14px;
+}
+
+.backtest-card :deep(.el-table) {
+  font-size: 13px;
+}
+.backtest-card :deep(.el-table th.el-table__cell) {
+  font-size: 13px;
+}
+
+.backtest-card .bt-progress__pct,
+.backtest-card .bt-progress__row,
+.backtest-card .bt-progress__tip,
+.backtest-card .bt-progress__stage,
+.backtest-card .bt-progress__elapsed {
+  font-size: 14px;
+}
+
+.backtest-card :deep(.el-empty__description p) {
+  font-size: 14px;
+}
+
+.backtest-card {
+  min-height: calc(100vh - 200px);
+  display: flex;
+  flex-direction: column;
+}
+/* 内容自上而下排列，避免整体居中导致各区块挤在一起 */
+.backtest-card :deep(.el-card__body) {
+  flex: 1;
+  display: flex;
+  flex-direction: column;
+  justify-content: flex-start;
+  gap: 12px;
+  overflow: auto;
+}
+/* 仅空状态时居中展示 */
+.backtest-card:not(.is-running) :deep(.el-card__body) > .el-empty {
+  flex: 1;
+  align-self: stretch;
+  display: flex;
+  justify-content: center;
+}
+
+.backtest-card {
+  border-radius: 12px;
+}
+
+.backtest-card :deep(.el-card__header) {
+  padding: 10px 16px 12px;
+  background: var(--el-fill-color-light);
+}
+
+.backtest-card .bt-header__title {
+  font-size: 16px;
+}
+
+.backtest-card :deep(.el-radio-button__inner) {
+  font-size: 14px !important;
+  padding: 6px 12px;
+}
+
+.backtest-card :deep(.bt-date-single .el-input__inner) {
+  font-size: 13px;
+}
+.backtest-card .bt-range-sep {
+  font-size: 13px;
+}
+.backtest-card .bt-range-display,
+.backtest-card .bt-range-display__label,
+.backtest-card .bt-range-display__value {
+  font-size: 13px;
+}
+
+.backtest-card .bt-metric__label {
+  font-size: 14px;
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+}
+.backtest-card .bt-metric__value {
+  font-size: 18px;
+}
+
+.backtest-card .bt-section__title {
+  font-size: 14px;
+}
+
+.backtest-card :deep(.el-table) {
+  font-size: 13px;
+}
+.backtest-card :deep(.el-table th.el-table__cell) {
+  font-size: 13px;
+}
+
+.backtest-card .bt-progress__pct,
+.backtest-card .bt-progress__row,
+.backtest-card .bt-progress__tip,
+.backtest-card .bt-progress__stage,
+.backtest-card .bt-progress__elapsed {
+  font-size: 14px;
+}
+
+.backtest-card :deep(.el-empty__description p) {
+  font-size: 14px;
+}
+
+.backtest-card {
+  min-height: calc(100vh - 200px);
+  display: flex;
+  flex-direction: column;
+}
+/* 内容自上而下排列，避免整体居中导致各区块挤在一起 */
+.backtest-card :deep(.el-card__body) {
+  flex: 1;
+  display: flex;
+  flex-direction: column;
+  justify-content: flex-start;
+  gap: 12px;
+  overflow: auto;
+}
+/* 仅空状态时居中展示 */
+.backtest-card:not(.is-running) :deep(.el-card__body) > .el-empty {
+  flex: 1;
+  align-self: stretch;
+  display: flex;
+  justify-content: center;
+}
+
+.backtest-card {
+  border-radius: 12px;
+}
+
+.backtest-card :deep(.el-card__header) {
+  padding: 10px 16px 12px;
+  background: var(--el-fill-color-light);
+}
+
+.backtest-card .bt-header__title {
+  font-size: 16px;
+}
+
+.backtest-card :deep(.el-radio-button__inner) {
+  font-size: 14px !important;
+  padding: 6px 12px;
+}
+
+.backtest-card :deep(.bt-date-single .el-input__inner) {
+  font-size: 13px;
+}
+.backtest-card .bt-range-sep {
+  font-size: 13px;
+}
+.backtest-card .bt-range-display,
+.backtest-card .bt-range-display__label,
+.backtest-card .bt-range-display__value {
+  font-size: 13px;
+}
+
+.backtest-card .bt-metric__label {
+  font-size: 14px;
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+}
+.backtest-card .bt-metric__value {
+  font-size: 18px;
+}
+
+.backtest-card .bt-section__title {
+  font-size: 14px;
+}
+
+.backtest-card :deep(.el-table) {
+  font-size: 13px;
+}
+.backtest-card :deep(.el-table th.el-table__cell) {
+  font-size: 13px;
+}
+
+.backtest-card .bt-progress__pct,
+.backtest-card .bt-progress__row,
+.backtest-card .bt-progress__tip,
+.backtest-card .bt-progress__stage,
+.backtest-card .bt-progress__elapsed {
+  font-size: 14px;
+}
+
+.backtest-card :deep(.el-empty__description p) {
+  font-size: 14px;
+}
+
+.backtest-card {
+  min-height: calc(100vh - 200px);
+  display: flex;
+  flex-direction: column;
+}
+/* 内容自上而下排列，避免整体居中导致各区块挤在一起 */
+.backtest-card :deep(.el-card__body) {
+  flex: 1;
+  display: flex;
+  flex-direction: column;
+  justify-content: flex-start;
+  gap: 12px;
+  overflow: auto;
+}
+/* 仅空状态时居中展示 */
+.backtest-card:not(.is-running) :deep(.el-card__body) > .el-empty {
+  flex: 1;
+  align-self: stretch;
+  display: flex;
+  justify-content: center;
+}
+
+.backtest-card {
+  border-radius: 12px;
+}
+
+.backtest-card :deep(.el-card__header) {
+  padding: 10px 16px 12px;
+  background: var(--el-fill-color-light);
+}
+
+.backtest-card .bt-header__title {
+  font-size: 16px;
+}
+
+.backtest-card :deep(.el-radio-button__inner) {
+  font-size: 14px !important;
+  padding: 6px 12px;
+}
+
+.backtest-card :deep(.bt-date-single .el-input__inner) {
+  font-size: 13px;
+}
+.backtest-card .bt-range-sep {
+  font-size: 13px;
+}
+.backtest-card .bt-range-display,
+.backtest-card .bt-range-display__label,
+.backtest-card .bt-range-display__value {
+  font-size: 13px;
+}
+
+.backtest-card .bt-metric__label {
+  font-size: 14px;
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+}
+.backtest-card .bt-metric__value {
+  font-size: 18px;
+}
+
+.backtest-card .bt-section__title {
+  font-size: 14px;
+}
+
+.backtest-card :deep(.el-table) {
+  font-size: 13px;
+}
+.backtest-card :deep(.el-table th.el-table__cell) {
+  font-size: 13px;
+}
+
+.backtest-card .bt-progress__pct,
+.backtest-card .bt-progress__row,
+.backtest-card .bt-progress__tip,
+.backtest-card .bt-progress__stage,
+.backtest-card .bt-progress__elapsed {
+  font-size: 14px;
+}
+
+.backtest-card :deep(.el-empty__description p) {
+  font-size: 14px;
+}
+
+.backtest-card {
+  min-height: calc(100vh - 200px);
+  display: flex;
+  flex-direction: column;
+}
+/* 内容自上而下排列，避免整体居中导致各区块挤在一起 */
+.backtest-card :deep(.el-card__body) {
+  flex: 1;
+  display: flex;
+  flex-direction: column;
+  justify-content: flex-start;
+  gap: 12px;
+  overflow: auto;
+}
+/* 仅空状态时居中展示 */
+.backtest-card:not(.is-running) :deep(.el-card__body) > .el-empty {
+  flex: 1;
+  align-self: stretch;
+  display: flex;
+  justify-content: center;
+}
+
+.backtest-card {
+  border-radius: 12px;
+}
+
+.backtest-card :deep(.el-card__header) {
+  padding: 10px 16px 12px;
+  background: var(--el-fill-color-light);
+}
+
+.backtest-card .bt-header__title {
+  font-size: 16px;
+}
+
+.backtest-card :deep(.el-radio-button__inner) {
+  font-size: 14px !important;
+  padding: 6px 12px;
+}
+
+.backtest-card :deep(.bt-date-single .el-input__inner) {
+  font-size: 13px;
+}
+.backtest-card .bt-range-sep {
+  font-size: 13px;
+}
+.backtest-card .bt-range-display,
+.backtest-card .bt-range-display__label,
+.backtest-card .bt-range-display__value {
+  font-size: 13px;
+}
+
+.backtest-card .bt-metric__label {
+  font-size: 14px;
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+}
+.backtest-card .bt-metric__value {
+  font-size: 18px;
+}
+
+.backtest-card .bt-section__title {
+  font-size: 14px;
+}
+
+.backtest-card :deep(.el-table) {
+  font-size: 13px;
+}
+.backtest-card :deep(.el-table th.el-table__cell) {
+  font-size: 13px;
+}
+
+.backtest-card .bt-progress__pct,
+.backtest-card .bt-progress__row,
+.backtest-card .bt-progress__tip,
+.backtest-card .bt-progress__stage,
+.backtest-card .bt-progress__elapsed {
+  font-size: 14px;
+}
+
+.backtest-card :deep(.el-empty__description p) {
+  font-size: 14px;
+}
+
+.backtest-card {
+  min-height: calc(100vh - 200px);
+  display: flex;
+  flex-direction: column;
+}
+/* 内容自上而下排列，避免整体居中导致各区块挤在一起 */
+.backtest-card :deep(.el-card__body) {
+  flex: 1;
+  display: flex;
+  flex-direction: column;
+  justify-content: flex-start;
+  gap: 12px;
+  overflow: auto;
+}
+/* 仅空状态时居中展示 */
+.backtest-card:not(.is-running) :deep(.el-card__body) > .el-empty {
+  flex: 1;
+  align-self: stretch;
+  display: flex;
+  justify-content: center;
+}
+
+.backtest-card {
+  border-radius: 12px;
+}
+
+.backtest-card :deep(.el-card__header) {
+  padding: 10px 16px 12px;
+  background: var(--el-fill-color-light);
+}
+
+.backtest-card .bt-header__title {
+  font-size: 16px;
+}
+
+.backtest-card :deep(.el-radio-button__inner) {
+  font-size: 14px !important;
+  padding: 6px 12px;
+}
+
+.backtest-card :deep(.bt-date-single .el-input__inner) {
+  font-size: 13px;
+}
+.backtest-card .bt-range-sep {
+  font-size: 13px;
+}
+.backtest-card .bt-range-display,
+.backtest-card .bt-range-display__label,
+.backtest-card .bt-range-display__value {
+  font-size: 13px;
+}
+
+.backtest-card .bt-metric__label {
+  font-size: 14px;
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+}
+.backtest-card .bt-metric__value {
+  font-size: 18px;
+}
+
+.backtest-card .bt-section__title {
+  font-size: 14px;
+}
+
+.backtest-card :deep(.el-table) {
+  font-size: 13px;
+}
+.backtest-card :deep(.el-table th.el-table__cell) {
+  font-size: 13px;
+}
+
+.backtest-card .bt-progress__pct,
+.backtest-card .bt-progress__row,
+.backtest-card .bt-progress__tip,
+.backtest-card .bt-progress__stage,
+.backtest-card .bt-progress__elapsed {
+  font-size: 14px;
+}
+
+.backtest-card :deep(.el-empty__description p) {
+  font-size: 14px;
+}
+
+.backtest-card {
+  min-height: calc(100vh - 200px);
+  display: flex;
+  flex-direction: column;
+}
+/* 内容自上而下排列，避免整体居中导致各区块挤在一起 */
+.backtest-card :deep(.el-card__body) {
+  flex: 1;
+  display: flex;
+  flex-direction: column;
+  justify-content: flex-start;
+  gap: 12px;
+  overflow: auto;
+}
+/* 仅空状态时居中展示 */
+.backtest-card:not(.is-running) :deep(.el-card__body) > .el-empty {
+  flex: 1;
+  align-self: stretch;
+  display: flex;
+  justify-content: center;
+}
+
+.bt-metric__info {
+  color: var(--el-text-color-placeholder);
+  cursor: help;
+  font-size: 13px;
+}
+
+.backtest-card {
+  border-radius: 12px;
+}
+
+.backtest-card :deep(.el-card__header) {
+  padding: 10px 16px 12px;
+  background: var(--el-fill-color-light);
+}
+
+.backtest-card .bt-header__title {
+  font-size: 16px;
+}
+
+.backtest-card :deep(.el-radio-button__inner) {
+  font-size: 14px !important;
+  padding: 6px 12px;
+}
+
+.backtest-card :deep(.bt-date-single .el-input__inner) {
+  font-size: 13px;
+}
+.backtest-card .bt-range-sep {
+  font-size: 13px;
+}
+.backtest-card .bt-range-display,
+.backtest-card .bt-range-display__label,
+.backtest-card .bt-range-display__value {
+  font-size: 13px;
+}
+
+.backtest-card .bt-metric__label {
+  font-size: 14px;
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+}
+.backtest-card .bt-metric__value {
+  font-size: 18px;
+}
+
+.backtest-card .bt-section__title {
+  font-size: 14px;
+}
+
+.backtest-card :deep(.el-table) {
+  font-size: 13px;
+}
+.backtest-card :deep(.el-table th.el-table__cell) {
+  font-size: 13px;
+}
+
+.backtest-card .bt-progress__pct,
+.backtest-card .bt-progress__row,
+.backtest-card .bt-progress__tip,
+.backtest-card .bt-progress__stage,
+.backtest-card .bt-progress__elapsed {
+  font-size: 14px;
+}
+
+.backtest-card :deep(.el-empty__description p) {
+  font-size: 14px;
+}
+
+.backtest-card {
+  min-height: calc(100vh - 200px);
+  display: flex;
+  flex-direction: column;
+}
+/* 内容自上而下排列，避免整体居中导致各区块挤在一起 */
+.backtest-card :deep(.el-card__body) {
+  flex: 1;
+  display: flex;
+  flex-direction: column;
+  justify-content: flex-start;
+  gap: 12px;
+  overflow: auto;
+}
+/* 仅空状态时居中展示 */
+.backtest-card:not(.is-running) :deep(.el-card__body) > .el-empty {
+  flex: 1;
+  align-self: stretch;
+  display: flex;
+  justify-content: center;
+}
+
+.backtest-card {
+  border-radius: 12px;
+}
+
+.backtest-card :deep(.el-card__header) {
+  padding: 10px 16px 12px;
+  background: var(--el-fill-color-light);
+}
+
+.backtest-card .bt-header__title {
+  font-size: 16px;
+}
+
+.backtest-card :deep(.el-radio-button__inner) {
+  font-size: 14px !important;
+  padding: 6px 12px;
+}
+
+.backtest-card :deep(.bt-date-single .el-input__inner) {
+  font-size: 13px;
+}
+.backtest-card .bt-range-sep {
+  font-size: 13px;
+}
+.backtest-card .bt-range-display,
+.backtest-card .bt-range-display__label,
+.backtest-card .bt-range-display__value {
+  font-size: 13px;
+}
+
+.backtest-card .bt-metric__label {
+  font-size: 14px;
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+}
+.backtest-card .bt-metric__value {
+  font-size: 18px;
+}
+
+.backtest-card .bt-section__title {
+  font-size: 14px;
+}
+
+.backtest-card :deep(.el-table) {
+  font-size: 13px;
+}
+.backtest-card :deep(.el-table th.el-table__cell) {
+  font-size: 13px;
+}
+
+.backtest-card .bt-progress__pct,
+.backtest-card .bt-progress__row,
+.backtest-card .bt-progress__tip,
+.backtest-card .bt-progress__stage,
+.backtest-card .bt-progress__elapsed {
+  font-size: 14px;
+}
+
+.backtest-card :deep(.el-empty__description p) {
+  font-size: 14px;
+}
+
+.backtest-card {
+  min-height: calc(100vh - 200px);
+  display: flex;
+  flex-direction: column;
+}
+/* 内容自上而下排列，避免整体居中导致各区块挤在一起 */
+.backtest-card :deep(.el-card__body) {
+  flex: 1;
+  display: flex;
+  flex-direction: column;
+  justify-content: flex-start;
+  gap: 12px;
+  overflow: auto;
+}
+/* 仅空状态时居中展示 */
+.backtest-card:not(.is-running) :deep(.el-card__body) > .el-empty {
+  flex: 1;
+  align-self: stretch;
+  display: flex;
+  justify-content: center;
+}
+
+.backtest-card {
+  border-radius: 12px;
+}
+
+.backtest-card :deep(.el-card__header) {
+  padding: 10px 16px 12px;
+  background: var(--el-fill-color-light);
+}
+
+.backtest-card .bt-header__title {
+  font-size: 16px;
+}
+
+.backtest-card :deep(.el-radio-button__inner) {
+  font-size: 14px !important;
+  padding: 6px 12px;
+}
+
+.backtest-card :deep(.bt-date-single .el-input__inner) {
+  font-size: 13px;
+}
+.backtest-card .bt-range-sep {
+  font-size: 13px;
+}
+.backtest-card .bt-range-display,
+.backtest-card .bt-range-display__label,
+.backtest-card .bt-range-display__value {
+  font-size: 13px;
+}
+
+.backtest-card .bt-metric__label {
+  font-size: 14px;
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+}
+.backtest-card .bt-metric__value {
+  font-size: 18px;
+}
+
+.backtest-card .bt-section__title {
+  font-size: 14px;
+}
+
+.backtest-card :deep(.el-table) {
+  font-size: 13px;
+}
+.backtest-card :deep(.el-table th.el-table__cell) {
+  font-size: 13px;
+}
+
+.backtest-card .bt-progress__pct,
+.backtest-card .bt-progress__row,
+.backtest-card .bt-progress__tip,
+.backtest-card .bt-progress__stage,
+.backtest-card .bt-progress__elapsed {
+  font-size: 14px;
+}
+
+.backtest-card :deep(.el-empty__description p) {
+  font-size: 14px;
+}
+
+.backtest-card {
+  min-height: calc(100vh - 200px);
+  display: flex;
+  flex-direction: column;
+}
+/* 内容自上而下排列，避免整体居中导致各区块挤在一起 */
+.backtest-card :deep(.el-card__body) {
+  flex: 1;
+  display: flex;
+  flex-direction: column;
+  justify-content: flex-start;
+  gap: 12px;
+  overflow: auto;
+}
+/* 仅空状态时居中展示 */
+.backtest-card:not(.is-running) :deep(.el-card__body) > .el-empty {
+  flex: 1;
+  align-self: stretch;
+  display: flex;
+  justify-content: center;
+}
+
+.backtest-card {
+  border-radius: 12px;
+}
+
+.backtest-card :deep(.el-card__header) {
+  padding: 10px 16px 12px;
+  background: var(--el-fill-color-light);
+}
+
+.backtest-card .bt-header__title {
+  font-size: 16px;
+}
+
+.backtest-card :deep(.el-radio-button__inner) {
+  font-size: 14px !important;
+  padding: 6px 12px;
+}
+
+.backtest-card :deep(.bt-date-single .el-input__inner) {
+  font-size: 13px;
+}
+.backtest-card .bt-range-sep {
+  font-size: 13px;
+}
+.backtest-card .bt-range-display,
+.backtest-card .bt-range-display__label,
+.backtest-card .bt-range-display__value {
+  font-size: 13px;
+}
+
+.backtest-card .bt-metric__label {
+  font-size: 14px;
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+}
+.backtest-card .bt-metric__value {
+  font-size: 18px;
+}
+
+.backtest-card .bt-section__title {
+  font-size: 14px;
+}
+
+.backtest-card :deep(.el-table) {
+  font-size: 13px;
+}
+.backtest-card :deep(.el-table th.el-table__cell) {
+  font-size: 13px;
+}
+
+.backtest-card .bt-progress__pct,
+.backtest-card .bt-progress__row,
+.backtest-card .bt-progress__tip,
+.backtest-card .bt-progress__stage,
+.backtest-card .bt-progress__elapsed {
+  font-size: 14px;
+}
+
+.backtest-card :deep(.el-empty__description p) {
+  font-size: 14px;
+}
+
+.backtest-card {
+  min-height: calc(100vh - 200px);
+  display: flex;
+  flex-direction: column;
+}
+/* 内容自上而下排列，避免整体居中导致各区块挤在一起 */
+.backtest-card :deep(.el-card__body) {
+  flex: 1;
+  display: flex;
+  flex-direction: column;
+  justify-content: flex-start;
+  gap: 12px;
+  overflow: auto;
+}
+/* 仅空状态时居中展示 */
+.backtest-card:not(.is-running) :deep(.el-card__body) > .el-empty {
+  flex: 1;
+  align-self: stretch;
+  display: flex;
+  justify-content: center;
+}
+
+.backtest-card {
+  border-radius: 12px;
+}
+
+.backtest-card :deep(.el-card__header) {
+  padding: 10px 16px 12px;
+  background: var(--el-fill-color-light);
+}
+
+.backtest-card .bt-header__title {
+  font-size: 16px;
+}
+
+.backtest-card :deep(.el-radio-button__inner) {
+  font-size: 14px !important;
+  padding: 6px 12px;
+}
+
+.backtest-card :deep(.bt-date-single .el-input__inner) {
+  font-size: 13px;
+}
+.backtest-card .bt-range-sep {
+  font-size: 13px;
+}
+.backtest-card .bt-range-display,
+.backtest-card .bt-range-display__label,
+.backtest-card .bt-range-display__value {
+  font-size: 13px;
+}
+
+.backtest-card .bt-metric__label {
+  font-size: 14px;
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+}
+.backtest-card .bt-metric__value {
+  font-size: 18px;
+}
+
+.backtest-card .bt-section__title {
+  font-size: 14px;
+}
+
+.backtest-card :deep(.el-table) {
+  font-size: 13px;
+}
+.backtest-card :deep(.el-table th.el-table__cell) {
+  font-size: 13px;
+}
+
+.backtest-card .bt-progress__pct,
+.backtest-card .bt-progress__row,
+.backtest-card .bt-progress__tip,
+.backtest-card .bt-progress__stage,
+.backtest-card .bt-progress__elapsed {
+  font-size: 14px;
+}
+
+.backtest-card :deep(.el-empty__description p) {
+  font-size: 14px;
+}
+
+.backtest-card {
+  min-height: calc(100vh - 200px);
+  display: flex;
+  flex-direction: column;
+}
+/* 内容自上而下排列，避免整体居中导致各区块挤在一起 */
+.backtest-card :deep(.el-card__body) {
+  flex: 1;
+  display: flex;
+  flex-direction: column;
+  justify-content: flex-start;
+  gap: 12px;
+  overflow: auto;
+}
+/* 仅空状态时居中展示 */
+.backtest-card:not(.is-running) :deep(.el-card__body) > .el-empty {
+  flex: 1;
+  align-self: stretch;
+  display: flex;
+  justify-content: center;
+}
+
+.backtest-card {
+  border-radius: 12px;
+}
+
+.backtest-card :deep(.el-card__header) {
+  padding: 10px 16px 12px;
+  background: var(--el-fill-color-light);
+}
+
+.backtest-card .bt-header__title {
+  font-size: 16px;
+}
+
+.backtest-card :deep(.el-radio-button__inner) {
+  font-size: 14px !important;
+  padding: 6px 12px;
+}
+
+.backtest-card :deep(.bt-date-single .el-input__inner) {
+  font-size: 13px;
+}
+.backtest-card .bt-range-sep {
+  font-size: 13px;
+}
+.backtest-card .bt-range-display,
+.backtest-card .bt-range-display__label,
+.backtest-card .bt-range-display__value {
+  font-size: 13px;
+}
+
+.backtest-card .bt-metric__label {
+  font-size: 14px;
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+}
+.backtest-card .bt-metric__value {
+  font-size: 18px;
+}
+
+.backtest-card .bt-section__title {
+  font-size: 14px;
+}
+
+.backtest-card :deep(.el-table) {
+  font-size: 13px;
+}
+.backtest-card :deep(.el-table th.el-table__cell) {
+  font-size: 13px;
+}
+
+.backtest-card .bt-progress__pct,
+.backtest-card .bt-progress__row,
+.backtest-card .bt-progress__tip,
+.backtest-card .bt-progress__stage,
+.backtest-card .bt-progress__elapsed {
+  font-size: 14px;
+}
+
+.backtest-card :deep(.el-empty__description p) {
+  font-size: 14px;
+}
+
+.backtest-card {
+  min-height: calc(100vh - 200px);
+  display: flex;
+  flex-direction: column;
+}
+/* 内容自上而下排列，避免整体居中导致各区块挤在一起 */
+.backtest-card :deep(.el-card__body) {
+  flex: 1;
+  display: flex;
+  flex-direction: column;
+  justify-content: flex-start;
+  gap: 12px;
+  overflow: auto;
+}
+/* 仅空状态时居中展示 */
+.backtest-card:not(.is-running) :deep(.el-card__body) > .el-empty {
+  flex: 1;
+  align-self: stretch;
+  display: flex;
+  justify-content: center;
+}
+
+.backtest-card {
+  border-radius: 12px;
+}
+
+.backtest-card :deep(.el-card__header) {
+  padding: 10px 16px 12px;
+  background: var(--el-fill-color-light);
+}
+
+.backtest-card .bt-header__title {
+  font-size: 16px;
+}
+
+.backtest-card :deep(.el-radio-button__inner) {
+  font-size: 14px !important;
+  padding: 6px 12px;
+}
+
+.backtest-card :deep(.bt-date-single .el-input__inner) {
+  font-size: 13px;
+}
+.backtest-card .bt-range-sep {
+  font-size: 13px;
+}
+.backtest-card .bt-range-display,
+.backtest-card .bt-range-display__label,
+.backtest-card .bt-range-display__value {
+  font-size: 13px;
+}
+
+.backtest-card .bt-metric__label {
+  font-size: 14px;
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+}
+.backtest-card .bt-metric__value {
+  font-size: 18px;
+}
+
+.backtest-card .bt-section__title {
+  font-size: 14px;
+}
+
+.backtest-card :deep(.el-table) {
+  font-size: 13px;
+}
+.backtest-card :deep(.el-table th.el-table__cell) {
+  font-size: 13px;
+}
+
+.backtest-card .bt-progress__pct,
+.backtest-card .bt-progress__row,
+.backtest-card .bt-progress__tip,
+.backtest-card .bt-progress__stage,
+.backtest-card .bt-progress__elapsed {
+  font-size: 14px;
+}
+
+.backtest-card :deep(.el-empty__description p) {
+  font-size: 14px;
+}
+
+.backtest-card {
+  min-height: calc(100vh - 200px);
+  display: flex;
+  flex-direction: column;
+}
+/* 内容自上而下排列，避免整体居中导致各区块挤在一起 */
+.backtest-card :deep(.el-card__body) {
+  flex: 1;
+  display: flex;
+  flex-direction: column;
+  justify-content: flex-start;
+  gap: 12px;
+  overflow: auto;
+}
+/* 仅空状态时居中展示 */
+.backtest-card:not(.is-running) :deep(.el-card__body) > .el-empty {
+  flex: 1;
+  align-self: stretch;
+  display: flex;
+  justify-content: center;
+}
+
+.backtest-card {
+  border-radius: 12px;
+}
+
+.backtest-card :deep(.el-card__header) {
+  padding: 10px 16px 12px;
+  background: var(--el-fill-color-light);
+}
+
+.backtest-card .bt-header__title {
+  font-size: 16px;
+}
+
+.backtest-card :deep(.el-radio-button__inner) {
+  font-size: 14px !important;
+  padding: 6px 12px;
+}
+
+.backtest-card :deep(.bt-date-single .el-input__inner) {
+  font-size: 13px;
+}
+.backtest-card .bt-range-sep {
+  font-size: 13px;
+}
+.backtest-card .bt-range-display,
+.backtest-card .bt-range-display__label,
+.backtest-card .bt-range-display__value {
+  font-size: 13px;
+}
+
+.backtest-card .bt-metric__label {
+  font-size: 14px;
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+}
+.backtest-card .bt-metric__value {
+  font-size: 18px;
+}
+
+.backtest-card .bt-section__title {
+  font-size: 14px;
+}
+
+.backtest-card :deep(.el-table) {
+  font-size: 13px;
+}
+.backtest-card :deep(.el-table th.el-table__cell) {
+  font-size: 13px;
+}
+
+.backtest-card .bt-progress__pct,
+.backtest-card .bt-progress__row,
+.backtest-card .bt-progress__tip,
+.backtest-card .bt-progress__stage,
+.backtest-card .bt-progress__elapsed {
+  font-size: 14px;
+}
+
+.backtest-card :deep(.el-empty__description p) {
+  font-size: 14px;
+}
+
+.backtest-card {
+  min-height: calc(100vh - 200px);
+  display: flex;
+  flex-direction: column;
+}
+/* 内容自上而下排列，避免整体居中导致各区块挤在一起 */
+.backtest-card :deep(.el-card__body) {
+  flex: 1;
+  display: flex;
+  flex-direction: column;
+  justify-content: flex-start;
+  gap: 12px;
+  overflow: auto;
+}
+/* 仅空状态时居中展示 */
+.backtest-card:not(.is-running) :deep(.el-card__body) > .el-empty {
+  flex: 1;
+  align-self: stretch;
+  display: flex;
+  justify-content: center;
+}
+
+.backtest-card {
+  border-radius: 12px;
+}
+
+.backtest-card :deep(.el-card__header) {
+  padding: 10px 16px 12px;
+  background: var(--el-fill-color-light);
+}
+
+.backtest-card .bt-header__title {
+  font-size: 16px;
+}
+
+.backtest-card :deep(.el-radio-button__inner) {
+  font-size: 14px !important;
+  padding: 6px 12px;
+}
+
+.backtest-card :deep(.bt-date-single .el-input__inner) {
+  font-size: 13px;
+}
+.backtest-card .bt-range-sep {
+  font-size: 13px;
+}
+.backtest-card .bt-range-display,
+.backtest-card .bt-range-display__label,
+.backtest-card .bt-range-display__value {
+  font-size: 13px;
+}
+
+.backtest-card .bt-metric__label {
+  font-size: 14px;
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+}
+.backtest-card .bt-metric__value {
+  font-size: 18px;
+}
+
+.backtest-card .bt-section__title {
+  font-size: 14px;
+}
+
+.backtest-card :deep(.el-table) {
+  font-size: 13px;
+}
+.backtest-card :deep(.el-table th.el-table__cell) {
+  font-size: 13px;
+}
+
+.backtest-card .bt-progress__pct,
+.backtest-card .bt-progress__row,
+.backtest-card .bt-progress__tip,
+.backtest-card .bt-progress__stage,
+.backtest-card .bt-progress__elapsed {
+  font-size: 14px;
+}
+
+.backtest-card :deep(.el-empty__description p) {
+  font-size: 14px;
+}
+
+.backtest-card {
+  min-height: calc(100vh - 200px);
+  display: flex;
+  flex-direction: column;
+}
+/* 内容自上而下排列，避免整体居中导致各区块挤在一起 */
+.backtest-card :deep(.el-card__body) {
+  flex: 1;
+  display: flex;
+  flex-direction: column;
+  justify-content: flex-start;
+  gap: 12px;
+  overflow: auto;
+}
+/* 仅空状态时居中展示 */
+.backtest-card:not(.is-running) :deep(.el-card__body) > .el-empty {
+  flex: 1;
+  align-self: stretch;
+  display: flex;
+  justify-content: center;
+}
+
+.backtest-card {
+  border-radius: 12px;
+}
+
+.backtest-card :deep(.el-card__header) {
+  padding: 10px 16px 12px;
+  background: var(--el-fill-color-light);
+}
+
+.backtest-card .bt-header__title {
+  font-size: 16px;
+}
+
+.backtest-card :deep(.el-radio-button__inner) {
+  font-size: 14px !important;
+  padding: 6px 12px;
+}
+
+.backtest-card :deep(.bt-date-single .el-input__inner) {
+  font-size: 13px;
+}
+.backtest-card .bt-range-sep {
+  font-size: 13px;
+}
+.backtest-card .bt-range-display,
+.backtest-card .bt-range-display__label,
+.backtest-card .bt-range-display__value {
+  font-size: 13px;
+}
+
+.backtest-card .bt-metric__label {
+  font-size: 14px;
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+}
+.backtest-card .bt-metric__value {
+  font-size: 18px;
+}
+
+.backtest-card .bt-section__title {
+  font-size: 14px;
+}
+
+.backtest-card :deep(.el-table) {
+  font-size: 13px;
+}
+.backtest-card :deep(.el-table th.el-table__cell) {
+  font-size: 13px;
+}
+
+.backtest-card .bt-progress__pct,
+.backtest-card .bt-progress__row,
+.backtest-card .bt-progress__tip,
+.backtest-card .bt-progress__stage,
+.backtest-card .bt-progress__elapsed {
+  font-size: 14px;
+}
+
+.backtest-card :deep(.el-empty__description p) {
+  font-size: 14px;
+}
+
+.backtest-card {
+  min-height: calc(100vh - 200px);
+  display: flex;
+  flex-direction: column;
+}
+/* 内容自上而下排列，避免整体居中导致各区块挤在一起 */
+.backtest-card :deep(.el-card__body) {
+  flex: 1;
+  display: flex;
+  flex-direction: column;
+  justify-content: flex-start;
+  gap: 12px;
+  overflow: auto;
+}
+/* 仅空状态时居中展示 */
+.backtest-card:not(.is-running) :deep(.el-card__body) > .el-empty {
+  flex: 1;
+  align-self: stretch;
+  display: flex;
+  justify-content: center;
+}
+
+.backtest-card {
+  border-radius: 12px;
+}
+
+.backtest-card :deep(.el-card__header) {
+  padding: 10px 16px 12px;
+  background: var(--el-fill-color-light);
+}
+
+.backtest-card .bt-header__title {
+  font-size: 16px;
+}
+
+.backtest-card :deep(.el-radio-button__inner) {
+  font-size: 14px !important;
+  padding: 6px 12px;
+}
+
+.backtest-card :deep(.bt-date-single .el-input__inner) {
+  font-size: 13px;
+}
+.backtest-card .bt-range-sep {
+  font-size: 13px;
+}
+.backtest-card .bt-range-display,
+.backtest-card .bt-range-display__label,
+.backtest-card .bt-range-display__value {
+  font-size: 13px;
+}
+
+.backtest-card .bt-metric__label {
+  font-size: 14px;
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+}
+.backtest-card .bt-metric__value {
+  font-size: 18px;
+}
+
+.backtest-card .bt-section__title {
+  font-size: 14px;
+}
+
+.backtest-card :deep(.el-table) {
+  font-size: 13px;
+}
+.backtest-card :deep(.el-table th.el-table__cell) {
+  font-size: 13px;
+}
+
+.backtest-card .bt-progress__pct,
+.backtest-card .bt-progress__row,
+.backtest-card .bt-progress__tip,
+.backtest-card .bt-progress__stage,
+.backtest-card .bt-progress__elapsed {
+  font-size: 14px;
+}
+
+.backtest-card :deep(.el-empty__description p) {
+  font-size: 14px;
+}
+
+.backtest-card {
+  min-height: calc(100vh - 200px);
+  display: flex;
+  flex-direction: column;
+}
+/* 内容自上而下排列，避免整体居中导致各区块挤在一起 */
+.backtest-card :deep(.el-card__body) {
+  flex: 1;
+  display: flex;
+  flex-direction: column;
+  justify-content: flex-start;
+  gap: 12px;
+  overflow: auto;
+}
+/* 仅空状态时居中展示 */
+.backtest-card:not(.is-running) :deep(.el-card__body) > .el-empty {
+  flex: 1;
+  align-self: stretch;
+  display: flex;
+  justify-content: center;
+}
+
+.backtest-card {
+  border-radius: 12px;
+}
+
+.backtest-card :deep(.el-card__header) {
+  padding: 10px 16px 12px;
+  background: var(--el-fill-color-light);
+}
+
+.backtest-card .bt-header__title {
+  font-size: 16px;
+}
+
+.backtest-card :deep(.el-radio-button__inner) {
+  font-size: 14px !important;
+  padding: 6px 12px;
+}
+
+.backtest-card :deep(.bt-date-single .el-input__inner) {
+  font-size: 13px;
+}
+.backtest-card .bt-range-sep {
+  font-size: 13px;
+}
+.backtest-card .bt-range-display,
+.backtest-card .bt-range-display__label,
+.backtest-card .bt-range-display__value {
+  font-size: 13px;
+}
+
+.backtest-card .bt-metric__label {
+  font-size: 14px;
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+}
+.backtest-card .bt-metric__value {
+  font-size: 18px;
+}
+
+.backtest-card .bt-section__title {
+  font-size: 14px;
+}
+
+.backtest-card :deep(.el-table) {
+  font-size: 13px;
+}
+.backtest-card :deep(.el-table th.el-table__cell) {
+  font-size: 13px;
+}
+
+.backtest-card .bt-progress__pct,
+.backtest-card .bt-progress__row,
+.backtest-card .bt-progress__tip,
+.backtest-card .bt-progress__stage,
+.backtest-card .bt-progress__elapsed {
+  font-size: 14px;
+}
+
+.backtest-card :deep(.el-empty__description p) {
+  font-size: 14px;
+}
+
+.backtest-card {
+  min-height: calc(100vh - 200px);
+  display: flex;
+  flex-direction: column;
+}
+/* 内容自上而下排列，避免整体居中导致各区块挤在一起 */
+.backtest-card :deep(.el-card__body) {
+  flex: 1;
+  display: flex;
+  flex-direction: column;
+  justify-content: flex-start;
+  gap: 12px;
+  overflow: auto;
+}
+/* 仅空状态时居中展示 */
+.backtest-card:not(.is-running) :deep(.el-card__body) > .el-empty {
+  flex: 1;
+  align-self: stretch;
+  display: flex;
+  justify-content: center;
+}
+
+.bt-header {
+  display: flex;
+  flex-direction: column;
+  align-items: stretch;
+  gap: 4px;
+  width: 100%;
+  padding: 0;
+}
+
+.bt-header__title {
+  font-size: 16px;
+  font-weight: 600;
+  color: var(--text-main);
+  align-self: flex-start;
+  line-height: 1.2;
+  margin: 0;
+}
+
+.bt-date-picker {
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  gap: 6px;
+  width: 100%;
+}
+
+.bt-date-picker :deep(.el-radio-group) {
+  display: flex;
+  flex-wrap: wrap;
+  justify-content: center;
+  gap: 4px;
+}
+
+.bt-date-picker {
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  gap: 6px;
+  width: 100%;
+}
+
+.bt-date-picker :deep(.el-radio-group) {
+  display: flex;
+  flex-wrap: wrap;
+  justify-content: center;
+  gap: 4px;
+}
+
+.bt-date-row {
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  gap: 8px;
+  width: 100%;
+}
+
+.bt-date-single {
+  width: 152px;
+  flex: none;
+}
+
+.bt-date-single :deep(.el-input__wrapper) {
+  padding: 0 8px;
+  height: 30px;
+}
+
+.bt-date-single :deep(.el-input__inner) {
+  font-size: 13px;
+  color: var(--el-text-color-primary);
+}
+
+.bt-date-single {
+  width: 152px;
+  flex: none;
+}
+
+.bt-date-single :deep(.el-input__wrapper) {
+  padding: 0 8px;
+  height: 30px;
+}
+
+.bt-date-single :deep(.el-input__inner) {
+  font-size: 13px;
+  color: var(--el-text-color-primary);
+}
+
+.bt-date-single {
+  width: 152px;
+  flex: none;
+}
+
+.bt-date-single :deep(.el-input__wrapper) {
+  padding: 0 8px;
+  height: 30px;
+}
+
+.bt-date-single :deep(.el-input__inner) {
+  font-size: 13px;
+  color: var(--el-text-color-primary);
+}
+
+.bt-range-sep {
+  flex: none;
+  font-size: 13px;
+  color: var(--el-text-color-secondary);
+}
+
+.bt-range-display {
+  font-size: 13px;
+  color: var(--el-text-color-secondary);
+  font-variant-numeric: tabular-nums;
+  display: flex;
+  gap: 4px;
+  align-items: center;
+}
+
+.bt-range-display__label {
+  color: var(--el-text-color-placeholder);
+}
+
+.bt-range-display__value {
+  color: var(--el-text-color-primary);
+  font-weight: 500;
+}
+
+/* ══════════════════════════════════════════════════════════════════
+ * 回测进度视图
+ * ══════════════════════════════════════════════════════════════════ */
+.bt-progress {
+  width: 100%;
+  padding: 32px 24px;
+  display: flex;
+  flex-direction: column;
+  gap: 16px;
+}
+.bt-progress__pct {
+  font-size: 14px;
+  font-weight: 600;
+  color: var(--el-text-color-primary);
+}
+.bt-progress__row {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  font-size: 14px;
+  color: var(--el-text-color-regular);
+}
+.bt-progress__stage {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+}
+.bt-progress__elapsed {
+  font-variant-numeric: tabular-nums;
+  color: var(--el-text-color-secondary);
+}
+.bt-progress__count {
+  color: var(--el-text-color-secondary);
+  font-variant-numeric: tabular-nums;
+}
+.bt-progress__tip {
+  font-size: 14px;
+  color: var(--el-text-color-secondary);
+  background: var(--el-fill-color-light);
+  padding: 6px 10px;
+  border-radius: 6px;
+  line-height: 1.5;
+}
+.bt-progress__actions {
+  display: flex;
+  justify-content: flex-end;
+  gap: 8px;
+}
+.bt-log-view {
+  max-height: 260px;
+  margin: 0;
+  overflow: auto;
+  padding: 10px 12px;
+  border: 1px solid var(--el-border-color);
+  border-radius: 6px;
+  background: var(--el-fill-color-lighter);
+  color: var(--el-text-color-primary);
+  font: 12px/1.5 Consolas, Monaco, monospace;
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
+}
+
+.bt-failure-alert {
+  margin-bottom: 4px;
+}
+.bt-failure__stage {
+  font-size: 13px;
+  font-weight: 600;
+  margin-bottom: 6px;
+}
+.bt-failure__text {
+  max-height: 180px;
+  margin: 0 0 6px;
+  overflow: auto;
+  padding: 8px 10px;
+  border-radius: 4px;
+  background: var(--el-fill-color-lighter);
+  color: var(--el-text-color-primary);
+  font: 12px/1.5 Consolas, Monaco, monospace;
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
+}
+
+/* ══════════════════════════════════════════════════════════════════
+ * 回测结果
+ * ══════════════════════════════════════════════════════════════════ */
+.backtest-result {
+  width: 100%;
+  display: flex;
+  flex-direction: column;
+  gap: 16px;
+  padding: 4px;
+}
+
+.bt-result-actions {
+  position: sticky;
+  top: 0;
+  z-index: 2;
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+  flex-wrap: wrap;
+  padding: 10px 12px;
+  background: var(--el-bg-color);
+  border: 1px solid var(--el-border-color-lighter);
+  border-radius: 8px;
+  box-shadow: 0 2px 8px rgba(0, 0, 0, 0.04);
+}
+.bt-result-actions__info {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  flex-wrap: wrap;
+  min-width: 0;
+}
+.bt-result-actions__title {
+  font-size: 15px;
+  font-weight: 600;
+  color: var(--el-text-color-primary);
+}
+.bt-result-actions__range {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  font-size: 12px;
+  color: var(--el-text-color-secondary);
+  background: var(--el-fill-color-light);
+  padding: 3px 8px;
+  border-radius: 4px;
+  font-variant-numeric: tabular-nums;
+}
+.bt-report-button {
+  flex-shrink: 0;
+}
+.bt-result-footer {
+  display: flex;
+  justify-content: flex-end;
+  padding-top: 4px;
+  border-top: 1px dashed var(--el-border-color-lighter);
+}
+.bt-result-footer .el-button {
+  margin-top: 8px;
+}
+
+.bt-result-footer {
+  display: flex;
+  justify-content: flex-end;
+  padding-top: 4px;
+  border-top: 1px dashed var(--el-border-color-lighter);
+}
+.bt-result-footer .el-button {
+  margin-top: 8px;
+}
+
+.bt-range-header {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  font-size: 13px;
+  color: var(--el-text-color-secondary);
+  background: var(--el-fill-color-light);
+  padding: 8px 12px;
+  border-radius: 6px;
+}
+
+/* 原先的网格是 3 列，现在增加了两个指标（11个），改为 4 列更紧凑好看 */
+.bt-summary {
+  display: grid;
+  grid-template-columns: repeat(4, minmax(0, 1fr));
+  gap: 10px;
+}
+
+/* 针对小屏幕响应式调整为 3 列或 2 列 */
+@media (max-width: 1400px) {
+  .bt-summary {
+    grid-template-columns: repeat(3, minmax(0, 1fr));
+  }
+}
+@media (max-width: 992px) {
+  .bt-summary {
+    grid-template-columns: repeat(2, minmax(0, 1fr));
+  }
+}
+
+.bt-metric {
+  background: var(--el-fill-color-extra-light);
+  border-radius: 8px;
+  padding: 10px 12px;
+}
+.bt-metric__label {
+  font-size: 14px;
+  color: var(--el-text-color-secondary);
+  margin-bottom: 4px;
+}
+.bt-metric__value {
+  font-size: 18px;
+  font-weight: 600;
+  color: var(--el-text-color-primary);
+}
+.bt-metric__value.is-profit {
+  color: var(--el-color-success);
+}
+.bt-metric__value.is-loss {
+  color: var(--el-color-danger);
+}
+.bt-metric__value {
+  font-size: 18px;
+  font-weight: 600;
+  color: var(--el-text-color-primary);
+}
+.bt-metric__value.is-profit {
+  color: var(--el-color-success);
+}
+.bt-metric__value.is-loss {
+  color: var(--el-color-danger);
+}
+.bt-metric__value {
+  font-size: 18px;
+  font-weight: 600;
+  color: var(--el-text-color-primary);
+}
+.bt-metric__value.is-profit {
+  color: var(--el-color-success);
+}
+.bt-metric__value.is-loss {
+  color: var(--el-color-danger);
+}
+.bt-metric__value--neutral {
+  color: var(--el-color-warning);
+}
+.bt-metric__sub {
+  font-size: 12px;
+  color: var(--el-text-color-secondary);
+  margin-top: 2px;
+}
+
+.bt-chart {
+  background: var(--el-fill-color-extra-light);
+  border-radius: 8px;
+  padding: 12px;
+}
+.bt-chart__title {
+  font-size: 14px;
+  font-weight: 600;
+  margin-bottom: 8px;
+}
+.bt-chart__svg {
+  width: 100%;
+  height: 160px;
+}
+
+.bt-table {
+  width: 100%;
+}
+.bt-table .is-profit {
+  color: var(--el-color-success);
+}
+.bt-table .is-loss {
+  color: var(--el-color-danger);
+}
+
+.bt-table {
+  width: 100%;
+}
+.bt-table .is-profit {
+  color: var(--el-color-success);
+}
+.bt-table .is-loss {
+  color: var(--el-color-danger);
+}
+
+.bt-table {
+  width: 100%;
+}
+.bt-table .is-profit {
+  color: var(--el-color-success);
+}
+.bt-table .is-loss {
+  color: var(--el-color-danger);
+}
+
+.bt-section {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+}
+.bt-section__title {
+  font-size: 14px;
+  font-weight: 600;
+  color: var(--el-text-color-primary);
+}
+
+/* 对冲双腿回测 */
+.bt-hedge__alert {
+  --el-alert-bg-color: var(--el-color-primary-light-9);
+}
+.bt-hedge__desc {
+  font-size: 12px;
+  line-height: 1.5;
+  margin-top: 2px;
+}
+.bt-hedge__meta {
+  display: flex;
+  gap: 16px;
+  font-size: 12px;
+  color: var(--el-text-color-secondary);
+  margin-top: 4px;
+}
+.bt-hedge__legs {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 8px;
+}
+.bt-hedge__leg {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  padding: 4px 10px;
+  border: 1px solid var(--el-border-color);
+  border-radius: 6px;
+  font-size: 12px;
+}
+.bt-hedge__leg-name {
+  font-weight: 600;
+  color: var(--el-text-color-primary);
+}
+.bt-hedge__replay {
+  margin-top: 10px;
+  border-top: 1px dashed var(--el-border-color);
+  padding-top: 8px;
+}
+.bt-hedge__replay-title {
+  font-size: 13px;
+  font-weight: 600;
+  color: var(--el-text-color-primary);
+  margin-bottom: 6px;
+}
+.bt-hedge__replay-target {
+  font-weight: 400;
+  font-size: 12px;
+  color: var(--el-text-color-secondary);
+}
+.bt-hedge__replay-empty {
+  font-size: 12px;
+  color: var(--el-text-color-secondary);
+}
+.bt-hedge__leg-state {
+  margin-left: 6px;
+  font-size: 12px;
+  color: var(--el-text-color-secondary);
+}
+.bt-hedge__replay-note {
+  margin-top: 6px;
+  font-size: 12px;
+  line-height: 1.5;
+  color: var(--el-text-color-secondary);
+}
+
+/* ══════════════════════════════════════════════════════════════════
+ * 底部保存栏
+ * ══════════════════════════════════════════════════════════════════ */
+</style>
