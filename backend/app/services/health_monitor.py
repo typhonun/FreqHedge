@@ -49,7 +49,11 @@ def _restart_bot_side(bot_id: int, side: str, url: str):
         print(f"[health] bot={bot_id} {side} 重启...")
         ProcessService.restart_bot_side(bot_id, side)
         if not ProcessService.wait_until_alive(url, timeout=30):
-            print(f"[health] bot={bot_id} {side} 重启失败")
+            probe = FreqtradeClient.probe(url)
+            if probe == "unauthorized":
+                print(f"[health] bot={bot_id} {side} 重启后仍 401：凭据与实例配置不一致，请固定 FREQHEDGE_RPC_PASSWORD 并重新保存配置后手动启动该实例")
+            else:
+                print(f"[health] bot={bot_id} {side} 重启失败（探测={probe}）")
             return False
         FreqtradeClient.start_bot(url)
 
@@ -89,9 +93,21 @@ def _check_one(bot_id: int, side: str):
             return
 
         try:
-            alive = FreqtradeClient.is_freqtrade_alive(url)
+            probe = FreqtradeClient.probe(url)
         except Exception:
-            alive = False
+            probe = "down"
+
+        if probe == "unauthorized":
+            # 401：进程在跑但 RPC 凭据与实例配置对不上（如未固定 FREQHEDGE_RPC_PASSWORD，
+            # 后端重启后随机口令漂移）。重启不会解决问题，反而会误杀正常实例，
+            # 故仅告警并跳过本次计数，直到用户固定口令并重新保存配置为止。
+            print(f"[health] bot={bot_id} {side} RPC 401 凭据不一致，跳过重启（请固定 FREQHEDGE_RPC_PASSWORD 并重新保存该机器人配置）")
+            state["last_alive"] = False
+            state["unauthorized"] = True
+            return
+
+        alive = probe == "alive"
+        state.pop("unauthorized", None)
 
         state["last_alive"] = alive
 

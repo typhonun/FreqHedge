@@ -95,6 +95,10 @@ class FreqtradeClient:
                     return state.upper()
             return "STOPPED"
         except Exception as e:
+            # 凭据不一致时进程仍在跑，单独标记，避免上层误判已停止
+            if cls.is_unauthorized(e):
+                print(f"[rpc] {url} 返回 401，凭据不一致（RPC 口令与实例配置不符），请在 backend/.env 固定 FREQHEDGE_RPC_PASSWORD 后重新保存该机器人配置")
+                return "UNAUTHORIZED"
             print("status error:", e)
             return "STOPPED"
 
@@ -103,16 +107,31 @@ class FreqtradeClient:
     # =========================
 
     @classmethod
-    def is_freqtrade_alive(cls, url):
+    def is_unauthorized(cls, exc) -> bool:
+        """请求异常是否为 HTTP 401（进程在跑但 RPC 凭据对不上）。"""
+        resp = getattr(exc, "response", None)
+        return resp is not None and getattr(resp, "status_code", None) in (401, 403)
+
+    @classmethod
+    def probe(cls, url) -> str:
+        """三态探测：alive（200）/ unauthorized（401，进程在跑但凭据错）/ down（连不上）。"""
         try:
             r = requests.get(
                 f"{url}/api/v1/status",
                 auth=cls.AUTH,
                 timeout=3,
             )
-            return r.status_code == 200
+            if r.status_code == 200:
+                return "alive"
+            if r.status_code in (401, 403):
+                return "unauthorized"
+            return "down"
         except Exception:
-            return False
+            return "down"
+
+    @classmethod
+    def is_freqtrade_alive(cls, url):
+        return cls.probe(url) == "alive"
 
     # =========================
     # 白名单

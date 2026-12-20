@@ -208,10 +208,16 @@ class ProcessService:
 
     @classmethod
     def wait_until_alive(cls, url, timeout=30):
+        saw_unauthorized = False
         for _ in range(timeout):
-            if FreqtradeClient.is_freqtrade_alive(url):
+            probe = FreqtradeClient.probe(url)
+            if probe == "alive":
                 return True
+            if probe == "unauthorized":
+                saw_unauthorized = True
             time.sleep(1)
+        if saw_unauthorized:
+            print(f"[ProcessService] {url} 已可达但 RPC 401：凭据与实例配置不一致，请固定 FREQHEDGE_RPC_PASSWORD 并重新保存配置后重启实例")
         return False
 
     @staticmethod
