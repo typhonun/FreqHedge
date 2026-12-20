@@ -1,0 +1,855 @@
+# ============================================================
+# 回测扫描器历史预计算（自 backend/app/api/backtest.py 拆分，1C）
+# 含 manifest/selection store（索引文件路径与缓存签名不可变）、
+# 多进程 worker（顶层可导入，spawn 安全）、历史扫描预计算入口。
+# ============================================================
+import hashlib
+import json
+import os
+import sys
+from datetime import datetime, timedelta, timezone
+from pathlib import Path
+
+import pandas as pd
+from fastapi import HTTPException
+
+from app.core.defaults import trend_filter_master_enabled
+from app.services.backtest_data import (
+    FUNDING_RATE_TIMEFRAME,
+    LEGACY_FUNDING_RATE_TIMEFRAME,
+    _get_data_dir,
+    _pair_to_filename,
+    _parse_timerange,
+    _tf_to_seconds,
+)
+from app.services.backtest_config import (
+    _backtest_universe_pairs,
+    _fetch_circulating_supplies,
+    _get_htf_timeframes,
+    _grid_grid_config,
+    _pair_mcap_supplies,
+    _require_historic_market_cap_support,
+    _scanner_config,
+    _scanner_filter_settings,
+)
+from config.settings import FREQTRADE_DIR
+
+__all__ = [
+    "_scanner_selection_identity",
+    "_file_content_signature",
+    "_mcap_supply_cache_fetched_at",
+    "_scanner_manifest_index_identity",
+    "_scanner_manifest_index_path",
+    "_write_scanner_manifest_index",
+    "_scanner_manifest_context",
+    "_load_scanner_manifest",
+    "_funding_data_signature",
+    "_selection_store_path",
+    "_load_selection_store",
+    "_save_selection_store",
+    "_load_scanner_market_data",
+    "_scanner_worker_init",
+    "_scanner_worker_select",
+    "_precompute_historical_scanner",
+]
+
+def _scanner_selection_identity(scanner) -> dict:
+    """快照选币身份白名单：只收真正影响历史选币结果的字段。
+
+    以前整份 grid 配置进哈希，改 time_stop/elastic_slots/趋势过滤等交易参数
+    也会使快照失效并用当时数据重算，选币漂移导致历史回测不可复现。
+    白名单须覆盖所有选币消费点（hedge/accumulate/targets/smart_range_mode
+    与 filters 的 volume/mcap TopN）；smart_range_mode 本身只影响运行时
+    区间边界计算（不进快照），保留进身份是保守做法，切换区间策略时最多
+    多重算一次。新增任何影响选币的字段必须同步加进这里。
+    """
+    if not isinstance(scanner, dict):
+        return {}
+
+    def _int(key):
+        try:
+            return int(float(scanner.get(key, 0) or 0))
+        except (TypeError, ValueError):
+            return 0
+
+    def _float(key):
+        try:
+            return float(scanner.get(key, 0) or 0)
+        except (TypeError, ValueError):
+            return 0.0
+
+    return {
+        "hedge_mode": bool(scanner.get("hedge_mode", False)),
+        "scanner_enabled": bool(scanner.get("scanner_enabled", False)),
+        "dynamic_whitelist": bool(scanner.get("dynamic_whitelist", False)),
+        "dynamic_whitelist_interval_hours": _float("dynamic_whitelist_interval_hours"),
+        "scanner_accumulate": bool(scanner.get("scanner_accumulate", False)),
+        "scanner_target_long": _int("scanner_target_long"),
+        "scanner_target_short": _int("scanner_target_short"),
+        "smart_range_mode": str(scanner.get("smart_range_mode", "") or "").lower(),
+    }
+
+
+def _file_content_signature(path: Path) -> list:
+    """数据文件内容签名 [文件名, 大小, sha256]；文件缺失时后两项为 None。
+
+    以前只用 size+mtime，重下载修正同尺寸内容可能撞签名、反之同内容
+    重下载又会白白失效。内容哈希保证签名只随真实数据变化。
+    """
+    try:
+        stat = path.stat()
+    except OSError:
+        return [path.name, None, None]
+    digest = hashlib.sha256()
+    try:
+        with path.open("rb") as fh:
+            for chunk in iter(lambda: fh.read(1024 * 1024), b""):
+                digest.update(chunk)
+    except OSError:
+        return [path.name, None, None]
+    return [path.name, stat.st_size, digest.hexdigest()]
+
+
+def _mcap_supply_cache_fetched_at() -> str | None:
+    """读取 CoinGecko 供应量缓存的拉取时间（manifest 溯源用），无缓存返回 None。"""
+    try:
+        cached = json.loads(_MCAP_SUPPLY_CACHE_PATH.read_text(encoding="utf-8"))
+        fetched_at = cached.get("fetched_at")
+        return str(fetched_at) if fetched_at else None
+    except (OSError, json.JSONDecodeError):
+        return None
+
+
+def _scanner_manifest_index_identity(
+    bot: dict, bot_id: int, side: str, timerange: str, timeframe: str
+) -> dict:
+    scanner = _scanner_config(bot, side) or {}
+    scanner_identity = _scanner_selection_identity(scanner)
+    return {
+        "version": 3,
+        "bot_id": bot_id,
+        "side": "hedge" if scanner.get("hedge_mode") else side,
+        "timerange": timerange,
+        "timeframe": timeframe,
+        "trading_mode": str(bot.get("tradingMode") or "futures").lower(),
+        "scanner": scanner_identity,
+        "filters": _scanner_filter_settings(bot, side) or {},
+    }
+
+
+def _scanner_manifest_index_path(
+    bot: dict, bot_id: int, side: str, timerange: str, timeframe: str
+) -> Path:
+    identity = _scanner_manifest_index_identity(
+        bot, bot_id, side, timerange, timeframe
+    )
+    key = hashlib.sha256(
+        json.dumps(identity, sort_keys=True, default=str).encode("utf-8")
+    ).hexdigest()[:24]
+    return (
+        FREQTRADE_DIR
+        / "user_data"
+        / "backtest_results"
+        / "historical_scanner"
+        / f"{key}.index.json"
+    )
+
+
+def _write_scanner_manifest_index(
+    bot: dict,
+    bot_id: int,
+    side: str,
+    timerange: str,
+    timeframe: str,
+    manifest_path: Path,
+) -> None:
+    index_path = _scanner_manifest_index_path(
+        bot, bot_id, side, timerange, timeframe
+    )
+    index_path.parent.mkdir(parents=True, exist_ok=True)
+    index = {
+        "identity": _scanner_manifest_index_identity(
+            bot, bot_id, side, timerange, timeframe
+        ),
+        "manifest_path": str(manifest_path),
+    }
+    temporary_index = index_path.with_suffix(".tmp")
+    temporary_index.write_text(
+        json.dumps(index, ensure_ascii=False, indent=2), encoding="utf-8"
+    )
+    os.replace(temporary_index, index_path)
+
+
+def _scanner_manifest_context(
+    bot: dict,
+    bot_id: int,
+    side: str,
+    timerange: str,
+    timeframe: str,
+    candidate_pairs: list[str] | None = None,
+) -> tuple[list[str], dict, Path, Path]:
+    pairs = candidate_pairs or _backtest_universe_pairs(bot, side)
+    trading_mode = str(bot.get("tradingMode") or "futures").lower()
+    exchange_name = "binance"
+    data_dir = _get_data_dir(exchange_name, trading_mode)
+    scanner = _scanner_config(bot, side) or {}
+    scanner_identity = _scanner_selection_identity(scanner)
+    settings = _scanner_filter_settings(bot, side) or {}
+    data_signature = []
+    # 4h 参与选币打分、1d 参与 smart_range 区间边界，两者内容变化都须使快照失效
+    candle_specs = [("4h", trading_mode), ("1d", trading_mode)]
+    for pair in pairs:
+        stem = _pair_to_filename(pair)
+        for tf, candle_type in candle_specs:
+            path = data_dir / f"{stem}-{tf}-{candle_type}.feather"
+            data_signature.append(_file_content_signature(path))
+    if settings.get("mcap_top_n"):
+        # 市值代理依赖流通供应量：用供应量值内容哈希进签名（非缓存文件 stat），
+        # 缓存文件被重写但数值不变时不误失效，数值变化时必然失效重算。
+        try:
+            supplies_cached = json.loads(
+                _MCAP_SUPPLY_CACHE_PATH.read_text(encoding="utf-8")
+            ).get("supplies") or {}
+        except (OSError, json.JSONDecodeError):
+            supplies_cached = {}
+        supplies_digest = hashlib.sha256(
+            json.dumps(supplies_cached, sort_keys=True, default=str).encode("utf-8")
+        ).hexdigest()
+        data_signature.append([_MCAP_SUPPLY_CACHE_PATH.name, supplies_digest])
+    identity = {
+        "version": 3,
+        "bot_id": bot_id,
+        "side": "hedge" if scanner.get("hedge_mode") else side,
+        "timerange": timerange,
+        "timeframe": timeframe,
+        "trading_mode": trading_mode,
+        "scanner": scanner_identity,
+        "filters": settings,
+        "pairs": pairs,
+        "data": data_signature,
+    }
+    key = hashlib.sha256(
+        json.dumps(identity, sort_keys=True, default=str).encode("utf-8")
+    ).hexdigest()[:24]
+    root = FREQTRADE_DIR / "user_data" / "backtest_results" / "historical_scanner"
+    return pairs, identity, root / f"{key}.json", root / f"{key}.jsonl"
+
+
+def _load_scanner_manifest(
+    bot: dict, bot_id: int, side: str, timerange: str, timeframe: str
+) -> dict | None:
+    index_path = _scanner_manifest_index_path(
+        bot, bot_id, side, timerange, timeframe
+    )
+    try:
+        index = json.loads(index_path.read_text(encoding="utf-8"))
+    except (OSError, json.JSONDecodeError):
+        return None
+    if index.get("identity") != _scanner_manifest_index_identity(
+        bot, bot_id, side, timerange, timeframe
+    ):
+        return None
+    manifest_path = Path(index.get("manifest_path", ""))
+    try:
+        manifest = json.loads(manifest_path.read_text(encoding="utf-8"))
+    except (OSError, json.JSONDecodeError):
+        return None
+    candidate_pairs = manifest.get("candidate_pairs")
+    if not isinstance(candidate_pairs, list):
+        return None
+    _, identity, expected_path, snapshots_path = _scanner_manifest_context(
+        bot, bot_id, side, timerange, timeframe, candidate_pairs
+    )
+    if (
+        manifest.get("identity") != identity
+        or manifest_path != expected_path
+        or manifest.get("snapshot_path") != str(snapshots_path)
+        or not isinstance(manifest.get("selected_union"), list)
+        or not snapshots_path.exists()
+    ):
+        return None
+    return manifest
+
+
+def _funding_data_signature(pairs: list[str], data_dir: Path, include_funding: bool) -> list:
+    """资金费率 feather 文件指纹：funding 参与选币打分，数据更新须使快照复用失效。"""
+    if not include_funding:
+        return []
+    signature = []
+    for pair in pairs:
+        stem = _pair_to_filename(pair)
+        for tf in (LEGACY_FUNDING_RATE_TIMEFRAME, FUNDING_RATE_TIMEFRAME):
+            path = data_dir / f"{stem}-{tf}-funding_rate.feather"
+            signature.append(_file_content_signature(path))
+    return signature
+
+
+def _selection_store_path(selection_identity: dict) -> Path:
+    """跨 timerange 的按 cutoff 选币结果存储路径。
+
+    identity 只含选币相关字段（scanner/filters/方向/数量/数据指纹），
+    不含 timerange/bot_id/策略参数——改区间或策略配置可复用，
+    数据文件更新则整体失效重算。
+    """
+    key = hashlib.sha256(
+        json.dumps(selection_identity, sort_keys=True, default=str).encode("utf-8")
+    ).hexdigest()[:24]
+    return (
+        FREQTRADE_DIR
+        / "user_data"
+        / "backtest_results"
+        / "historical_scanner"
+        / f"selections_{key}.json"
+    )
+
+
+def _load_selection_store(path: Path, selection_identity: dict) -> dict:
+    try:
+        store = json.loads(path.read_text(encoding="utf-8"))
+    except (OSError, json.JSONDecodeError):
+        return {}
+    if store.get("version") != 4 or store.get("identity") != selection_identity:
+        return {}
+    cutoffs = store.get("cutoffs")
+    if not isinstance(cutoffs, dict):
+        return {}
+    # 值为 pairs list（常规模式）或 scores dict（累积最优模式 {symbol: score}）
+    normalized = {}
+    for cutoff, value in cutoffs.items():
+        if isinstance(value, dict):
+            normalized[str(cutoff)] = {
+                str(sym): float(score)
+                for sym, score in value.items()
+                if isinstance(score, (int, float))
+            }
+        elif isinstance(value, list):
+            normalized[str(cutoff)] = [
+                str(pair) for pair in value if isinstance(pair, str)
+            ]
+    return normalized
+
+
+def _save_selection_store(path: Path, selection_identity: dict, cutoffs: dict) -> None:
+    path.parent.mkdir(parents=True, exist_ok=True)
+    temporary = path.with_suffix(".tmp")
+    temporary.write_text(
+        json.dumps(
+            {
+                "version": 4,
+                "identity": selection_identity,
+                "cutoffs": cutoffs,
+            },
+            separators=(",", ":"),
+        ),
+        encoding="utf-8",
+    )
+    os.replace(temporary, path)
+
+
+def _load_scanner_market_data(
+    pairs: list[str], data_dir: Path, candle_type: str, include_funding: bool
+) -> tuple[dict, dict, dict]:
+    """加载全市场 4h K 线与可选资金费率 feather，主进程与并行 worker 共用。"""
+    frames = {}
+    funding_frames_1h = {}
+    funding_frames_8h = {}
+    for pair in pairs:
+        stem = _pair_to_filename(pair)
+        candle_path = data_dir / f"{stem}-4h-{candle_type}.feather"
+        try:
+            frame = pd.read_feather(candle_path)
+        except (OSError, ValueError):
+            continue
+        if not frame.empty:
+            frames[pair] = frame
+        if include_funding:
+            funding_1h_path = (
+                data_dir / f"{stem}-{FUNDING_RATE_TIMEFRAME}-funding_rate.feather"
+            )
+            funding_8h_path = (
+                data_dir
+                / f"{stem}-{LEGACY_FUNDING_RATE_TIMEFRAME}-funding_rate.feather"
+            )
+            loaded = False
+            try:
+                funding_frame = pd.read_feather(funding_1h_path)
+                if not funding_frame.empty:
+                    funding_frames_1h[pair] = funding_frame
+                    loaded = True
+            except (OSError, ValueError):
+                pass
+            if not loaded:
+                try:
+                    funding_frame = pd.read_feather(funding_8h_path)
+                    if not funding_frame.empty:
+                        funding_frames_8h[pair] = funding_frame
+                except (OSError, ValueError):
+                    pass
+    return frames, funding_frames_1h, funding_frames_8h
+
+
+# ── 预计算并行 worker（spawn 进程，各自独立加载数据，纯本地计算无 API 调用）──
+_SCANNER_WORKER_FRAMES = None
+_SCANNER_WORKER_FUNDING_1H = None
+_SCANNER_WORKER_FUNDING_8H = None
+_SCANNER_WORKER_PARAMS = None
+_SCANNER_WORKER_HFR_PREPARED = None
+_SCANNER_WORKER_SELECT = None
+_SCANNER_WORKER_DIRECTION_SCORES = None
+_SCANNER_WORKER_VIEWS = None
+_SCANNER_WORKER_FV1H = None
+_SCANNER_WORKER_FV8H = None
+
+
+def _scanner_worker_init(
+    data_dir: str,
+    candle_type: str,
+    pairs: list[str],
+    include_funding: bool,
+    params: dict,
+) -> None:
+    global _SCANNER_WORKER_FRAMES, _SCANNER_WORKER_FUNDING_1H
+    global _SCANNER_WORKER_FUNDING_8H, _SCANNER_WORKER_PARAMS
+    global _SCANNER_WORKER_SELECT, _SCANNER_WORKER_DIRECTION_SCORES
+    global _SCANNER_WORKER_HFR_PREPARED
+    global _SCANNER_WORKER_VIEWS, _SCANNER_WORKER_FV1H, _SCANNER_WORKER_FV8H
+    if str(FREQTRADE_DIR) not in sys.path:
+        sys.path.insert(0, str(FREQTRADE_DIR))
+    # 确保 user_data.strategies 为最新同步版本（根目录 strategies/ 为事实来源）
+    try:
+        from app.core.strategy_sync import sync_strategies
+        sync_strategies()
+    except Exception:
+        pass
+    from user_data.strategies.HistoricalScanner import (
+        historical_direction_scores,
+        historical_funding_rates_prepared,
+        prepare_scan_views,
+        select_historical_candidates,
+    )
+
+    _SCANNER_WORKER_HFR_PREPARED = (
+        historical_funding_rates_prepared if include_funding else None
+    )
+    _SCANNER_WORKER_SELECT = select_historical_candidates
+    _SCANNER_WORKER_DIRECTION_SCORES = historical_direction_scores
+    _SCANNER_WORKER_FRAMES, _SCANNER_WORKER_FUNDING_1H, _SCANNER_WORKER_FUNDING_8H = (
+        _load_scanner_market_data(
+            pairs, Path(data_dir), candle_type, include_funding
+        )
+    )
+    _SCANNER_WORKER_VIEWS = prepare_scan_views(_SCANNER_WORKER_FRAMES)
+    _SCANNER_WORKER_FV1H = (
+        prepare_scan_views(
+            _SCANNER_WORKER_FUNDING_1H,
+            timeframe_seconds=_tf_to_seconds(FUNDING_RATE_TIMEFRAME),
+            need_volume=False,
+        )
+        if include_funding
+        else {}
+    )
+    _SCANNER_WORKER_FV8H = (
+        prepare_scan_views(
+            _SCANNER_WORKER_FUNDING_8H,
+            timeframe_seconds=_tf_to_seconds(LEGACY_FUNDING_RATE_TIMEFRAME),
+            need_volume=False,
+        )
+        if include_funding
+        else {}
+    )
+    _SCANNER_WORKER_PARAMS = params
+
+
+def _scanner_worker_select(task: tuple[str, str]) -> tuple[str, list[str]]:
+    """计算单个 cutoff 的选币结果；与主进程顺序路径逐字同口径。"""
+    cutoff, as_of_iso = task
+    as_of = pd.Timestamp(as_of_iso)
+    params = _SCANNER_WORKER_PARAMS
+    rates = {}
+    if _SCANNER_WORKER_HFR_PREPARED is not None:
+        rates.update(
+            _SCANNER_WORKER_HFR_PREPARED(
+                _SCANNER_WORKER_FV8H,
+                as_of,
+                timeframe_seconds=_tf_to_seconds(LEGACY_FUNDING_RATE_TIMEFRAME),
+            )
+        )
+        rates.update(
+            _SCANNER_WORKER_HFR_PREPARED(
+                _SCANNER_WORKER_FV1H,
+                as_of,
+                timeframe_seconds=_tf_to_seconds(FUNDING_RATE_TIMEFRAME),
+            )
+        )
+    if params.get("accumulate"):
+        # 累积最优：返回 {symbol: score} 分数表（top score_keep，>=35），
+        # 白名单组装由策略侧按持仓钉住口径逐 cutoff 演化
+        return cutoff, _SCANNER_WORKER_DIRECTION_SCORES(
+            _SCANNER_WORKER_FRAMES,
+            as_of,
+            volume_top_n=params["volume_top_n"],
+            direction=params["direction"],
+            funding_rates=rates,
+            mcap_top_n=params["mcap_top_n"],
+            mcap_supplies=params["mcap_supplies"],
+            prepared=_SCANNER_WORKER_VIEWS,
+            min_score=35.0,
+            keep=params.get("score_keep"),
+        )
+    selected = _SCANNER_WORKER_SELECT(
+        _SCANNER_WORKER_FRAMES,
+        as_of,
+        volume_top_n=params["volume_top_n"],
+        target_count=params["target_count"],
+        direction=params["direction"],
+        hedge=params["hedge"],
+        funding_rates=rates,
+        mcap_top_n=params["mcap_top_n"],
+        mcap_supplies=params["mcap_supplies"],
+        prepared=_SCANNER_WORKER_VIEWS,
+    )
+    return cutoff, selected
+
+
+def _precompute_historical_scanner(
+    bot: dict,
+    bot_id: int,
+    side: str,
+    timerange: str,
+    timeframe: str,
+    prepared_timerange: str | None = None,
+    progress_callback=None,
+) -> dict:
+    _require_historic_market_cap_support(bot, side)
+    pairs, identity, manifest_path, snapshots_path = _scanner_manifest_context(
+        bot, bot_id, side, timerange, timeframe
+    )
+    if manifest_path.exists() and snapshots_path.exists():
+        try:
+            cached = json.loads(manifest_path.read_text(encoding="utf-8"))
+            if cached.get("identity") == identity:
+                _write_scanner_manifest_index(
+                    bot, bot_id, side, timerange, timeframe, manifest_path
+                )
+                return cached
+        except (OSError, json.JSONDecodeError):
+            pass
+
+    if str(FREQTRADE_DIR) not in sys.path:
+        sys.path.insert(0, str(FREQTRADE_DIR))
+    # 确保 user_data.strategies 为最新同步版本（根目录 strategies/ 为事实来源）
+    try:
+        from app.core.strategy_sync import sync_strategies
+        sync_strategies()
+    except Exception:
+        pass
+    if str(bot.get("tradingMode") or "futures").lower() == "futures":
+        from user_data.strategies.HistoricalScanner import (
+            historical_direction_scores,
+            historical_funding_rates,
+            historical_funding_rates_prepared,
+            prepare_scan_views,
+            select_historical_candidates,
+        )
+    else:
+        from user_data.strategies.HistoricalScanner import (
+            historical_direction_scores,
+            prepare_scan_views,
+            select_historical_candidates,
+        )
+
+        historical_funding_rates = None
+        historical_funding_rates_prepared = None
+
+    data_dir = _get_data_dir(
+        "binance", str(bot.get("tradingMode") or "futures").lower()
+    )
+    candle_type = data_dir.name
+    frames, funding_frames_1h, funding_frames_8h = _load_scanner_market_data(
+        pairs, data_dir, candle_type, historical_funding_rates is not None
+    )
+    if not frames:
+        raise HTTPException(
+            400,
+            "筛选阶段没有可用的 4h 历史数据，请先检查交易所下载日志和候选市场数据覆盖。",
+        )
+    # 向量化预计算视图：每币一次性构建，逐 cutoff 走 searchsorted（结果与 pandas 路径一致）
+    scan_views = prepare_scan_views(frames)
+    funding_views_1h = (
+        prepare_scan_views(
+            funding_frames_1h,
+            timeframe_seconds=_tf_to_seconds(FUNDING_RATE_TIMEFRAME),
+            need_volume=False,
+        )
+        if historical_funding_rates is not None
+        else {}
+    )
+    funding_views_8h = (
+        prepare_scan_views(
+            funding_frames_8h,
+            timeframe_seconds=_tf_to_seconds(LEGACY_FUNDING_RATE_TIMEFRAME),
+            need_volume=False,
+        )
+        if historical_funding_rates is not None
+        else {}
+    )
+
+    scanner = _scanner_config(bot, side) or {}
+    settings = _scanner_filter_settings(bot, side) or {}
+    hedge = bool(scanner.get("hedge_mode"))
+    direction = "SHORT" if side == "short" else "LONG"
+    # 「累积最优」模式：逐 cutoff 只存分数表（top score_keep，>=35），
+    # 白名单由策略侧按持仓钉住口径演化，与实盘 dynamic_whitelist_scan 同口径
+    accumulate = bool(scanner.get("scanner_accumulate")) and not hedge
+    try:
+        accumulate_cap = max(1, int(bot.get("maxOpenTrades") or 1))
+    except (TypeError, ValueError):
+        accumulate_cap = 1
+    score_keep = max(8, accumulate_cap * 2) if accumulate else 0
+    target_key = "scanner_target_short" if side == "short" else "scanner_target_long"
+    try:
+        if hedge:
+            target_count = max(
+                int(scanner.get("scanner_target_long", 0) or 0),
+                int(scanner.get("scanner_target_short", 0) or 0),
+            )
+        else:
+            target_count = int(scanner.get(target_key, 0) or 0)
+    except (TypeError, ValueError):
+        target_count = 0
+    if target_count <= 0:
+        target_count = max(1, int(bot.get("maxOpenTrades", 1) or 1))
+
+    mcap_top_n = int(settings.get("mcap_top_n", 0) or 0)
+    mcap_supplies = None
+    if mcap_top_n > 0:
+        supplies = _fetch_circulating_supplies()
+        if supplies is None:
+            raise HTTPException(
+                400,
+                "历史市值代理数据（CoinGecko 流通供应量）获取失败，无法应用市值 TopN 过滤。"
+                "请稍后重试或将市值 TopN 设为 0。",
+            )
+        mcap_supplies = _pair_mcap_supplies(pairs, supplies)
+
+    selection_identity = {
+        "version": 4,
+        "side": identity["side"],
+        "trading_mode": identity["trading_mode"],
+        "scanner": identity["scanner"],
+        "filters": identity["filters"],
+        "pairs": sorted(pairs),
+        "data": identity["data"],
+        "funding_data": _funding_data_signature(
+            pairs, data_dir, historical_funding_rates is not None
+        ),
+        "direction": direction,
+        "hedge": hedge,
+        "target_count": target_count,
+        "accumulate": accumulate,
+        "accumulate_cap": accumulate_cap if accumulate else 0,
+        "score_keep": score_keep,
+        "volume_top_n": settings.get("volume_top_n", 200),
+        "mcap_top_n": mcap_top_n,
+    }
+    selection_store_path = _selection_store_path(selection_identity)
+    stored_cutoffs = _load_selection_store(selection_store_path, selection_identity)
+
+    start_text, end_text = _parse_timerange(prepared_timerange or timerange)
+    start = datetime.strptime(start_text, "%Y%m%d").replace(tzinfo=timezone.utc)
+    end = datetime.strptime(end_text, "%Y%m%d").replace(
+        hour=23, minute=59, second=59, tzinfo=timezone.utc
+    )
+    step_seconds = 4 * 60 * 60
+    step = timedelta(seconds=step_seconds)
+    epoch = datetime(1970, 1, 1, tzinfo=timezone.utc)
+    first_step = ((int((start - epoch).total_seconds()) + step_seconds - 1) // step_seconds) * step_seconds
+    cursor = epoch + timedelta(seconds=first_step)
+    steps = []
+    cursor = epoch + timedelta(seconds=first_step)
+    while cursor <= end:
+        as_of = pd.Timestamp(cursor)
+        steps.append((as_of, as_of.floor("4h").isoformat()))
+        cursor += step
+
+    pending = [
+        (cutoff, as_of.isoformat())
+        for as_of, cutoff in steps
+        if cutoff not in stored_cutoffs
+    ]
+
+    def _compute_selection(as_of: pd.Timestamp) -> list[str]:
+        rates = {}
+        if historical_funding_rates_prepared is not None:
+            rates.update(
+                historical_funding_rates_prepared(
+                    funding_views_8h,
+                    as_of,
+                    timeframe_seconds=_tf_to_seconds(LEGACY_FUNDING_RATE_TIMEFRAME),
+                )
+            )
+            rates.update(
+                historical_funding_rates_prepared(
+                    funding_views_1h,
+                    as_of,
+                    timeframe_seconds=_tf_to_seconds(FUNDING_RATE_TIMEFRAME),
+                )
+            )
+        if accumulate:
+            return historical_direction_scores(
+                frames,
+                as_of,
+                volume_top_n=settings.get("volume_top_n", 200),
+                direction=direction,
+                funding_rates=rates,
+                mcap_top_n=mcap_top_n,
+                mcap_supplies=mcap_supplies,
+                prepared=scan_views,
+                min_score=35.0,
+                keep=score_keep,
+            )
+        return select_historical_candidates(
+            frames,
+            as_of,
+            volume_top_n=settings.get("volume_top_n", 200),
+            target_count=target_count,
+            direction=direction,
+            hedge=hedge,
+            funding_rates=rates,
+            mcap_top_n=mcap_top_n,
+            mcap_supplies=mcap_supplies,
+            prepared=scan_views,
+        )
+
+    if pending:
+        worker_params = {
+            "volume_top_n": settings.get("volume_top_n", 200),
+            "target_count": target_count,
+            "direction": direction,
+            "hedge": hedge,
+            "mcap_top_n": mcap_top_n,
+            "mcap_supplies": mcap_supplies,
+            "accumulate": accumulate,
+            "score_keep": score_keep,
+        }
+        workers = min(
+            int(os.getenv("DCATP_SCANNER_PRECOMPUTE_WORKERS", "4") or 4),
+            os.cpu_count() or 1,
+        )
+        computed = {}
+        done = 0
+        if workers > 1 and len(pending) > 1:
+            import multiprocessing
+
+            try:
+                context = multiprocessing.get_context("spawn")
+                with context.Pool(
+                    processes=workers,
+                    initializer=_scanner_worker_init,
+                    initargs=(
+                        str(data_dir),
+                        candle_type,
+                        pairs,
+                        historical_funding_rates is not None,
+                        worker_params,
+                    ),
+                ) as pool:
+                    for cutoff, selected in pool.imap_unordered(
+                        _scanner_worker_select, pending, chunksize=4
+                    ):
+                        computed[cutoff] = selected
+                        stored_cutoffs[cutoff] = selected
+                        done += 1
+                        if progress_callback is not None:
+                            progress_callback(done, len(pending))
+            except Exception as exc:
+                print(
+                    f"[HistoricalScanner] 并行预计算失败，回退顺序计算: {exc}"
+                )
+        for cutoff, as_of_iso in pending:
+            if cutoff in computed:
+                continue
+            selected = _compute_selection(pd.Timestamp(as_of_iso))
+            computed[cutoff] = selected
+            stored_cutoffs[cutoff] = selected
+            done += 1
+            if progress_callback is not None:
+                progress_callback(done, len(pending))
+
+    snapshots = []
+    selected_union = set()
+    for as_of, cutoff in steps:
+        selected = stored_cutoffs.get(cutoff, [])
+        if accumulate:
+            snapshots.append(
+                json.dumps(
+                    {"timestamp": as_of.isoformat(), "scores": selected},
+                    separators=(",", ":"),
+                )
+            )
+        else:
+            snapshots.append(
+                json.dumps(
+                    {"timestamp": as_of.isoformat(), "pairs": selected},
+                    separators=(",", ":"),
+                )
+            )
+        # 累积模式 selected 为 {symbol: score} dict，update 取键即得币种集合
+        selected_union.update(selected)
+    if not selected_union:
+        raise HTTPException(
+            400,
+            "所选回测区间内多因子筛选没有选出可交易对，无法准备交易周期数据。",
+        )
+
+    _save_selection_store(selection_store_path, selection_identity, stored_cutoffs)
+
+    snapshots_path.parent.mkdir(parents=True, exist_ok=True)
+    temporary_snapshots = snapshots_path.with_suffix(".jsonl.tmp")
+    temporary_snapshots.write_text("\n".join(snapshots) + "\n", encoding="utf-8")
+    os.replace(temporary_snapshots, snapshots_path)
+    manifest = {
+        "version": 3,
+        "identity": identity,
+        "source": "local Freqtrade feather cache (4h OHLCV; optional historical funding)",
+        "candidate_pairs": pairs,
+        "candidate_count": len(pairs),
+        "available_4h_count": len(frames),
+        "missing_4h_count": len(pairs) - len(frames),
+        "available_funding_count": len(
+            set(funding_frames_1h) | set(funding_frames_8h)
+        ),
+        "missing_funding_count": (
+            max(
+                0,
+                len(pairs) - len(set(funding_frames_1h) | set(funding_frames_8h)),
+            )
+            if historical_funding_rates is not None
+            else 0
+        ),
+        "selected_union": sorted(selected_union),
+        "snapshot_count": len(snapshots),
+        "snapshot_path": str(snapshots_path),
+        "market_cap_filter": (
+            "proxy_price_x_supply_within_perp_universe"
+            if settings.get("mcap_top_n")
+            else "disabled"
+        ),
+        # 溯源/冻结：本次选币实际使用的流通供应量（pair→supply）随 manifest 落盘，
+        # 配置准备阶段复用此冻结值而非重拉当前值，保证同快照可复现；
+        # fetched_at 记录拉取时点（CoinGecko 缓存时间），供报告审计。
+        "mcap_supplies": mcap_supplies or {},
+        "mcap_supplies_fetched_at": _mcap_supply_cache_fetched_at() if mcap_top_n > 0 else None,
+    }
+    temporary_manifest = manifest_path.with_suffix(".json.tmp")
+    manifest_path.parent.mkdir(parents=True, exist_ok=True)
+    temporary_manifest.write_text(
+        json.dumps(manifest, ensure_ascii=False, indent=2), encoding="utf-8"
+    )
+    os.replace(temporary_manifest, manifest_path)
+    _write_scanner_manifest_index(
+        bot, bot_id, side, timerange, timeframe, manifest_path
+    )
+    return manifest
+
+
