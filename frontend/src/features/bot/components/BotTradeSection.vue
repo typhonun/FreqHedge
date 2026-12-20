@@ -429,14 +429,10 @@ const props = defineProps({
   currentStrategy: { type: Object, required: true },
 })
 
-const botBaseInfo = computed({
-  get: () => props.config,
-  set: () => {},
-})
-const botRisk = computed({
-  get: () => props.risk,
-  set: () => {},
-})
+// 直接透传父组件传入的响应对象引用（非 computed 包装）：
+// v-model="botBaseInfo.xxx" 写的是对象字段，若包一层只读 computed 会写丢。
+const botBaseInfo = props.config
+const botRisk = props.risk
 </script>
 
 <style scoped>

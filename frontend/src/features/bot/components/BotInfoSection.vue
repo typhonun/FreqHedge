@@ -162,10 +162,10 @@ const props = defineProps({
 })
 const emit = defineEmits(['update:pairSelectMode', 'open-scanner', 'open-hedge-scanner'])
 
-const botBaseInfo = computed({
-  get: () => props.config,
-  set: (v) => emit('update:config', v),
-})
+// 直接透传父组件传入的响应对象引用（非 computed 包装）：
+// v-model="botBaseInfo.xxx" 写的是对象字段；模板从不整体替换 botBaseInfo，
+// 表单，setter 仅 emit 不接会丢失。字段级写入直接落到父 ref 的 .value 对象上。
+const botBaseInfo = props.config
 const exchangeAccounts = computed(() => props.accounts)
 const DRY_RUN_VALUE = '__dry_run__'
 const modeStore = { isSimulation: computed(() => props.isSimulation) }
