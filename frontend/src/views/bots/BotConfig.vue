@@ -434,7 +434,7 @@ const loadPairs = async () => {
 
 /* ══════════════════════════════════════════════════════════════════
  * 13. K 线周期切换（本地小函数，依赖 currentStrategy）
- * ══════════════════════════════════════════════════════════════════
+ * ══════════════════════════════════════════════════════════════════ */
 const onTimeframeChange = async (newTf) => {
   const oldTf = currentStrategy.value?.timeframe
   if (!newTf || oldTf === newTf) return
