@@ -131,6 +131,18 @@ export function useBotSaveFlow(deps) {
       if (cfg) {
         if (Number(st.long) > 0) cfg.scanner_target_long = Number(st.long)
         if (Number(st.short) > 0) cfg.scanner_target_short = Number(st.short)
+        // 方向变更/首次编辑时启用方向目标数量可能仍为 0（bot 44 即 short=3、long=0
+        // 后切到做多）；后端按启用方向校验会 422。按启用方向补齐至少 1，
+        // 数量取 maxOpenTrades 与对侧已设值中的较小正值，避免凭空放大持仓数。
+        const fallbackTarget = Math.max(1, Number(botBaseInfo.value.maxOpenTrades) || 1)
+        if ((dir === 'long' || dir === 'both') && !(Number(cfg.scanner_target_long) > 0)) {
+          cfg.scanner_target_long = fallbackTarget
+          scannerTargets.value.long = fallbackTarget
+        }
+        if ((dir === 'short' || dir === 'both') && !(Number(cfg.scanner_target_short) > 0)) {
+          cfg.scanner_target_short = fallbackTarget
+          scannerTargets.value.short = fallbackTarget
+        }
       }
     }
 
@@ -683,7 +695,7 @@ export function useBotSaveFlow(deps) {
       } else if (typeof detail === 'string') {
         msg = detail
       }
-      logger.error('[syncConfig] failed:', msg, 'payload=', buildPayload())
+      logger.error('[syncConfig] failed:', msg, 'payload=', buildPayload(), 'diag=', { pairSelectMode: pairSelectMode.value, direction: botBaseInfo.value.direction, scannerTargets: scannerTargets.value })
       return false
     } finally {
       syncing.value = false
