@@ -1,0 +1,95 @@
+{
+  "$schema_note": "P1-3 金标准用例表：策略 GridBotBase.pure_*、后端 position_grid、前端 gridMath.js 三方同口径。改任一端公式必须同步本表并三端复跑。数值为整数/短小数，浮点断言容差 1e-9。",
+  "grid_step": {
+    "description": "等差 (upper-lower)/count；等比 lower*((upper/lower)**(1/count)-1)；非法返回 0",
+    "cases": [
+      {"lower": 100, "upper": 200, "count": 10, "algo": "arithmetic", "expected": 10.0},
+      {"lower": 100, "upper": 200, "count": 10, "algo": "geometric", "expected": 7.177346253629313},
+      {"lower": 100, "upper": 100, "count": 10, "algo": "arithmetic", "expected": 0.0},
+      {"lower": 0, "upper": 100, "count": 10, "algo": "arithmetic", "expected": 0.0},
+      {"lower": 100, "upper": 200, "count": 0, "algo": "geometric", "expected": 0.0},
+      {"lower": 50, "upper": 150, "count": 4, "algo": "arithmetic", "expected": 25.0}
+    ]
+  },
+  "grid_step_at_price": {
+    "description": "等差同 grid_step；等比 price*((upper/lower)**(1/count)-1)",
+    "cases": [
+      {"lower": 100, "upper": 200, "count": 10, "algo": "arithmetic", "price": 150, "expected": 10.0},
+      {"lower": 100, "upper": 200, "count": 10, "algo": "geometric", "price": 150, "expected": 10.76601938044397},
+      {"lower": 100, "upper": 200, "count": 10, "algo": "geometric", "price": 0, "expected": 0.0},
+      {"lower": 100, "upper": 200, "count": 10, "algo": "arithmetic", "price": 0, "expected": 10.0}
+    ]
+  },
+  "grid_reduce_distance": {
+    "description": "tp_pct>0 用锚点百分比 anchor*tp_pct/100，否则用步长 step；anchor<=0 返回 0",
+    "cases": [
+      {"anchor": 100, "step": 5, "tp_pct": 0.5, "expected": 0.5},
+      {"anchor": 100, "step": 5, "tp_pct": 0, "expected": 5.0},
+      {"anchor": 100, "step": 5, "tp_pct": -1, "expected": 5.0},
+      {"anchor": 0, "step": 5, "tp_pct": 0.5, "expected": 0.0},
+      {"anchor": 250, "step": 10, "tp_pct": 2, "expected": 5.0}
+    ]
+  },
+  "grid_next_reduce": {
+    "description": "锚点 ∓ 距离（空头向下、多头向上）",
+    "cases": [
+      {"anchor": 100, "step": 5, "tp_pct": 0, "is_short": false, "expected": 105.0},
+      {"anchor": 100, "step": 5, "tp_pct": 0, "is_short": true, "expected": 95.0},
+      {"anchor": 100, "step": 5, "tp_pct": 0.5, "is_short": false, "expected": 100.5}
+    ]
+  },
+  "effective_tp_pct": {
+    "description": "classic 强制 0；其余 >0 用配置值，非正/缺失默认 0.5",
+    "cases": [
+      {"mode": "classic", "tp_pct": 2.0, "expected": 0.0},
+      {"mode": "scalping", "tp_pct": 1.5, "expected": 1.5},
+      {"mode": "scalping", "tp_pct": 0, "expected": 0.5},
+      {"mode": "follow", "tp_pct": null, "expected": 0.5}
+    ]
+  },
+  "roi_target": {
+    "description": "取 elapsed>=minutes 的最高档，返回分数制 roi；边界相等即达标",
+    "cases": [
+      {"levels": [{"minutes": 30, "roi": 1.5}, {"minutes": 60, "roi": 3.0}], "elapsed": 45, "expected": [0.015, 30]},
+      {"levels": [{"minutes": 30, "roi": 1.5}, {"minutes": 60, "roi": 3.0}], "elapsed": 60, "expected": [0.03, 60]},
+      {"levels": [{"minutes": 60, "roi": 3.0}], "elapsed": 30, "expected": [null, 0]},
+      {"levels": [], "elapsed": 100, "expected": [null, 0]}
+    ]
+  },
+  "grid_add_size_mult": {
+    "description": "factor**streak；未启用/streak<=0/因子异常退回 1.0",
+    "cases": [
+      {"streak": 2, "factor": 0.9, "enabled": true, "expected": 0.81},
+      {"streak": 0, "factor": 0.9, "enabled": true, "expected": 1.0},
+      {"streak": 3, "factor": 0.9, "enabled": false, "expected": 1.0},
+      {"streak": 1, "factor": 0, "enabled": true, "expected": 1.0}
+    ]
+  },
+  "grid_add_step_mult": {
+    "description": "(1+factor*streak**1.5) * vol_factor；未启用动态步长时仅 vol",
+    "cases": [
+      {"streak": 0, "factor": 0.2, "vol_factor": 1.0, "enabled": true, "expected": 1.0},
+      {"streak": 1, "factor": 0.2, "vol_factor": 1.0, "enabled": true, "expected": 1.2},
+      {"streak": 4, "factor": 0.2, "vol_factor": 1.0, "enabled": true, "expected": 2.6},
+      {"streak": 4, "factor": 0.2, "vol_factor": 0.5, "enabled": true, "expected": 1.3},
+      {"streak": 4, "factor": 0.2, "vol_factor": 1.0, "enabled": false, "expected": 1.0}
+    ]
+  },
+  "unrealized_usdt": {
+    "description": "Σ 方向化 (rate-entry)*qty - (entry+rate)*qty*fee/2；空仓/非法返回 0",
+    "cases": [
+      {"positions": {"0": {"entry": 100, "qty": 2}}, "rate": 110, "is_short": false, "fee_open": 0.0005, "fee_close": 0.0005, "expected": 19.79},
+      {"positions": {"0": {"entry": 100, "qty": 2}}, "rate": 110, "is_short": true, "fee_open": 0.0005, "fee_close": 0.0005, "expected": -20.21},
+      {"positions": {}, "rate": 110, "is_short": false, "fee_open": 0.0005, "fee_close": 0.0005, "expected": 0.0},
+      {"positions": {"0": {"entry": 100, "qty": 2}}, "rate": 0, "is_short": false, "fee_open": 0.0005, "fee_close": 0.0005, "expected": 0.0}
+    ]
+  },
+  "grid_levels": {
+    "description": "区间等分参考线（含边界，等比复利）",
+    "cases": [
+      {"lower": 100, "upper": 200, "count": 2, "algo": "arithmetic", "expected": [100.0, 150.0, 200.0]},
+      {"lower": 100, "upper": 400, "count": 2, "algo": "geometric", "expected": [100.0, 200.0, 400.0]},
+      {"lower": 100, "upper": 100, "count": 5, "algo": "arithmetic", "expected": []}
+    ]
+  }
+}

@@ -26,6 +26,211 @@ import logging
 
 logger = logging.getLogger(__name__)
 
+# ══════════════════════════════════════════════════════════════
+# 模块级纯函数（P1-3 下沉，与 position_grid / gridMath.js 三方同口径）
+# 公式口径同步于 tests/golden/grid_math_cases.json，改口径必须三端同改。
+# ══════════════════════════════════════════════════════════════
+def pure_grid_levels(lower, upper, count, algo):
+    """区间等分参考线（含上下边界）：等差 step=(upper-lower)/count，等比 ratio=(upper/lower)**(1/count)。
+    非法输入（count<=0 或 upper<=lower 或 lower<=0）返回 []。"""
+    try:
+        lo, hi, n = float(lower), float(upper), int(count)
+    except (TypeError, ValueError):
+        return []
+    if n <= 0 or hi <= lo or lo <= 0:
+        return []
+    if str(algo or "arithmetic").lower() == "geometric":
+        try:
+            ratio = (hi / lo) ** (1.0 / n)
+            return [lo * (ratio ** i) for i in range(n + 1)]
+        except Exception:
+            return []
+    step = (hi - lo) / n
+    return [lo + step * i for i in range(n + 1)]
+
+
+def pure_grid_step(lower, upper, count, algo):
+    """第一格间距：等差 (upper-lower)/count；等比 lower*((upper/lower)**(1/count)-1)。
+    非法输入返回 0.0。与 position_grid._grid_step、gridMath.gridStepAtPrice 同口径。"""
+    try:
+        lo, hi, n = float(lower), float(upper), int(count)
+    except (TypeError, ValueError):
+        return 0.0
+    if n <= 0 or hi <= lo or lo <= 0:
+        return 0.0
+    if str(algo or "arithmetic").lower() == "geometric":
+        try:
+            ratio = (hi / lo) ** (1.0 / n)
+            return lo * (ratio - 1.0)
+        except Exception:
+            return 0.0
+    return (hi - lo) / n
+
+
+def pure_grid_step_at_price(lower, upper, count, algo, price):
+    """该格价格处的步长：等差同 pure_grid_step；等比 price*((upper/lower)**(1/count)-1)。
+    非等比或非法返回基础步长/0.0（与 gridMath.gridStepAtPrice 同口径）。"""
+    step = pure_grid_step(lower, upper, count, algo)
+    if step <= 0 or str(algo or "arithmetic").lower() != "geometric":
+        return step
+    try:
+        n, p = int(count), float(price)
+    except (TypeError, ValueError):
+        return 0.0
+    if n <= 0 or p <= 0:
+        return 0.0
+    try:
+        ratio = (float(upper) / float(lower)) ** (1.0 / n)
+        return p * (ratio - 1.0) if ratio > 1 and np.isfinite(ratio) else 0.0
+    except Exception:
+        return step
+
+
+def pure_effective_tp_pct(mode, tp_pct):
+    """经典网格强制 0；其余模式用配置百分比（缺失/非正默认 0.5）。"""
+    if str(mode or "").lower() == "classic":
+        return 0.0
+    try:
+        p = float(tp_pct)
+    except (TypeError, ValueError):
+        p = 0.0
+    if not np.isfinite(p) or p <= 0:
+        return 0.5
+    return p
+
+
+def pure_grid_reduce_distance(anchor_price, step, tp_pct):
+    """统一止盈距离：tp_pct>0 用锚点百分比 anchor*tp_pct/100，否则用步长 step。
+    与 position_grid._grid_reduce_distance、gridMath.gridReduceDistance 同口径。"""
+    try:
+        anchor = float(anchor_price)
+    except (TypeError, ValueError):
+        return 0.0
+    if anchor <= 0 or not np.isfinite(anchor):
+        return 0.0
+    try:
+        p = float(tp_pct)
+    except (TypeError, ValueError):
+        p = 0.0
+    if p > 0:
+        d = anchor * p / 100.0
+        return float(d) if np.isfinite(d) and d > 0 else 0.0
+    try:
+        s = float(step)
+    except (TypeError, ValueError):
+        return 0.0
+    return s if s > 0 and np.isfinite(s) else 0.0
+
+
+def pure_grid_next_reduce(anchor_price, step, tp_pct, is_short):
+    """减仓触发价 = 锚点 ∓ 统一止盈距离（空头向下、多头向上）；距离无效返回 0.0。"""
+    distance = pure_grid_reduce_distance(anchor_price, step, tp_pct)
+    if distance <= 0:
+        return 0.0
+    try:
+        anchor = float(anchor_price)
+    except (TypeError, ValueError):
+        return 0.0
+    return anchor - distance if is_short else anchor + distance
+
+
+def pure_grid_add_step_mult(streak, factor, vol_factor, enabled):
+    """加仓步长系数 = (1 + factor*streak**1.5) × vol_factor；未启用/异常退回 1.0。"""
+    mult = 1.0
+    if enabled:
+        try:
+            s = int(streak or 0)
+        except Exception:
+            s = 0
+        if s > 0:
+            try:
+                f = float(factor or 0.0)
+            except Exception:
+                f = 0.2
+            if f > 0:
+                m = 1.0 + f * (float(s) ** 1.5)
+                mult = m if np.isfinite(m) else 1.0
+    try:
+        vol = float(vol_factor)
+    except (TypeError, ValueError):
+        vol = 1.0
+    if not np.isfinite(vol) or vol <= 0:
+        vol = 1.0
+    out = mult * vol
+    return out if np.isfinite(out) and out > 0 else 1.0
+
+
+def pure_grid_add_size_mult(streak, factor, enabled):
+    """加仓金额衰减 = factor**streak；未启用/异常退回 1.0。"""
+    if not enabled:
+        return 1.0
+    try:
+        s = int(streak or 0)
+    except Exception:
+        s = 0
+    if s <= 0:
+        return 1.0
+    try:
+        f = float(factor or 0.0)
+    except Exception:
+        f = 0.9
+    if f <= 0 or not np.isfinite(f):
+        return 1.0
+    m = f ** s
+    return m if np.isfinite(m) and m > 0 else 1.0
+
+
+def pure_roi_target(levels, elapsed):
+    """ROI 阶梯：取已达到阈值的最高档（elapsed>=minutes 中 minutes 最大者）。
+    返回 (roi_fraction, minutes)；无达标档返回 (None, 0)。
+    与 position_grid._current_roi、DcaTpBotBase._roi_target 同口径（此处返回分数制）。"""
+    parsed = []
+    for level in levels or []:
+        if not isinstance(level, dict):
+            continue
+        try:
+            minutes = float(level.get("minutes", 0))
+            roi = float(level.get("roi", 0))
+        except (TypeError, ValueError):
+            continue
+        parsed.append((minutes, roi / 100.0))
+    parsed.sort(key=lambda x: x[0], reverse=True)
+    try:
+        e = float(elapsed)
+    except (TypeError, ValueError):
+        return None, 0
+    for minutes, roi in parsed:
+        if e >= minutes:
+            return roi, minutes
+    return None, 0
+
+
+def pure_unrealized_usdt(positions, rate, is_short, fee_open=0.0005, fee_close=0.0005):
+    """分格浮动盈亏（USDT）：Σ (rate-entry)*qty方向化 - 预估手续费 (entry+rate)*qty*fee/2。
+    与 position_profit 轮次口径一致（gross - est_fee）。"""
+    try:
+        r = float(rate)
+    except (TypeError, ValueError):
+        return 0.0
+    if r <= 0 or not positions:
+        return 0.0
+    fee_rate = (float(fee_close) if fee_close else 0.0005) + (float(fee_open) if fee_open else 0.0005)
+    total = 0.0
+    for slot in positions.values():
+        if not isinstance(slot, dict):
+            continue
+        try:
+            entry = float(slot.get("entry", 0.0) or 0.0)
+            qty = float(slot.get("qty", 0.0) or 0.0)
+        except (TypeError, ValueError):
+            continue
+        if entry <= 0 or qty <= 0 or not np.isfinite(entry) or not np.isfinite(qty):
+            continue
+        gross = (entry - r) * qty if is_short else (r - entry) * qty
+        est_fee = (entry + r) * qty * (fee_rate / 2.0)
+        total += gross - est_fee
+    return total
+
 RED = "\033[31m"
 GREEN = "\033[32m"
 YELLOW = "\033[33m"
@@ -282,16 +487,8 @@ class GridBotBase(DcaTpBotBase):
         return "scalping" if tp_pct > 0 else "classic"
 
     def _effective_tp_pct(self) -> float:
-        """经典网格强制 tp=0；其它模式使用配置的百分比（缺失时默认 0.5）。"""
-        if self._grid_mode() == "classic":
-            return 0.0
-        try:
-            tp_pct = float(self._grid_cfg().get("tp_per_grid_pct", 0.0) or 0.0)
-        except (TypeError, ValueError):
-            tp_pct = 0.0
-        if not np.isfinite(tp_pct) or tp_pct <= 0:
-            return 0.5
-        return tp_pct
+        """经典网格强制 tp=0；其它模式使用配置的百分比（缺失时默认 0.5）。薄封装纯函数。"""
+        return pure_effective_tp_pct(self._grid_mode(), self._grid_cfg().get("tp_per_grid_pct", 0.0))
 
     def _smart_range_days(self) -> int:
         g = self._grid_cfg()
@@ -985,36 +1182,20 @@ class GridBotBase(DcaTpBotBase):
             lower, upper = self._runtime_grid_bounds()
         count = self._cfg_int(g, "grid_count", 0)
         algo = str(g.get("spacing_algo", "arithmetic")).lower()
-
-        if upper <= 0 or lower <= 0 or count <= 0 or upper <= lower: return []
-        if algo == "geometric":
-            ratio = (upper / lower) ** (1.0 / count)
-            return [lower * (ratio ** i) for i in range(count + 1)]
-        step = (upper - lower) / count
-        return [lower + step * i for i in range(count + 1)]
+        return pure_grid_levels(lower, upper, count, algo)
 
     # ★ 新增：动态获取网格步长
     def _get_grid_step_for_bounds(self, lower: float, upper: float) -> float:
         g = self._grid_cfg()
         count = self._cfg_int(g, "grid_count", 0)
         algo = str(g.get("spacing_algo", "arithmetic")).lower()
-        if count <= 0 or upper <= lower or lower <= 0:
-            return 0.0
-        if algo == "geometric":
-            # 等比取第一格间距作为近似基准
-            ratio = (upper / lower) ** (1.0 / count)
-            return lower * (ratio - 1.0)
-        return (upper - lower) / count
+        return pure_grid_step(lower, upper, count, algo)
 
     def _grid_step_at_price(self, lower: float, upper: float, price: float) -> float:
-        step = self._get_grid_step_for_bounds(lower, upper)
-        if step <= 0 or str(self._grid_cfg().get("spacing_algo", "arithmetic")).lower() != "geometric":
-            return step
-        count = self._cfg_int(self._grid_cfg(), "grid_count", 0)
-        if count <= 0 or price <= 0:
-            return 0.0
-        ratio = (upper / lower) ** (1.0 / count)
-        return price * (ratio - 1.0) if np.isfinite(ratio) and ratio > 1 else 0.0
+        g = self._grid_cfg()
+        count = self._cfg_int(g, "grid_count", 0)
+        algo = str(g.get("spacing_algo", "arithmetic")).lower()
+        return pure_grid_step_at_price(lower, upper, count, algo, price)
 
     def _get_grid_step(self, pair=None) -> float:
         lower, upper = self._runtime_grid_bounds(pair)
@@ -1320,34 +1501,16 @@ class GridBotBase(DcaTpBotBase):
         return anchor, step, next_add, next_reduce
 
     def _grid_add_step_mult(self, trade) -> float:
-        """加仓步长系数 = 动态加仓系数 × 波动率系数。
-
-        动态加仓：mult = 1 + factor * streak^1.5
-        （streak = grid_add_streak，未平仓的加仓计数，减仓 -1，全平归零）。
-        波动率：trade.grid_vol_step_factor，由 _refresh_vol_step_factor 按
-        ATR隐含宽度/基准网格宽度 计算（adaptive_range_enable 开启时，
-        实盘回测同口径；未启用或取数失败时为 1.0）。
-        两者均只影响加仓触发间距，减仓步长不受影响。"""
+        """加仓步长系数 = 动态加仓系数 × 波动率系数。薄封装纯函数 pure_grid_add_step_mult。"""
         g = self._grid_cfg()
-        mult = 1.0
-        if bool(g.get("dynamic_step_enable", False)):
-            try:
-                streak = int(self._get_int(trade, "grid_add_streak", 0) or 0)
-            except Exception:
-                streak = 0
-            if streak > 0:
-                try:
-                    factor = float(g.get("dynamic_step_factor", 0.2) or 0.0)
-                except Exception:
-                    factor = 0.2
-                if factor > 0:
-                    m = 1.0 + factor * (float(streak) ** 1.5)
-                    mult = m if np.isfinite(m) else 1.0
+        enabled = bool(g.get("dynamic_step_enable", False))
+        factor = g.get("dynamic_step_factor", 0.2)
+        try:
+            streak = int(self._get_int(trade, "grid_add_streak", 0) or 0)
+        except Exception:
+            streak = 0
         vol = self._get_float(trade, "grid_vol_step_factor", 1.0)
-        if not np.isfinite(vol) or vol <= 0:
-            vol = 1.0
-        out = mult * vol
-        return out if np.isfinite(out) and out > 0 else 1.0
+        return pure_grid_add_step_mult(streak, factor, vol, enabled)
 
     def _grid_next_add_price(self, trade, anchor_price: float, step: float) -> float:
         """加仓触发价 = 锚点 ∓ 动态步长（空头向上、多头向下）；step<=0 时返回锚点。"""
@@ -1357,55 +1520,27 @@ class GridBotBase(DcaTpBotBase):
         return anchor_price + add_step if self._is_short else anchor_price - add_step
 
     def _grid_add_size_mult(self, trade) -> float:
-        """加仓金额衰减系数（倒金字塔 Anti-Martingale）：
-        mult = factor ^ grid_add_streak。
-        统一以 streak 为唯一口径：positions 字典长度在手动残渣减仓、
-        碎片合并（_merge_smallest_reduce_slot）、部分成交回调等边界场景下
-        会与真实风险脱节；streak 与动态步长同源，保证"间距放大"和
-        "资金衰减"完全绑定。仅作用于加仓保证金，首仓/减仓不受影响。"""
+        """加仓金额衰减系数（倒金字塔 Anti-Martingale）：mult = factor ^ grid_add_streak。薄封装纯函数。"""
         g = self._grid_cfg()
-        if not bool(g.get("add_size_decay_enable", False)):
-            return 1.0
+        enabled = bool(g.get("add_size_decay_enable", False))
         try:
             streak = int(self._get_int(trade, "grid_add_streak", 0) or 0)
         except Exception:
             streak = 0
-        if streak <= 0:
-            return 1.0
-        try:
-            factor = float(g.get("add_size_decay_factor", 0.9) or 0.0)
-        except Exception:
-            factor = 0.9
-        if factor <= 0 or not np.isfinite(factor):
-            return 1.0
-        mult = factor ** streak
-        return mult if np.isfinite(mult) and mult > 0 else 1.0
+        return pure_grid_add_size_mult(streak, g.get("add_size_decay_factor", 0.9), enabled)
 
     def _calc_grid_add_amount(self, trade, price: float) -> float:
         """加仓保证金 = 基础单格保证金 × 衰减系数（decay 在最小保证金钳制前应用）。"""
         return self._calc_grid_amount(trade, price, decay=True)
 
     def _grid_unrealized_usdt(self, trade, rate: float) -> float:
-        """分格口径浮动盈亏（USDT）：Σ (rate-entry)*qty - 预估手续费。
-        与 grid_reduce_multi 的已实现记账公式一致（gross - est_fee）。"""
+        """分格口径浮动盈亏（USDT）：Σ (rate-entry)*qty - 预估手续费。薄封装纯函数。"""
         positions = self._get_grid_positions(trade)
-        if rate <= 0 or not positions:
-            return 0.0
-        fee_rate = float(getattr(trade, "fee_close", 0.0005) or 0.0005) + float(
-            getattr(trade, "fee_open", 0.0005) or 0.0005
+        return pure_unrealized_usdt(
+            positions, rate, self._is_short,
+            fee_open=float(getattr(trade, "fee_open", 0.0005) or 0.0005),
+            fee_close=float(getattr(trade, "fee_close", 0.0005) or 0.0005),
         )
-        total = 0.0
-        for slot in positions.values():
-            if not isinstance(slot, dict):
-                continue
-            entry = float(slot.get("entry", 0.0) or 0.0)
-            qty = float(slot.get("qty", 0.0) or 0.0)
-            if entry <= 0 or qty <= 0 or not np.isfinite(entry) or not np.isfinite(qty):
-                continue
-            gross = (entry - rate) * qty if self._is_short else (rate - entry) * qty
-            est_fee = (entry + rate) * qty * (fee_rate / 2.0)
-            total += gross - est_fee
-        return total
 
     # ============================================================
     # 趋势过滤功能（防逼空/防暴跌）
@@ -2957,11 +3092,10 @@ class GridBotBase(DcaTpBotBase):
 
     # ★ 统一止盈口径：tp_per_grid_pct > 0 用锚点百分比，否则用网格步长
     def _grid_reduce_distance(self, trade, anchor_price: float, step: float | None = None) -> float:
-        """返回下一次减仓距离（价格差）。
+        """返回下一次减仓距离（价格差）。薄封装纯函数 pure_grid_reduce_distance。
 
-        唯一口径：经典模式强制用网格步长；其它模式 tp_per_grid_pct>0 时 =
-        该格 entry × 百分比，否则 = 网格步长。策略触发、order_filled 回写、
-        日志、KV 运行态都必须调用这里。
+        唯一口径：tp_pct>0 时 = 该格 entry × 百分比，否则 = 网格步长。
+        step 未给时按 trade/全局网格步长回退（类侧解析后传入纯函数）。
         """
         try:
             anchor = float(anchor_price)
@@ -2971,26 +3105,20 @@ class GridBotBase(DcaTpBotBase):
             return 0.0
         tp_pct = self._effective_tp_pct()
         if tp_pct > 0:
-            distance = anchor * tp_pct / 100.0
-            return float(distance) if np.isfinite(distance) and distance > 0 else 0.0
+            return pure_grid_reduce_distance(anchor, step, tp_pct)
         if step is None or step <= 0 or not np.isfinite(step):
             step = self._trade_grid_step(trade) if trade is not None else self._get_grid_step()
-        try:
-            step = float(step)
-        except (TypeError, ValueError):
-            return 0.0
-        return step if step > 0 and np.isfinite(step) else 0.0
+        return pure_grid_reduce_distance(anchor, step, tp_pct)
 
     def _grid_next_reduce_price(self, trade, anchor_price: float, step: float | None = None) -> float:
-        """减仓触发价 = 锚点 ∓ 统一止盈距离（空头向下、多头向上）。"""
+        """减仓触发价 = 锚点 ∓ 统一止盈距离（空头向下、多头向上）。
+        薄封装：步长回退由 _grid_reduce_distance 解析，方向化由纯函数完成。"""
         distance = self._grid_reduce_distance(trade, anchor_price, step)
         if distance <= 0:
             return 0.0
-        try:
-            anchor = float(anchor_price)
-        except (TypeError, ValueError):
-            return 0.0
-        return anchor - distance if self._is_short else anchor + distance
+        if self._is_short:
+            return float(anchor_price) - distance
+        return float(anchor_price) + distance
 
     def _grid_slot_reduce_targets(self, trade, positions, step: float | None = None,
                                   lower=None, upper=None) -> dict:

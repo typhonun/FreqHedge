@@ -52,6 +52,31 @@ _direction_cache = {
 RISK_API_URL = "http://127.0.0.1:9000/api/risk/direction"
 
 
+def pure_roi_target(levels, elapsed):
+    """ROI 阶梯纯函数（与 GridBotBase.pure_roi_target 同实现，DCA 基类自包含不跨文件导入）：
+    取已达阈值的最高档，返回 (roi_fraction, minutes)；无达标返回 (None, 0)。"""
+    import numpy as _np
+    parsed = []
+    for level in levels or []:
+        if not isinstance(level, dict):
+            continue
+        try:
+            minutes = float(level.get("minutes", 0))
+            roi = float(level.get("roi", 0))
+        except (TypeError, ValueError):
+            continue
+        parsed.append((minutes, roi / 100.0))
+    parsed.sort(key=lambda x: x[0], reverse=True)
+    try:
+        e = float(elapsed)
+    except (TypeError, ValueError):
+        return None, 0
+    for minutes, roi in parsed:
+        if e >= minutes:
+            return roi, minutes
+    return None, 0
+
+
 class DcaTpBotBase(IStrategy):
     """多空共用基类：所有逻辑都在这里，用 self._is_short 判方向"""
 
@@ -1003,22 +1028,9 @@ class DcaTpBotBase(IStrategy):
         return default if cur is None else cur
 
     def _roi_target(self, cfg: dict, elapsed: float):
+        # 纯逻辑见模块级 pure_roi_target（与策略/后端同口径）；此处仅做配置解析后转发。
         levels = self._cfg(cfg, "tp", "roi_levels", default=[]) or []
-        parsed = []
-        for level in levels:
-            if not isinstance(level, dict):
-                continue
-            try:
-                minutes = self._cfg_int(level, "minutes", 0)
-                roi = float(level.get("roi", 0))
-            except Exception:
-                continue
-            parsed.append((minutes, roi / 100))
-        parsed.sort(key=lambda x: x[0], reverse=True)
-        for minutes, roi in parsed:
-            if elapsed >= minutes:
-                return roi, minutes
-        return None, 0
+        return pure_roi_target(levels, elapsed)
 
     def leverage(self, pair, current_time=None, current_rate=None, proposed_leverage=1.0, max_leverage=1.0, **kwargs):
         try:
