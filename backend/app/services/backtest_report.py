@@ -25,8 +25,15 @@ from app.services.backtest_data import (
     MARK_PRICE_TIMEFRAME,
     _get_data_dir,
     _get_local_range,
+    _pair_to_filename,
 )
+from app.services.backtest_job import list_jobs
 from config.settings import FREQTRADE_DIR
+
+
+def _download_artifact_path(pair: str, timeframe: str, data_dir: Path, candle_type: str | None = None) -> Path:
+    suffix = candle_type or data_dir.name
+    return data_dir / f"{_pair_to_filename(pair)}-{timeframe}-{suffix}.feather"
 
 __all__ = [
     "_split_table_row",

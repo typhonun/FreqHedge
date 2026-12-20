@@ -6,6 +6,7 @@
 # app/services/backtest_report.py（报告生成与解析）。
 # 本文件仅保留 12 个路由处理函数、BacktestRequest 与路由区辅助函数。
 # ══════════════════════════════════════════════════════════════
+import copy
 import json
 import os
 import re
@@ -29,11 +30,13 @@ from app.services.backtest_config import (
     _backtest_universe_candidates,
     _backtest_universe_pairs,
     _bot_pairs,
+    _build_config_for_backtest,
     _combo_profit_groups,
     _download_timeframes,
     _extend_timerange_start,
     _filter_download_pairs,
     _get_htf_timeframes,
+    _get_exchange_account,
     _grid_grid_config,
     _grid_range_warmup_days,
     _hedge_backtest_plan,
@@ -51,6 +54,7 @@ from app.services.backtest_data import (
     FUNDING_RATE_TIMEFRAME,
     LEGACY_FUNDING_RATE_TIMEFRAME,
     MARK_PRICE_TIMEFRAME,
+    _check_cache,
     _check_local_data,
     _get_data_dir,
     _get_local_range,

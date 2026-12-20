@@ -15,12 +15,14 @@ from pathlib import Path
 from fastapi import HTTPException
 
 from app.core.defaults import trend_filter_master_enabled
+from app.core.crypto import decrypt_secret
 from app.services.backtest_data import (
     FUNDING_RATE_TIMEFRAME,
     LEGACY_FUNDING_RATE_TIMEFRAME,
     MARK_PRICE_TIMEFRAME,
     _get_data_dir,
     _pair_to_filename,
+    _parse_timerange,
     _tf_to_seconds,
     _timerange_to_ts,
 )
@@ -1043,8 +1045,68 @@ def _prepare_backtest_config(
         backtest_path = live_config_path.with_name(
             f"{live_config_path.stem}_fixed_backtest.json"
         )
-        ConfigService.write_json(backtest_path, config)
+    ConfigService.write_json(backtest_path, config)
     return backtest_path
+
+
+# ══════════════════════════════════════════════════════════════
+# ★ 回测配置构造（自 api/backtest.py 补迁：_prepare_backtest_config 的调用目标）
+# ══════════════════════════════════════════════════════════════
+def _get_exchange_account(bot: dict) -> dict:
+    acct = bot.get("exchangeAccountJson")
+    if isinstance(acct, str):
+        try:
+            acct = json.loads(acct)
+        except Exception:
+            acct = {}
+    if not isinstance(acct, dict):
+        acct = {}
+    return {
+        "exchange": acct.get("exchange") or "binance",
+        "apiKey": acct.get("apiKey") or "",
+        "apiSecret": decrypt_secret(acct.get("apiSecret") or ""),
+        "passphrase": decrypt_secret(acct.get("passphrase") or ""),
+    }
+
+
+def _build_config_for_backtest(bot: dict):
+    return {
+        "base": {
+            "name": bot["name"],
+            "pair": bot.get("pair") or [],
+            "capital": bot["capital"],
+            "stakeAmount": bot.get("stakeAmount", 10),
+            "leverage": bot.get("leverage", 10),
+            "maxOpenTrades": bot.get("maxOpenTrades", 3),
+            "dryRun": bot.get("dryRun", True),
+            "enableLong": bot.get("enableLong", True),
+            "enableShort": bot.get("enableShort", False),
+            "exchangeAccount": _get_exchange_account(bot),
+            "strategyType": bot.get("strategyType") or "dca",
+        },
+        "risk": {
+            "tp_enabled": bot.get("tp_enabled", False),
+            "tp_mode": bot.get("tp_mode", "amount"),
+            "tp_amount": bot.get("tp_amount", 0),
+            "tp_ratio": bot.get("tp_ratio", 0),
+            "sl_enabled": bot.get("sl_enabled", False),
+            "sl_mode": bot.get("sl_mode", "amount"),
+            "sl_amount": bot.get("sl_amount", 0),
+            "sl_ratio": bot.get("sl_ratio", 0),
+            "trail_enabled": bot.get("trail_enabled", False),
+            "trail_mode": bot.get("trail_mode", "ratio"),
+            "trail_activate_amount": bot.get("trail_activate_amount", 0),
+            "trail_activate_ratio": bot.get("trail_activate_ratio", 0),
+            "trail_drawdown_amount": bot.get("trail_drawdown_amount", 0),
+            "trail_drawdown_ratio": bot.get("trail_drawdown_ratio", 0),
+            "auto_stop_on_tp": bot.get("auto_stop_on_tp", True),
+            "auto_stop_on_sl": bot.get("auto_stop_on_sl", True),
+            "auto_stop_on_trail": bot.get("auto_stop_on_trail", True),
+        },
+        "longConfig": bot.get("longConfig"),
+        "shortConfig": bot.get("shortConfig"),
+        "gridConfig": bot.get("gridConfig"),
+    }
 
 
 def _default_timerange() -> str:
@@ -1059,6 +1121,7 @@ def _default_timerange() -> str:
     config = ConfigService.read_json(live_config_path)
     manifest = scanner_manifest
     if manifest is None and timerange and timeframe:
+        from app.services.backtest_scanner import _load_scanner_manifest
         manifest = _load_scanner_manifest(
             bot, bot_id, side, timerange, timeframe
         )

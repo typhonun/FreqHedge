@@ -23,6 +23,7 @@ from app.services.backtest_data import (
     _tf_to_seconds,
 )
 from app.services.backtest_config import (
+    _MCAP_SUPPLY_CACHE_PATH,
     _backtest_universe_pairs,
     _fetch_circulating_supplies,
     _get_htf_timeframes,
