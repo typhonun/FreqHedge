@@ -1045,8 +1045,73 @@ def _prepare_backtest_config(
         backtest_path = live_config_path.with_name(
             f"{live_config_path.stem}_fixed_backtest.json"
         )
+        ConfigService.write_json(backtest_path, config)
+        return backtest_path
+
+    if _scanner_config(bot, side) is None:
+        return live_config_path
+
+    config = ConfigService.read_json(live_config_path)
+    manifest = scanner_manifest
+    if manifest is None and timerange and timeframe:
+        from app.services.backtest_scanner import _load_scanner_manifest
+        manifest = _load_scanner_manifest(
+            bot, bot_id, side, timerange, timeframe
+        )
+    if require_scanner_manifest and manifest is None:
+        raise HTTPException(
+            400,
+            "动态白名单筛选数据尚未准备好或配置已变化，请先按当前区间和周期重新下载数据。",
+        )
+    exchange_config = config.setdefault("exchange", {})
+    exchange_config["pair_whitelist"] = (
+        manifest["selected_union"]
+        if manifest
+        else _backtest_universe_pairs(bot, side)
+    )
+    custom_params = config.setdefault("custom_params", {})
+    if manifest:
+        custom_params["historical_scanner_universe"] = manifest["candidate_pairs"]
+        custom_params["historical_scanner_snapshots"] = manifest["snapshot_path"]
+    else:
+        custom_params.pop("historical_scanner_universe", None)
+        custom_params.pop("historical_scanner_snapshots", None)
+    # 市值 TopN 启用时注入流通供应量映射，供策略侧 fallback 重算路径。
+    # 优先复用 manifest 冻结值（与预计算选币同一组供应量，跨缓存刷新也可复现）；
+    # 仅旧 manifest 无冻结值时才拉当前 CoinGecko 缓存补齐。
+    settings = _scanner_filter_settings(bot, side)
+    if settings and settings["mcap_top_n"] > 0:
+        supply_pairs = (
+            manifest["candidate_pairs"]
+            if manifest
+            else exchange_config["pair_whitelist"]
+        )
+        frozen_supplies = manifest.get("mcap_supplies") if manifest else None
+        if isinstance(frozen_supplies, dict) and frozen_supplies:
+            custom_params["historical_mcap_supplies"] = {
+                pair: frozen_supplies[pair]
+                for pair in supply_pairs
+                if pair in frozen_supplies
+            }
+        else:
+            supplies = _fetch_circulating_supplies()
+            custom_params["historical_mcap_supplies"] = (
+                _pair_mcap_supplies(supply_pairs, supplies) if supplies else {}
+            )
+    else:
+        custom_params.pop("historical_mcap_supplies", None)
+    for pairlist in config.get("pairlists", []):
+        if isinstance(pairlist, dict) and pairlist.get("method") == "StaticPairList":
+            pairlist["allow_inactive"] = True
+    exchange_config["key"] = ""
+    exchange_config["secret"] = ""
+    exchange_config.pop("password", None)
+    backtest_path = live_config_path.with_name(
+        f"{live_config_path.stem}_backtest.json"
+    )
     ConfigService.write_json(backtest_path, config)
     return backtest_path
+
 
 
 # ══════════════════════════════════════════════════════════════
