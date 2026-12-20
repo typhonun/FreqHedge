@@ -1278,6 +1278,7 @@ import { useModeStore } from '@/stores/modeStore'
 import axios from 'axios'
 import { logger } from '@/utils/logger'
 import { useBacktestJobs } from '@/composables/useBacktestJobs.js'
+import { useBotSaveFlow } from '@/composables/useBotSaveFlow.js'
 
 /* ══════════════════════════════════════════════════════════════════
  * 2. 常量 / 路由 / Store
@@ -1455,237 +1456,6 @@ const minGridCapital = computed(() => {
 })
 
 // 3. 修改 loadBotDetail 方法，获取持仓状态
-const loadBotDetail = async () => {
-  const sourceId = isCopy.value ? copyFromId.value : botId.value
-  if (!sourceId) return
-
-  try {
-    const { data } = await axios.get(`${API}/bots/${sourceId}`)
-
-    // ★ 1. 记录当前机器人运行状态
-    botStatus.value = data.status || 'stopped'
-
-    /* ════════════════════════════════════════════════════════
-     * ★ 以 DB 为准，校正 URL 的 strategyType
-     * ════════════════════════════════════════════════════════ */
-    if (!isCopy.value) {
-      const realType = data.strategyType || 'dca'
-      if (realType !== strategyType.value) {
-        console.warn(
-          `[loadBotDetail] strategyType 不一致：URL=${strategyType.value}, DB=${realType}，强制刷新`
-        )
-        router.replace({
-          name: route.name,
-          params: route.params,
-          query: { ...route.query, strategyType: realType },
-        }).finally(() => {
-          window.location.reload()
-        })
-        return
-      }
-    }
-
-    if (isCopy.value) {
-      try {
-        const { data: cur } = await axios.get(`${API}/bots/${botId.value}`)
-        isDraft.value = cur.status === 'draft'
-      } catch {
-        isDraft.value = true
-      }
-    } else {
-      isDraft.value = data.status === 'draft'
-    }
-
-    const isDryRunFromData = data.dryRun !== undefined
-      ? !!data.dryRun
-      : !data.exchangeAccountId
-    loadedDryRun.value = isDryRunFromData
-
-    // ★ 2. 查询是否有持仓（仅在编辑且运行中时查询）
-    if (isEdit.value && botStatus.value === 'running') {
-      try {
-        const posRes = await axios.get(`${API}/chart/bot-positions/${sourceId}`, {
-          params: { dry_run: isDryRunFromData },
-        })
-        const positions = posRes.data || []
-        // 只要返回的数组长度大于 0，说明有持仓
-        hasOpenPositions.value = positions.length > 0
-      } catch (e) {
-        console.warn('获取持仓状态失败', e)
-        hasOpenPositions.value = false
-      }
-    }
-
-    const modeAccounts = exchangeAccounts.value
-    const accountId = isDryRunFromData
-      ? (
-        modeAccounts.some(account => account.id === data.exchangeAccountId)
-          ? data.exchangeAccountId
-          : (modeAccounts[0]?.id || DRY_RUN_VALUE)
-      )
-      : (data.exchangeAccountId || modeAccounts[0]?.id || null)
-
-    const persistedGridConfig = parseCfg(data.gridConfig)
-    // DCA 多因子模式：从 longConfig/shortConfig 的 pair_switch.mode 识别
-    const persistedDcaScanner = strategyType.value === 'dca' &&
-      [parseCfg(data.longConfig), parseCfg(data.shortConfig)]
-        .some(c => c?.pair_switch?.mode === 'scanner')
-    const persistedScannerMode =
-      (strategyType.value === 'grid' && !!persistedGridConfig?.grid?.smart_range_mode) ||
-      persistedDcaScanner
-    // 对冲模式：gridConfig.grid.hedge_mode 标记
-    const persistedGridHedge =
-      strategyType.value === 'grid' && !!persistedGridConfig?.grid?.hedge_mode
-
-    const dir = (() => {
-      const l = !!data.enableLong
-      const s = !!data.enableShort
-      if (l && s) return strategyType.value === 'grid' && !persistedGridHedge ? 'long' : 'both'
-      if (s) return 'short'
-      return 'long'
-    })()
-
-    botBaseInfo.value = {
-      name: isCopy.value ? '' : data.name,
-      pair: (Array.isArray(data.pair) ? data.pair : (data.pair ? [data.pair] : [])).map(p => ({
-        name: typeof p === 'string' ? p : p.name,
-        direction: dir === 'short' ? 'SHORT' : 'LONG'
-      })),
-      capital: (!isDryRunFromData && (data.status === 'draft' || isCopy.value))
-        ? null
-        : (data.capital ?? BOT_DEFAULTS.capital),
-      stakeAmount: data.stakeAmount ?? BOT_DEFAULTS.stakeAmount,
-      leverage: normalizeLeverage(data.leverage, data.tradingMode),
-      // 手动网格固定单币；多因子网格保留已选交易对的并发数。
-      maxOpenTrades: strategyType.value === 'grid' && !persistedScannerMode
-        ? 1
-        : (data.maxOpenTrades ?? BOT_DEFAULTS.maxOpenTrades),
-      direction: dir,
-      exchangeAccountId: accountId,
-      tradingMode: normalizeTradingMode(data.tradingMode ?? BOT_DEFAULTS.tradingMode),
-      marginMode: data.marginMode ?? BOT_DEFAULTS.marginMode,
-      hedgeMode: data.hedgeMode ?? true,
-    }
-
-    // ★ 自动识别是否是多因子/对冲模式
-    const rawPairs = Array.isArray(data.pair) ? data.pair : (data.pair ? [data.pair] : []);
-    if (persistedGridHedge) {
-      // 对冲机器人：单币种，对外统一展示为「对冲」，方向固定多空双向
-      pairSelectMode.value = 'hedge'
-      botBaseInfo.value.pair = rawPairs.map(p => ({
-        name: typeof p === 'string' ? p : p.name,
-        direction: 'HEDGE'
-      }))
-      botBaseInfo.value.direction = 'both'
-      botBaseInfo.value.maxOpenTrades = 1
-      if (botBaseInfo.value.tradingMode === 'spot') {
-        botBaseInfo.value.tradingMode = 'futures'
-      }
-      cachedHedgePairs.value = JSON.parse(JSON.stringify(botBaseInfo.value.pair))
-      // 编辑时还原原始组名（去掉 -多/-空 后缀）；复制时保留空名称，避免复用原对冲组名
-      if (!isCopy.value) {
-        const origName = String(data.name || '').replace(/-多$|-空$/, '') || 'hedge'
-        botBaseInfo.value.name = origName
-      }
-      const singleCapital = Number(data.capital) || 0
-      if (singleCapital > 0) {
-        botBaseInfo.value.capital = singleCapital * 2
-      }
-    } else if (
-      (rawPairs.length > 0 && typeof rawPairs[0] === 'object' && rawPairs[0].direction)
-      || persistedScannerMode
-    ) {
-      pairSelectMode.value = 'scanner'
-      cachedScannerPairs.value = JSON.parse(JSON.stringify(botBaseInfo.value.pair))
-    } else {
-      pairSelectMode.value = 'manual'
-      // ★ 如果是手动模式，赋值给 manualPairs
-      manualPairs.value = Array.isArray(data.pair) ? data.pair.map(p => typeof p === 'string' ? p : p.name) : []
-      // ★ 手动模式下 el-select 的 option value 是字符串，pair 必须保持字符串；
-      //   若保留 {name, direction} 对象，el-select 会把所有值误匹配到最后一个 option，
-      //   导致已选交易对全部显示成列表最后一项（如 龙虾/USDT:USDT）
-      botBaseInfo.value.pair = [...manualPairs.value]
-    }
-
-    botRisk.value = Object.fromEntries(
-      Object.keys(RISK_DEFAULTS).map((key) => [
-        key,
-        data[key] ?? RISK_DEFAULTS[key],
-      ])
-    )
-
-    /* ════════════════════════════════════════════════════════
-     * ★ 网格机器人与 DCA 机器人的加载路径分叉
-     * ════════════════════════════════════════════════════════ */
-    const configDir = dir === 'both' ? 'long' : dir
-    const raw = strategyDef.value.unwrap(data, configDir)
-    if (raw) {
-      deepMerge(strategyConfig, raw)
-    }
-
-    // 复制对冲机器人时断开与原对冲组的关联，保存时会生成新的 peer 关系
-    if (isCopy.value && strategyConfig.grid?.hedge_mode) {
-      strategyConfig.grid.hedge_peer_id = null
-      strategyConfig.grid.hedge_group = ''
-    }
-
-    // ★ DCA 特有：维护 sideFields（entryRsiValue / dcaLevels）
-    if (strategyType.value === 'dca') {
-      const longCfg = parseCfg(data.longConfig)
-      const shortCfg = parseCfg(data.shortConfig)
-
-      let cfgToLoad = null
-      if (configDir === 'short' && shortCfg && shortCfg.entry) cfgToLoad = shortCfg
-      else if (configDir === 'long' && longCfg && longCfg.entry) cfgToLoad = longCfg
-      else if (longCfg && longCfg.entry) cfgToLoad = longCfg
-
-      const dcaLevelCount = (strategyConfig.dca?.levels || []).length
-
-      if (cfgToLoad && cfgToLoad.entry) {
-        sideFields[configDir].entryRsiValue =
-          cfgToLoad.entry?.rsi?.value ?? defaultEntryRsi(configDir)
-
-        const cfgLevels = cfgToLoad.dca?.levels || []
-        sideFields[configDir].dcaLevels = Array.from({ length: dcaLevelCount }, (_, i) => ({
-          rsi_limit: cfgLevels[i]?.rsi_limit ?? defaultRsiLimit(configDir),
-          j_limit: cfgLevels[i]?.j_limit ?? defaultJLimit(configDir),
-        }))
-      } else {
-        sideFields[configDir].entryRsiValue = defaultEntryRsi(configDir)
-        sideFields[configDir].dcaLevels = Array.from({ length: dcaLevelCount }, () => ({
-          rsi_limit: defaultRsiLimit(configDir),
-          j_limit: defaultJLimit(configDir),
-        }))
-      }
-
-      const otherDir = configDir === 'long' ? 'short' : 'long'
-      sideFields[otherDir].entryRsiValue = defaultEntryRsi(otherDir)
-      sideFields[otherDir].dcaLevels = Array.from({ length: dcaLevelCount }, () => ({
-        rsi_limit: defaultRsiLimit(otherDir),
-        j_limit: defaultJLimit(otherDir),
-      }))
-
-      strategyConfig.side = configDir
-    }
-
-    // ★ 恢复已持久化的多因子目标数量（老配置无此字段时为 0）
-    const scannerCountCfg = strategyType.value === 'grid'
-      ? (strategyConfig.grid || {})
-      : (strategyConfig.pair_switch || {})
-    scannerTargets.value = {
-      long: Number(scannerCountCfg.scanner_target_long) || 0,
-      short: Number(scannerCountCfg.scanner_target_short) || 0,
-    }
-
-    if (!isCopy.value) {
-      updateSnapshot()
-    }
-  } catch (e) {
-    console.error(e)
-    ElMessage.error('加载机器人配置失败')
-    router.push({ name: 'BotList' })
-  }
-}
 
 /* ══════════════════════════════════════════════════════════════════
  * 4. 回测区间（已外提至 composables/useBacktestJobs.js，P1-4A）
@@ -1730,6 +1500,62 @@ const currentStrategy = computed(() => strategyConfig)
 // 避免面板隐藏后旧目标数仍被保存/校验/后端扫描读到。
 // ⚠️ 必须注册在 botBaseInfo/strategyConfig 声明之后：watch getter 在 setup 期立即求值，
 // 提前注册会命中 const TDZ（Cannot access 'botBaseInfo' before initialization）。
+const loadPairs = async () => {
+  pairLoading.value = true
+  try {
+    const { data } = await axios.get(`${API}/exchange/pairs`, {
+      params: {
+        exchange: 'binance',
+        // ★ 核心修改：根据当前选择的模式传 spot 或 futures
+        market: botBaseInfo.value.tradingMode === 'spot' ? 'spot' : 'futures'
+      },
+    })
+    // 针对现货和合约的数据结构可能不同，这里做个兼容处理
+    pairOptions.value = (data || []).map(item => ({
+      name: item.name || item.symbol,
+      // 保留其他属性
+      ...item
+    }))
+  } catch (e) {
+    console.error('load pairs failed', e)
+    ElMessage.error('加载交易对失败')
+  } finally {
+    pairLoading.value = false
+  }
+}
+
+/* ══════════════════════════════════════════════════════════════════
+ * 13. K 线周期切换（本地小函数，依赖 currentStrategy）
+ * ══════════════════════════════════════════════════════════════════
+const onTimeframeChange = async (newTf) => {
+  const oldTf = currentStrategy.value?.timeframe
+  if (!newTf || oldTf === newTf) return
+
+  try {
+    await ElMessageBox.confirm(
+      `K 线周期将从 ${oldTf} 切换到 ${newTf}。\n\n` +
+        `主周期变化后必须重新下载 ${newTf} 数据，回测才能正常运行。\n\n` +
+        `是否确认切换？`,
+      '请重新下载数据',
+      {
+        type: 'warning',
+        confirmButtonText: '确认切换',
+        cancelButtonText: '取消',
+      }
+    )
+  } catch {
+    return
+  }
+
+  currentStrategy.value.timeframe = newTf
+
+  ElMessage.warning({
+    message: `请点击「下载数据」按钮下载 ${newTf} 数据后再回测`,
+    duration: 5000,
+    showClose: true,
+  })
+}
+
 watch(
   () => botBaseInfo.value.direction,
   (dir) => {
@@ -1877,6 +1703,78 @@ const defaultJLimit = (dir) => getDirectionalDefaults(dir).jLimit
 const defaultEntryRsi = (dir) => getDirectionalDefaults(dir).entryRsiValue
 
 /* ══════════════════════════════════════════════════════════════════
+ * 9.5 保存编排装配（P1-4B）：构造/快照/校验/同步/详情解析已外提
+ * composables/useBotSaveFlow.js；此处仅注入依赖并解构。
+ * parseCfg/deepMerge/stableStringify 仍在本地（被详情解析与方向 watch 共用）。
+ * ══════════════════════════════════════════════════════════════════ */
+const {
+  syncing,
+  savedPayload: _savedPayload,
+  buildPayload,
+  buildHedgePayloads,
+  currentPayloadSnapshot: _currentPayloadSnapshot,
+  updateSnapshot,
+  hasChanges,
+  validate,
+  revertToSnapshot,
+  saveHedgeBots,
+  saveAndRestart,
+  syncConfig,
+  handleScannerConfirm,
+  handleHedgeConfirm,
+  removePair,
+  loadBotDetail,
+  handleSaveAndStart: _handleSaveAndStartRaw,
+  discardDraftIfNeeded,
+  goBack,
+  skipLeaveGuard,
+} = useBotSaveFlow({
+  botId,
+  isCopy,
+  copyFromId,
+  isEdit,
+  strategyType,
+  strategyDef,
+  botBaseInfo,
+  botRisk,
+  strategyConfig,
+  pairSelectMode,
+  scannerTargets,
+  cachedScannerPairs,
+  cachedHedgePairs,
+  manualPairs,
+  getExchangeAccount,
+  isDryRun,
+  isHedgeMode,
+  isScannerMode,
+  scannerFilters,
+  scannerAccumulate,
+  isSinglePair,
+  minGridCapital,
+  isDraft,
+  loaded,
+  loadedDryRun,
+  botStatus,
+  hasOpenPositions,
+  sideFields,
+  defaultRsiLimit,
+  defaultJLimit,
+  defaultEntryRsi,
+  normalizeLeverage,
+  normalizeTradingMode,
+  exchangeAccounts,
+  DRY_RUN_VALUE,
+  scannerVisible,
+  hedgeScannerVisible,
+  createBot,
+  updateBot,
+  router,
+  route,
+})
+// handleSaveAndStart 需知道 saving/saved/backtesting 状态，装配时注入
+const handleSaveAndStart = () => _handleSaveAndStartRaw({ saving, saved, backtesting })
+
+/* ══════════════════════════════════════════════════════════════════
  * 9. 工具函数
  * ══════════════════════════════════════════════════════════════════ */
 function debounce(fn, wait = 600) {
@@ -1975,677 +1873,6 @@ const exitReasonLabel = (reason) => {
 /* ══════════════════════════════════════════════════════════════════
  * 10. Payload 构造 / 快照
  * ══════════════════════════════════════════════════════════════════ */
-const buildPayload = () => {
-  const dir = botBaseInfo.value.direction
-  const acct = getExchangeAccount(botBaseInfo.value.exchangeAccountId)
-  const dryRun = isDryRun.value
-
-  // ★ 核心修复：先补齐多因子标识，再构造基础配置
-  // 对冲模式复用多因子的「智能区间 + 动态白名单」机制，但 pairSelectionMode 单独标记
-  const isGridScanner = ['scanner', 'hedge'].includes(pairSelectMode.value) && strategyType.value === 'grid'
-
-  // ★ DCA 多因子模式：把选币模式写进策略配置，并强制止盈全平（保证换币时仓位清零）
-  if (strategyType.value === 'dca') {
-    if (!strategyConfig.pair_switch || typeof strategyConfig.pair_switch !== 'object') {
-      strategyConfig.pair_switch = { mode: 'manual', dynamic_whitelist: false }
-    }
-    strategyConfig.pair_switch.mode = pairSelectMode.value
-    if (pairSelectMode.value === 'scanner') {
-      if (botBaseInfo.value.pair.length === 0) {
-        strategyConfig.pair_switch.dynamic_whitelist = true
-        if (!(Number(strategyConfig.pair_switch.dynamic_whitelist_interval_hours) > 0)) {
-          strategyConfig.pair_switch.dynamic_whitelist_interval_hours = 2
-        }
-      }
-      if (strategyConfig.loss_tp) strategyConfig.loss_tp.is_partial = false
-      if (strategyConfig.tp) strategyConfig.tp.rebuy_enable = false
-    }
-  }
-
-  // 网格成交模式归一化：classic 强制 tp=0；scalping/follow 必须有正百分比。
-  // 放在 buildPayload 内可覆盖自动同步、保存、对冲双腿和回测前的配置。
-  if (strategyType.value === 'grid' && strategyConfig.grid) {
-    const g = strategyConfig.grid
-    const modes = ['classic', 'scalping', 'follow']
-    let mode = String(g.grid_mode || '').toLowerCase()
-    if (!modes.includes(mode)) {
-      mode = Number(g.tp_per_grid_pct || 0) > 0 ? 'scalping' : 'classic'
-    }
-    g.grid_mode = mode
-    if (mode === 'classic') {
-      g.tp_per_grid_pct = 0
-    } else if (!(Number(g.tp_per_grid_pct) > 0)) {
-      g.tp_per_grid_pct = 0.5
-    }
-  }
-
-  if (isGridScanner) {
-    if (strategyConfig.grid) {
-      strategyConfig.grid.scanner_enabled = true
-      if (botBaseInfo.value.pair.length === 0) {
-        strategyConfig.grid.dynamic_whitelist = true
-        if (!(Number(strategyConfig.grid.dynamic_whitelist_interval_hours) > 0)) {
-          strategyConfig.grid.dynamic_whitelist_interval_hours = 2
-        }
-      }
-      // 多因子模式下清空绝对上下限（后端会动态计算）
-      strategyConfig.grid.lower_price = 0
-      strategyConfig.grid.upper_price = 0
-      // ★ 必须确保 smart_range_mode 存在，否则后端判定不是 scanner
-      if (!strategyConfig.grid.smart_range_mode) {
-        strategyConfig.grid.smart_range_mode = 'moderate'
-      }
-    }
-  } else if (strategyConfig.grid) {
-    // ★ 手动网格模式下，清掉 smart_range_mode，避免误判
-    strategyConfig.grid.scanner_enabled = false
-    delete strategyConfig.grid.smart_range_mode
-    // ★ 手动模式必须彻底关闭动态白名单：否则从多因子/对冲切过来后，
-    //   旧的 grid_whitelist_state/扫描锁会让手动币被拦在门外，定时器还会自动换币。
-    strategyConfig.grid.dynamic_whitelist = false
-    strategyConfig.grid.dynamic_whitelist_interval_hours = 0
-    // ★ 手动模式不支持单币止盈（与机器人风控止盈重复），强制关闭；
-    //   手动模式单币运行，也不需要全部持仓占用率限制
-    if (strategyConfig.grid.pair_tp_enabled) {
-      strategyConfig.grid.pair_tp_enabled = false
-    }
-    if (strategyConfig.grid.total_margin_limit_enable) {
-      strategyConfig.grid.total_margin_limit_enable = false
-    }
-    // ★ 手动模式不禁用自适应区间，用户可自由选择
-  }
-
-  if (pairSelectMode.value === 'hedge' && strategyConfig.grid) {
-    strategyConfig.grid.dynamic_whitelist = true
-    strategyConfig.grid.pair_tp_enabled = false
-    strategyConfig.grid.total_margin_limit_enable = false
-    if (strategyConfig.grid.hedge_joint_switch == null) {
-      strategyConfig.grid.hedge_joint_switch = false
-    }
-  }
-
-  // ★ 非对冲模式清除对冲标记（含从对冲切走），避免后端误判
-  if (strategyConfig.grid && pairSelectMode.value !== 'hedge') {
-    strategyConfig.grid.hedge_mode = false
-    delete strategyConfig.grid.hedge_side
-    delete strategyConfig.grid.hedge_group
-    delete strategyConfig.grid.hedge_peer_id
-    delete strategyConfig.grid.hedge_joint_switch
-  }
-
-  // ★ 计算 stakeAmount（带兜底）
-  let stakeAmount = Number(botBaseInfo.value.stakeAmount) || 0
-  if (strategyType.value === 'grid') {
-    const grid = strategyConfig.grid || {}
-    const gridCount = Math.max(1, Number(grid.grid_count) || 20)
-    const capital = Number(botBaseInfo.value.capital) || 0
-    // ★ 多因子模式下，每格金额 = 总资金 / (并发数 * 网格数)
-    const pairCount = isGridScanner
-      ? Math.max(1, Number(botBaseInfo.value.maxOpenTrades) || 1)
-      : 1
-    const capitalPerPair = capital / pairCount
-    const computed = capitalPerPair / gridCount
-    stakeAmount = Number.isFinite(computed) && computed > 0
-      ? computed
-      : (Number.isFinite(stakeAmount) && stakeAmount > 0 ? stakeAmount : 1)
-  } else if (!Number.isFinite(stakeAmount) || stakeAmount <= 0) {
-    stakeAmount = 1
-  }
-
-  // 多因子最大持仓数独立于当前筛选出的交易对数量
-  const maxOpenTrades = Math.max(1, Number(botBaseInfo.value.maxOpenTrades) || 1)
-
-  // ★ 资金兜底
-  const capitalNum = Number(botBaseInfo.value.capital)
-  const capital = Number.isFinite(capitalNum) && capitalNum > 0 ? capitalNum : 0
-
-  const common = {
-    name: botBaseInfo.value.name,
-    pair: (botBaseInfo.value.pair || []).map(p => typeof p === 'string' ? p : p.name),
-    capital,
-    stakeAmount,
-    leverage: normalizeLeverage(botBaseInfo.value.leverage, botBaseInfo.value.tradingMode),
-    maxOpenTrades,
-    dryRun,
-    enableLong: dir === 'long' || dir === 'both',
-    enableShort: dir === 'short' || dir === 'both',
-    hedgeMode: botBaseInfo.value.hedgeMode ?? true,
-    exchangeAccountId: botBaseInfo.value.exchangeAccountId || null,
-    exchangeAccount: acct ? {
-      exchange: acct.exchange,
-      apiKey: dryRun ? '' : acct.apiKey,
-      apiSecret: dryRun ? '' : acct.apiSecret,
-      passphrase: dryRun ? '' : (acct.passphrase || ''),
-    } : null,
-    tradingMode: botBaseInfo.value.tradingMode,
-    marginMode: botBaseInfo.value.marginMode,
-    strategyType: strategyType.value,
-    // ★ 关键：多因子/对冲模式必须传对应标识
-    pairSelectionMode: pairSelectMode.value === 'hedge'
-      ? 'hedge'
-      : (isScannerMode.value ? 'scanner' : 'manual'),
-  }
-
-  return {
-    base: common,
-    risk: botRisk.value,
-    [strategyDef.value.configKey]: strategyConfig,
-  }
-}
-
-/**
- * 对冲模式：由一份主配置构造「名称-多」「名称-空」两个独立机器人 payload。
- * - 资金对半分，maxOpenTrades=1，pairSelectionMode='hedge'
- * - grid.hedge_mode/hedge_side/hedge_group/hedge_peer_id 标记对冲组
- * - 破位止损开关按多头语义配置，映射到各自方向的止损位
- */
-const buildHedgePayloads = () => {
-  if (!isHedgeMode.value) return null
-  const tpl = JSON.parse(JSON.stringify(buildPayload()))
-  const grid = tpl?.gridConfig?.grid
-  if (!grid) return null
-
-  const group = String(botBaseInfo.value.name || '').trim() || 'hedge'
-  const pairName = botBaseInfo.value.pair?.[0]?.name || botBaseInfo.value.pair?.[0] || ''
-  const halfCapital = (Number(botBaseInfo.value.capital) || 0) / 2
-  const gridCount = Math.max(1, Number(grid.grid_count) || 20)
-  // UI 上破位止损开关随面板方向变化：编辑空头机器人时操作的是 stop_above_upper
-  const ownSide = grid.hedge_side === 'short' ? 'short' : 'long'
-  const stopVal = ownSide === 'short' ? !!grid.stop_above_upper : !!grid.stop_below_lower
-  const peerId = isCopy.value ? null : (grid.hedge_peer_id ?? null)
-
-  const mk = (side) => {
-    const p = JSON.parse(JSON.stringify(tpl))
-    const g = p.gridConfig.grid
-    p.base.name = `${group}-${side === 'long' ? '多' : '空'}`
-    p.base.pair = pairName ? [pairName] : []
-    p.base.capital = halfCapital
-    p.base.stakeAmount = halfCapital / gridCount
-    p.base.maxOpenTrades = 1
-    p.base.enableLong = side === 'long'
-    p.base.enableShort = side === 'short'
-    p.base.pairSelectionMode = 'hedge'
-    g.hedge_mode = true
-    g.hedge_side = side
-    g.hedge_group = group
-    g.hedge_peer_id = peerId
-    g.dynamic_whitelist = true
-    g.pair_tp_enabled = false
-    g.total_margin_limit_enable = false
-    if (g.hedge_joint_switch == null) g.hedge_joint_switch = false
-    g.smart_range_mode = g.smart_range_mode || 'moderate'
-    g.lower_price = 0
-    g.upper_price = 0
-    if (side === 'long') {
-      g.stop_below_lower = stopVal
-      g.stop_above_upper = false
-    } else {
-      g.stop_above_upper = stopVal
-      g.stop_below_lower = false
-    }
-    return { side, data: p }
-  }
-  return [mk('long'), mk('short')]
-}
-
-// 统一快照：对冲模式快照的是「多/空两个 payload」
-const currentPayloadSnapshot = () => {
-  if (isHedgeMode.value) {
-    const items = buildHedgePayloads()
-    if (!items) return null
-
-    const peerId = Number(strategyConfig.grid?.hedge_peer_id) || null
-    const ownSide = strategyConfig.grid?.hedge_side || 'long'
-    const ownId = Number(botId.value) || null
-    items.forEach((item) => {
-      item.botId = item.side === ownSide ? ownId : peerId
-    })
-    return { hedge: true, items }
-  }
-  return buildPayload()
-}
-
-const savedPayload = ref(null)
-
-const updateSnapshot = () => {
-  try {
-    const snap = currentPayloadSnapshot()
-    savedPayload.value = JSON.parse(JSON.stringify(snap))
-  } catch (e) {
-    console.warn('[updateSnapshot] failed', e)
-    savedPayload.value = null
-  }
-}
-
-const hasChanges = () => {
-  if (!savedPayload.value) return true
-  try {
-    return stableStringify(currentPayloadSnapshot()) !== stableStringify(savedPayload.value)
-  } catch (e) {
-    console.warn('[hasChanges] failed', e)
-    return true
-  }
-}
-
-/* ══════════════════════════════════════════════════════════════════
- * 11. 校验 / 保存 / 回滚
- * ══════════════════════════════════════════════════════════════════ */
-const validate = () => {
-  if (!botBaseInfo.value.name) {
-    ElMessage.warning('请输入机器人名称')
-    return false
-  }
-  if (!botBaseInfo.value.pair?.length && pairSelectMode.value !== 'scanner') {
-    ElMessage.warning('请至少选择一个交易对')
-    return false
-  }
-  if (pairSelectMode.value === 'scanner' && !scannerAccumulate.value) {
-    const longTarget = Number(scannerTargets.value.long)
-    const shortTarget = Number(scannerTargets.value.short)
-    if ((!Number.isInteger(longTarget) || longTarget < 0)
-        || (!Number.isInteger(shortTarget) || shortTarget < 0)
-        || longTarget + shortTarget < 1) {
-      ElMessage.warning('多因子模式请至少设置一个做多或做空目标数量')
-      return false
-    }
-  }
-  if (isSinglePair.value && botBaseInfo.value.pair.length !== 1) {
-    ElMessage.warning(`${strategyDef.value.label} 只能选择 1 个交易对`)
-    return false
-  }
-  if (isHedgeMode.value) {
-    if (botBaseInfo.value.pair.length !== 1) {
-      ElMessage.warning('对冲模式仅支持 1 个交易对，请从对冲扫描结果中选择')
-      return false
-    }
-    if (botBaseInfo.value.tradingMode !== 'futures') {
-      ElMessage.warning('对冲模式仅支持合约交易（含做空）')
-      return false
-    }
-  }
-  if (botBaseInfo.value.capital == null || botBaseInfo.value.capital <= 0) {
-    ElMessage.warning('机器人可用资金必须大于 0')
-    return false
-  }
-  if (!botBaseInfo.value.stakeAmount || botBaseInfo.value.stakeAmount <= 0) {
-    ElMessage.warning('单笔保证金必须大于 0')
-    return false
-  }
-  if (!['spot', 'futures'].includes(botBaseInfo.value.tradingMode)) {
-    ElMessage.warning('请选择交易模式')
-    return false
-  }
-  if (botBaseInfo.value.tradingMode === 'futures'
-      && !['cross', 'isolated'].includes(botBaseInfo.value.marginMode)) {
-    ElMessage.warning('请选择持仓模式')
-    return false
-  }
-  if (botBaseInfo.value.tradingMode === 'spot'
-      && botBaseInfo.value.direction === 'short') {
-    ElMessage.warning('现货模式不支持做空')
-    return false
-  }
-  if (!botBaseInfo.value.leverage || botBaseInfo.value.leverage < 1) {
-    ElMessage.warning('持仓杠杆至少为 1')
-    return false
-  }
-  if (botBaseInfo.value.tradingMode === 'futures' && botBaseInfo.value.leverage > 100) {
-    ElMessage.warning('合约模式杠杆不能超过 100x')
-    return false
-  }
-  if (!botBaseInfo.value.maxOpenTrades || botBaseInfo.value.maxOpenTrades < 1) {
-    ElMessage.warning('最大持仓数至少为 1')
-    return false
-  }
-  if (!['long', 'short', 'both'].includes(botBaseInfo.value.direction)) {
-    ElMessage.warning('请选择方向')
-    return false
-  }
-  if (strategyType.value === 'grid' && !isHedgeMode.value && botBaseInfo.value.direction === 'both') {
-    ElMessage.warning('普通网格模式只能选择做多或做空')
-    return false
-  }
-
-  // ★ 新增：网格资金兜底校验（防止绕过 syncConfig）
-  if (strategyType.value === 'grid') {
-    // 若动态最低资金尚未计算完成（= 0），说明 GridPanel 还没挂载完成
-    if (minGridCapital.value === 0) {
-      ElMessage.warning('网格最低资金尚未计算完成，请稍等片刻再保存')
-      return false
-    }
-
-    // 此时 minGridCapital 已经是【总需求】（单币 * 并发数）了
-    if (botBaseInfo.value.capital < minGridCapital.value) {
-      ElMessage.warning(
-        `资金过低！当前配置${isHedgeMode.value ? '对冲双机器人' : `并发 ${pairSelectMode.value === 'scanner' ? botBaseInfo.value.maxOpenTrades : 1} 个网格`}，` +
-        `最低需要 ${minGridCapital.value.toFixed(2)} USDT，否则极易产生无法平仓的尾仓。`
-      )
-      return false
-    }
-  }
-  // ★ 实盘必须选择有效交易所账户
-  if (!isDryRun.value) {
-    if (!botBaseInfo.value.exchangeAccountId) {
-      ElMessage.warning('请选择交易所账户')
-      return false
-    }
-    if (!getExchangeAccount(botBaseInfo.value.exchangeAccountId)) {
-      ElMessage.warning('所选交易所账户不存在或已被删除，请重新选择')
-      return false
-    }
-  }
-
-  // ★ capital 必须是有限正数
-  const capNum = Number(botBaseInfo.value.capital)
-  if (!Number.isFinite(capNum) || capNum <= 0) {
-    ElMessage.warning('机器人可用资金必须是大于 0 的数字')
-    return false
-  }
-
-  // ★ stakeAmount（非网格）必须是有限正数
-  if (strategyType.value !== 'grid') {
-    const stakeNum = Number(botBaseInfo.value.stakeAmount)
-    if (!Number.isFinite(stakeNum) || stakeNum <= 0) {
-      ElMessage.warning('单笔保证金必须是大于 0 的数字')
-      return false
-    }
-  }
-
-  // ★ maxOpenTrades 必须是 >=1 的整数
-  const mot = Number(botBaseInfo.value.maxOpenTrades)
-  if (!Number.isInteger(mot) || mot < 1) {
-    ElMessage.warning('最大持仓数必须是大于等于 1 的整数')
-    return false
-  }
-  return true
-}
-
-const revertToSnapshot = async () => {
-  if (isDraft.value) return
-  if (!isEdit.value) return
-  if (!savedPayload.value) return
-  if (!hasChanges()) return
-  try {
-    if (savedPayload.value?.hedge) {
-      // 对冲模式：分别回写多/空两个机器人
-      for (const it of savedPayload.value.items || []) {
-        if (it?.botId && it?.data) {
-          await axios.put(`${API}/bots/${it.botId}`, it.data)
-        }
-      }
-    } else {
-      await axios.put(`${API}/bots/${botId.value}`, savedPayload.value)
-    }
-    logger.log('[leave] 已恢复到上次保存状态')
-  } catch (e) {
-    console.warn('[leave] 恢复失败', e)
-  }
-}
-
-// 对冲模式保存：新建/复制时复用草稿 bot 作为其中一侧并补建对侧，互写 peer_id；
-// 编辑时更新本侧 + 对侧（对侧缺失则补建）
-const saveHedgeBots = async () => {
-  const items = buildHedgePayloads()
-  if (!items) {
-    ElMessage.error('对冲配置构造失败')
-    return false
-  }
-  const [longItem, shortItem] = items
-
-  const startBot = (id) => {
-    if (!id) return
-    axios.post(`${API}/bots/${id}/start`).catch((e) => {
-      console.warn('[hedge] start 失败', e)
-      ElMessage.warning({
-        message: `机器人 ${id} 后台启动失败，请在列表页手动启动`,
-        duration: 5000,
-      })
-    })
-  }
-
-  if (isEdit.value || isCopy.value) {
-    const ownSide = strategyConfig.grid?.hedge_side || 'long'
-    const ownItem = items.find(i => i.side === ownSide) || longItem
-    const peerItem = items.find(i => i.side !== ownItem.side)
-    const ownId = Number(botId.value)
-    let peerId = isCopy.value ? null : Number(strategyConfig.grid?.hedge_peer_id || null)
-
-    await updateBot(ownId, ownItem.data)
-
-    if (peerItem) {
-      if (peerId) {
-        await updateBot(peerId, peerItem.data)
-      } else {
-        // 对侧机器人缺失（被删除等）：自动补建
-        const created = await createBot(peerItem.data)
-        peerId = created.id
-      }
-      // 互写 peer_id 后再各更新一次，保证两侧关联关系落库
-      ownItem.data.gridConfig.grid.hedge_peer_id = peerId
-      peerItem.data.gridConfig.grid.hedge_peer_id = ownId
-      await updateBot(peerId, peerItem.data)
-      await updateBot(ownId, ownItem.data)
-    }
-
-    strategyConfig.grid.hedge_peer_id = peerId
-    startBot(ownId)
-    startBot(peerId)
-    // 更新 savedPayload 避免互写 peer_id 后被视为有未保存修改
-    updateSnapshot()
-  } else {
-    // 新建：先创建两个机器人，再互写 peer_id 回写配置
-    const createdLong = await createBot(longItem.data)
-    let createdShort
-    try {
-      createdShort = await createBot(shortItem.data)
-    } catch (e) {
-      ElMessage.error(
-        `多头机器人已创建（ID ${createdLong.id}），空头机器人创建失败：` +
-        `${e?.response?.data?.detail || e?.message || '未知错误'}，请检查机器人列表`
-      )
-      throw e
-    }
-    longItem.data.gridConfig.grid.hedge_peer_id = createdShort.id
-    shortItem.data.gridConfig.grid.hedge_peer_id = createdLong.id
-    await updateBot(createdLong.id, longItem.data)
-    await updateBot(createdShort.id, shortItem.data)
-    startBot(createdLong.id)
-    startBot(createdShort.id)
-  }
-
-  isDraft.value = false
-  updateSnapshot()
-  saved.value = true
-  return true
-}
-
-const saveAndRestart = async () => {
-  if (!validate()) return false
-  if (!hasChanges()) return true
-
-  saving.value = true
-  try {
-    if (isHedgeMode.value) {
-      return await saveHedgeBots()
-    }
-    const payload = buildPayload()
-    let id
-    if (isEdit.value) {
-      await updateBot(botId.value, payload)
-      id = botId.value
-    } else {
-      const bot = await createBot(payload)
-      id = bot.id
-    }
-
-    isDraft.value = false
-
-    axios.post(`${API}/bots/${id}/start`).catch((e) => {
-      console.warn('[saveAndRestart] start 失败', e)
-      ElMessage.warning({
-        message: '后台启动机器人失败，请在列表页手动启动',
-        duration: 5000,
-      })
-    })
-
-    updateSnapshot()
-    saved.value = true
-    return true
-  } catch (e) {
-    console.error(e)
-    const detail = e?.response?.data?.detail
-    let msg = '保存失败'
-    if (Array.isArray(detail)) {
-      msg = detail
-        .map(d => {
-          const loc = Array.isArray(d.loc) ? d.loc.filter(x => x !== 'body').join('.') : ''
-          return loc ? `${loc}: ${d.msg}` : d.msg
-        })
-        .join('；')
-    } else if (typeof detail === 'string') {
-      msg = detail
-    } else if (e?.message) {
-      msg = e.message
-    }
-    ElMessage.error({ message: msg, duration: 8000, showClose: true })
-    return false
-  } finally {
-    saving.value = false
-  }
-}
-
-/* ══════════════════════════════════════════════════════════════════
- * 12. 加载交易对 / Bot 详情
- * ══════════════════════════════════════════════════════════════════ */
-const loadPairs = async () => {
-  pairLoading.value = true
-  try {
-    const { data } = await axios.get(`${API}/exchange/pairs`, {
-      params: {
-        exchange: 'binance',
-        // ★ 核心修改：根据当前选择的模式传 spot 或 futures
-        market: botBaseInfo.value.tradingMode === 'spot' ? 'spot' : 'futures'
-      },
-    })
-    // 针对现货和合约的数据结构可能不同，这里做个兼容处理
-    pairOptions.value = (data || []).map(item => ({
-      name: item.name || item.symbol,
-      // 保留其他属性
-      ...item
-    }))
-  } catch (e) {
-    console.error('load pairs failed', e)
-    ElMessage.error('加载交易对失败')
-  } finally {
-    pairLoading.value = false
-  }
-}
-
-/* ══════════════════════════════════════════════════════════════════
- * 13. K 线周期切换
- * ══════════════════════════════════════════════════════════════════ */
-const onTimeframeChange = async (newTf) => {
-  const oldTf = currentStrategy.value?.timeframe
-  if (!newTf || oldTf === newTf) return
-
-  try {
-    await ElMessageBox.confirm(
-      `K 线周期将从 ${oldTf} 切换到 ${newTf}。\n\n` +
-        `主周期变化后必须重新下载 ${newTf} 数据，回测才能正常运行。\n\n` +
-        `是否确认切换？`,
-      '请重新下载数据',
-      {
-        type: 'warning',
-        confirmButtonText: '确认切换',
-        cancelButtonText: '取消',
-      }
-    )
-  } catch {
-    return
-  }
-
-  currentStrategy.value.timeframe = newTf
-
-  ElMessage.warning({
-    message: `请点击「下载数据」按钮下载 ${newTf} 数据后再回测`,
-    duration: 5000,
-    showClose: true,
-  })
-}
-
-/* ══════════════════════════════════════════════════════════════════
- * 14. 参数实时同步
- * ══════════════════════════════════════════════════════════════════ */
-const syncing = ref(false)
-// configDirtyDuringBacktest 现由 useBacktestJobs 持有并经解构引入（P1-4A）
-
-const syncConfig = async ({ silent = true } = {}) => {
-  if (!botId.value || !loaded.value) return false
-  if (botBaseInfo.value.capital == null || Number(botBaseInfo.value.capital) <= 0) return false
-  if (!isDryRun.value && !botBaseInfo.value.exchangeAccountId) return false
-
-  if (strategyType.value === 'grid') {
-    if (minGridCapital.value <= 0) {
-      if (!silent) {
-        ElMessage.warning('网格最低资金尚未计算完成，请稍等片刻再试')
-      }
-      return false
-    }
-    if (Number(botBaseInfo.value.capital) < minGridCapital.value) {
-      console.warn(
-        `[syncConfig] 资金不足，未提交。capital=${botBaseInfo.value.capital}, min=${minGridCapital.value}`
-      )
-      return false
-    }
-  }
-
-  try {
-    syncing.value = true
-
-    // 对冲模式：分别回写本侧与对侧机器人
-    if (isHedgeMode.value) {
-      const items = buildHedgePayloads()
-      if (!items) return false
-      const ownSide = strategyConfig.grid?.hedge_side || 'long'
-      const own = items.find(i => i.side === ownSide) || items[0]
-      const peer = items.find(i => i.side !== own.side)
-      const peerId = Number(strategyConfig.grid?.hedge_peer_id) || null
-      await axios.put(`${API}/bots/${botId.value}`, own.data)
-      if (peer && peerId) {
-        await axios.put(`${API}/bots/${peerId}`, peer.data)
-      }
-      return true
-    }
-
-    const payload = buildPayload()
-
-    if (!Number.isFinite(Number(payload.base.stakeAmount)) || Number(payload.base.stakeAmount) <= 0) {
-      return false
-    }
-
-    await axios.put(`${API}/bots/${botId.value}`, payload)
-    return true
-  } catch (e) {
-    const detail = e?.response?.data?.detail
-    let msg = '同步配置失败'
-    if (Array.isArray(detail)) {
-      msg = detail
-        .map(d => {
-          const loc = Array.isArray(d.loc) ? d.loc.filter(x => x !== 'body').join('.') : ''
-          return loc ? `${loc}: ${d.msg}` : d.msg
-        })
-        .join('；')
-    } else if (typeof detail === 'string') {
-      msg = detail
-    }
-    console.error('[syncConfig] failed:', msg, 'payload=', buildPayload())
-    return false
-  } finally {
-    syncing.value = false
-  }
-}
-
-const syncConfigDebounced = debounce(syncConfig, 600)
 
 watch(
   () => [botBaseInfo.value, botRisk.value, strategyConfig],
@@ -2832,104 +2059,6 @@ watch(pairSelectMode, (mode, oldMode) => {
   }
 })
 
-const handleScannerConfirm = (selected, targets = {}, filters = {}) => {
-  const newPairs = selected.map(s => ({ name: s.symbol, direction: s.direction }))
-
-  // ★ 持久化多因子目标数量与累积最优开关：grid 存 grid.*，DCA 存 pair_switch.*
-  // 方向单选时面板已清零反方向，这里再兜底（确认时方向可能刚被切换）。
-  let tLong = Number(targets.long) || 0
-  let tShort = Number(targets.short) || 0
-  if (botBaseInfo.value.direction === 'long') tShort = 0
-  else if (botBaseInfo.value.direction === 'short') tLong = 0
-  const tAccumulate = Boolean(targets.accumulate)
-  scannerTargets.value = { long: tLong, short: tShort }
-  const volumeTopN = Math.min(2000, Math.max(0, Number(filters.volumeTopN ?? scannerFilters.value.volumeTopN)))
-  const mcapTopN = Math.min(2000, Math.max(0, Number(filters.mcapTopN ?? scannerFilters.value.mcapTopN)))
-  if (strategyType.value === 'grid') {
-    if (strategyConfig.grid) {
-      strategyConfig.grid.scanner_target_long = tLong
-      strategyConfig.grid.scanner_target_short = tShort
-      strategyConfig.grid.scanner_volume_top_n = volumeTopN
-      strategyConfig.grid.scanner_mcap_top_n = mcapTopN
-      strategyConfig.grid.scanner_accumulate = tAccumulate
-    }
-  } else {
-    if (!strategyConfig.pair_switch || typeof strategyConfig.pair_switch !== 'object') {
-      strategyConfig.pair_switch = { mode: 'manual', dynamic_whitelist: false }
-    }
-    strategyConfig.pair_switch.scanner_target_long = tLong
-    strategyConfig.pair_switch.scanner_target_short = tShort
-    strategyConfig.pair_switch.scanner_volume_top_n = volumeTopN
-    strategyConfig.pair_switch.scanner_mcap_top_n = mcapTopN
-    strategyConfig.pair_switch.scanner_accumulate = tAccumulate
-  }
-  if (pairSelectMode.value !== 'scanner') {
-    if (Array.isArray(botBaseInfo.value.pair)) {
-      manualPairs.value = botBaseInfo.value.pair.map(p => typeof p === 'string' ? p : p.name)
-    }
-    pairSelectMode.value = 'scanner'
-  }
-  botBaseInfo.value.pair = newPairs
-  cachedScannerPairs.value = JSON.parse(JSON.stringify(newPairs))
-
-  // 最大持仓数与本次筛选出的交易对数量相互独立
-  const mot = Number(botBaseInfo.value.maxOpenTrades)
-  if (!Number.isInteger(mot) || mot < 1) {
-    botBaseInfo.value.maxOpenTrades = Math.max(1, Number(BOT_DEFAULTS.maxOpenTrades) || 1)
-  }
-
-  if (strategyType.value !== 'grid') {
-    if (tLong > 0 && tShort > 0) botBaseInfo.value.direction = 'both'
-    else if (tShort > 0) botBaseInfo.value.direction = 'short'
-    else botBaseInfo.value.direction = 'long'
-  } else if (botBaseInfo.value.direction === 'both') {
-    botBaseInfo.value.direction = 'long'
-  }
-
-  scannerVisible.value = false
-}
-
-const handleHedgeConfirm = (rows, filters = {}) => {
-  const row = Array.isArray(rows) ? rows[0] : rows
-  if (!row) return
-  const symbol = row.symbol || row.name
-  if (!symbol) return
-
-  const newPairs = [{ name: symbol, direction: 'HEDGE' }]
-  cachedHedgePairs.value = JSON.parse(JSON.stringify(newPairs))
-  if (strategyConfig.grid) {
-    strategyConfig.grid.scanner_volume_top_n = Math.min(
-      2000, Math.max(0, Number(filters.volumeTopN ?? scannerFilters.value.volumeTopN))
-    )
-    strategyConfig.grid.scanner_mcap_top_n = Math.min(
-      2000, Math.max(0, Number(filters.mcapTopN ?? scannerFilters.value.mcapTopN))
-    )
-  }
-
-  if (pairSelectMode.value !== 'hedge') {
-    if (Array.isArray(botBaseInfo.value.pair)) {
-      manualPairs.value = botBaseInfo.value.pair.map(p => typeof p === 'string' ? p : p.name)
-    }
-    pairSelectMode.value = 'hedge'
-  }
-  botBaseInfo.value.pair = newPairs
-  botBaseInfo.value.maxOpenTrades = 1
-  botBaseInfo.value.direction = 'both'
-  if (botBaseInfo.value.tradingMode === 'spot') {
-    botBaseInfo.value.tradingMode = 'futures'
-  }
-  hedgeScannerVisible.value = false
-}
-
-const removePair = (name) => {
-  botBaseInfo.value.pair = botBaseInfo.value.pair.filter(p => p.name !== name)
-  const snapshot = JSON.parse(JSON.stringify(botBaseInfo.value.pair || []))
-  if (pairSelectMode.value === 'hedge') {
-    cachedHedgePairs.value = snapshot
-  } else if (pairSelectMode.value === 'scanner') {
-    cachedScannerPairs.value = snapshot
-  }
-}
 /* ══════════════════════════════════════════════════════════════════
  * 15. 回测（编排已外提至 composables/useBacktestJobs.js，P1-4A；
  * 此处装配：依赖注入 + 回测结束补同步接线）
@@ -2969,89 +2098,6 @@ const {
   formatElapsed,
 })
 setOnBacktestResync(() => syncConfig())
-const handleSaveStrategy = () => {
-  ElMessage.success('策略已更新')
-}
-
-const handleSaveAndStart = async () => {
-  if (!validate()) return
-
-  if (isCopy.value) {
-    saving.value = true
-    try {
-      if (isHedgeMode.value) {
-        const ok = await saveHedgeBots()
-        if (!ok) return
-      } else {
-        const payload = buildPayload()
-        await updateBot(botId.value, payload)
-        isDraft.value = false
-        axios.post(`${API}/bots/${botId.value}/start`).catch((e) => {
-          console.warn('[copy] start 失败', e)
-        })
-      }
-      ElMessage.success('复制成功')
-      router.push({ name: 'BotList' })
-    } catch (e) {
-      console.error(e)
-      ElMessage.error(e?.response?.data?.detail || e?.message || '复制失败')
-    } finally {
-      saving.value = false
-    }
-    return
-  }
-
-  if (!hasChanges()) {
-    ElMessage.info({
-      message: '配置无变更，无需重启',
-      duration: 3000,
-      showClose: true,
-    })
-    return
-  }
-
-  if (backtesting.value) {
-    try {
-      await ElMessageBox.confirm(
-        '回测正在进行中。保存会更新机器人参数，但不影响正在跑的回测（回测用的是启动瞬间的快照）。是否继续？',
-        '提示',
-        { type: 'warning' }
-      )
-    } catch {
-      return
-    }
-  }
-
-  const success = await saveAndRestart()
-  if (!success) return
-
-  ElMessage.success(isEdit.value ? '已保存并重启' : '已保存并启动')
-  router.push({ name: 'BotList' })
-}
-
-const discardDraftIfNeeded = async () => {
-  if (!isDraft.value) return
-  if (!botId.value) return
-  try {
-    await axios.delete(`${API}/bots/${botId.value}/draft`)
-    logger.log('[leave] 已清理草稿', botId.value)
-  } catch (e) {
-    console.warn('[leave] 清理草稿失败', e)
-  }
-}
-
-const skipLeaveGuard = ref(false)
-
-const goBack = async () => {
-  skipLeaveGuard.value = true
-  try {
-    await router.push({ name: 'BotList' })
-  } catch (e) {
-    skipLeaveGuard.value = false
-    console.warn('[goBack] 返回机器人列表失败', e)
-  }
-}
-
 /* ══════════════════════════════════════════════════════════════════
  * 17. 路由离开守卫
  * ══════════════════════════════════════════════════════════════════ */

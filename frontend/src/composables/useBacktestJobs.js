@@ -925,7 +925,7 @@ export function useBacktestJobs(deps) {
       backtestRange.value = defaultRange()
     }
 
-    const synced = await getSyncConfig({ silent: false })
+    const synced = getSyncConfig ? await getSyncConfig({ silent: false }) : true
     if (!synced) {
       ElMessage.warning('配置尚未同步成功，请检查资金与参数后再试')
       return
@@ -1129,7 +1129,7 @@ export function useBacktestJobs(deps) {
       return
     }
 
-    const synced = await getSyncConfig({ silent: false })
+    const synced = getSyncConfig ? await getSyncConfig({ silent: false }) : true
     if (!synced) {
       ElMessage.warning('配置尚未同步成功，请检查资金与参数后再试')
       return
