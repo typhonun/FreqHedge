@@ -689,6 +689,11 @@ function debounce(fn, wait = 600) {
   }
 }
 
+/* ══════════════════════════════════════════════════════════════════
+ * 10. 实时同步防抖（config 变更 → 600ms 后 syncConfig 落库）
+ * ══════════════════════════════════════════════════════════════════ */
+const syncConfigDebounced = debounce((...args) => syncConfig(...args), 600)
+
 const parseCfg = (v) => {
   if (!v) return null
   if (typeof v === 'string') {

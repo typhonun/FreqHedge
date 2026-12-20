@@ -592,7 +592,7 @@
 
 <script setup>
 import { computed } from 'vue'
-import { Loading, Calendar, InfoFilled } from '@element-plus/icons-vue'
+import { Loading, Calendar, InfoFilled, View, Download } from '@element-plus/icons-vue'
 
 const props = defineProps({
   jobs: { type: Object, required: true },
@@ -664,6 +664,33 @@ const onCustomDateChange = () => props.jobs.onCustomDateChange()
 const disabledStartDate = (d) => props.jobs.disabledStartDate(d)
 const disabledEndDate = (d) => props.jobs.disabledEndDate(d)
 const formatElapsed = (s) => props.jobs.formatElapsed(s)
+const profitClass = (val) => {
+  if (val > 0) return 'is-profit'
+  if (val < 0) return 'is-loss'
+  return ''
+}
+const exitReasonLabel = (reason) => {
+  if (!reason) return '-'
+  const s = String(reason)
+  if (s === 'stop_loss') return 'ROI 止损'
+  if (s === 'time_stop') return '时间止损'
+  if (s === 'grid_stop_lower') return '网格跌破下沿'
+  if (s === 'grid_stop_upper') return '网格涨破上沿'
+  if (s === 'grid_pair_tp') return '单币止盈全平'
+  if (s.startsWith('grid_reduce_lv')) return `网格减仓 格${s.slice(14)}`
+  if (s.startsWith('grid_add_lv')) return `网格加仓 格${s.slice(11)}`
+  if (s.startsWith('grid_tp_lv')) return `网格止盈 格${s.slice(10)}`
+  if (s.startsWith('tp_afterDCA')) return 'DCA 后止盈'
+  if (s.startsWith('tp_')) return 'ROI 止盈'
+  if (s.startsWith('dca_u=')) return `DCA 第 ${s.slice(6)} 层`
+  if (s.startsWith('dca')) return 'DCA 加仓'
+  if (s.startsWith('trend_add')) return '趋势加仓'
+  if (s.startsWith('kdj_reduce')) return 'KDJ 减仓'
+  if (s.startsWith('rebuy_')) return '浮盈回补'
+  return s
+}
+const chartWidth = 400
+const chartHeight = 160
 </script>
 
 <style scoped>
