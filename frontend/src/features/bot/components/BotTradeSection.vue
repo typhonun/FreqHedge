@@ -429,10 +429,11 @@ const props = defineProps({
   currentStrategy: { type: Object, required: true },
 })
 
-// 直接透传父组件传入的响应对象引用（非 computed 包装）：
-// v-model="botBaseInfo.xxx" 写的是对象字段，若包一层只读 computed 会写丢。
-const botBaseInfo = props.config
-const botRisk = props.risk
+// ★ 必须用 computed 跟随 props：父组件整体替换 botBaseInfo.value / botRisk.value
+// （loadBotDetail）后，setup 期捕获的对象会过期、写入丢失（字段级写入不触发
+// computed setter，返回的始终是当前 props 对象）。
+const botBaseInfo = computed(() => props.config)
+const botRisk = computed(() => props.risk)
 </script>
 
 <style scoped>

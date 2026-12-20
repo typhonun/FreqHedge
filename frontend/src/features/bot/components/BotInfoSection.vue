@@ -162,10 +162,13 @@ const props = defineProps({
 })
 const emit = defineEmits(['update:pairSelectMode', 'open-scanner', 'open-hedge-scanner'])
 
-// 直接透传父组件传入的响应对象引用（非 computed 包装）：
-// v-model="botBaseInfo.xxx" 写的是对象字段；模板从不整体替换 botBaseInfo，
-// 表单，setter 仅 emit 不接会丢失。字段级写入直接落到父 ref 的 .value 对象上。
-const botBaseInfo = props.config
+// ★ 必须用 computed 跟随 props：父组件 loadBotDetail / 模式切换 watch 会
+// 整体替换 botBaseInfo.value = {...}（新对象）并替换 .pair 数组，setup 期
+// 一次性捕获 const botBaseInfo = props.config 拿到的是旧对象，后续字段写入
+// 落到已脱离父 ref 的旧对象上（手动选币/价格区间 pair 为空即由此而来）。
+// computed 每次求值取当前 props.config；字段级写入 (botBaseInfo.pair = [...]）
+// 写的是返回对象字段，不触发 computed setter，父子仍是同一响应对象。
+const botBaseInfo = computed(() => props.config)
 const exchangeAccounts = computed(() => props.accounts)
 const DRY_RUN_VALUE = '__dry_run__'
 const modeStore = { isSimulation: computed(() => props.isSimulation) }
