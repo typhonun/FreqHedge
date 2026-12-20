@@ -1,0 +1,49 @@
+# ============================================================
+# FreqHedge 后端直接依赖（仅 FastAPI 后端自身 import 的包）
+# 适用 Python 3.11 - 3.12（推荐 3.12）
+#
+# 从仓库根目录执行：
+#   python -m pip install -r backend\requirements.txt -c backend\constraints.txt
+#   python -m pip install -e .\freqtrade-src
+#
+# 说明：
+# - constraints.txt 锁定全部传递依赖的精确版本（基于当前环境 pip freeze 人工确认过滤，
+#   排除 freqtrade editable、构建工具与上游 freqtrade 自有依赖）。
+# - freqtrade 本体依赖由其 setup/pyproject 解析，请勿混入本清单。
+# 安装步骤详见 README「快速开始」。
+# ============================================================
+
+# ============ Web 框架 ============
+fastapi>=0.115,<0.116
+uvicorn[standard]>=0.32,<0.33
+python-multipart>=0.0.12,<0.1
+
+# ============ 数据库 ============
+sqlalchemy>=2.0.36,<2.1
+
+# ============ 认证与加密 ============
+passlib>=1.7.4,<1.8
+bcrypt>=4.0.1,<4.1
+python-jose[cryptography]>=3.3,<4
+cryptography>=42,<51
+
+# ============ 邮件 ============
+fastapi-mail>=1.4.1,<1.5
+
+# ============ 配置与校验 ============
+pydantic>=2.9,<3
+pydantic-settings>=2.6,<3
+python-dotenv>=1.0,<2
+email-validator>=2.0,<3
+
+# ============ HTTP / 交易所 ============
+requests>=2.32,<3
+ccxt>=4.5.4
+
+# ============ 数据分析（后端扫描/回测用） ============
+pandas>=2.2.0,<4.0
+numpy>=1.26.0,<3.0
+tenacity>=8.2.0
+
+# ============ 定时任务 ============
+APScheduler>=3.10,<4

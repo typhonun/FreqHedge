@@ -86,7 +86,7 @@ if (-not (Test-Path .\venv\Scripts\python.exe)) {
     & $Python -m venv venv
 }
 & .\venv\Scripts\python.exe -m pip install --upgrade pip
-& .\venv\Scripts\python.exe -m pip install -r .\freqtrade\requirements.txt
+& .\venv\Scripts\python.exe -m pip install -r .\backend\requirements.txt -c .\backend\constraints.txt
 & .\venv\Scripts\python.exe -m pip install -e .\freqtrade-src
 if (-not $SkipFrontend) {
     Write-Host "  安装前端依赖 (pnpm install) ..."

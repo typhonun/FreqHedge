@@ -278,7 +278,7 @@ notepad backend\.env
 ```
 
 > **说明**
-> - 如果不想用一键脚本，手动等价步骤：`git clone --depth 1 --branch 2026.5.1 https://github.com/freqtrade/freqtrade.git freqtrade-src` → 在 checkout 内 `git apply patches\freqtrade-core.patch` → `py -3.12 -m venv venv` 并激活 → `pip install -r freqtrade\requirements.txt && pip install -e .\freqtrade-src` → 复制 `.env.example` 为 `backend/.env` 并填上面两项 → `cd frontend; pnpm install`。
+> - 如果不想用一键脚本，手动等价步骤：`git clone --depth 1 --branch 2026.5.1 https://github.com/freqtrade/freqtrade.git freqtrade-src` → 在 checkout 内 `git apply patches\freqtrade-core.patch` → `py -3.12 -m venv venv` 并激活 → `pip install -r backend\requirements.txt -c backend\constraints.txt && pip install -e .\freqtrade-src` → 复制 `.env.example` 为 `backend/.env` 并填上面两项 → `cd frontend; pnpm install`。
 
 ### 启动服务
 
