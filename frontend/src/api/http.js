@@ -2,11 +2,25 @@
 // 全局 axios 实例：统一 baseURL、token 注入与 401 处理。
 // 所有业务代码应从此处引入 http 替代裸 axios，否则请求不带 token 会被后端 401。
 // 同时把单例挂到全局默认实例上：未迁移的裸 `axios.get(...)` 调用也能自动带 token
-// （axios 的全局拦截器对默认实例生效），401 时清 token 跳登录。
+// （axios 的全局拦截器对默认实例生效）。
 import axios from 'axios'
 
 export const API = ''
 export const TOKEN_KEY = 'dcatp_token'
+
+let onUnauthorized = null
+export function setUnauthorizedHandler(handler) {
+  onUnauthorized = handler
+}
+
+export function handle401() {
+  localStorage.removeItem(TOKEN_KEY)
+  if (typeof onUnauthorized === 'function') {
+    onUnauthorized()
+  } else if (location.pathname !== '/login') {
+    location.href = '/login'
+  }
+}
 
 const http = axios.create({ baseURL: API })
 
@@ -19,10 +33,7 @@ http.interceptors.request.use((config) => {
 http.interceptors.response.use(
   (res) => res,
   (err) => {
-    if (err.response?.status === 401) {
-      localStorage.removeItem(TOKEN_KEY)
-      if (location.pathname !== '/login') location.href = '/login'
-    }
+    if (err.response?.status === 401) handle401()
     return Promise.reject(err)
   }
 )
@@ -36,10 +47,7 @@ axios.interceptors.request.use((config) => {
 axios.interceptors.response.use(
   (res) => res,
   (err) => {
-    if (err.response?.status === 401) {
-      localStorage.removeItem(TOKEN_KEY)
-      if (location.pathname !== '/login') location.href = '/login'
-    }
+    if (err.response?.status === 401) handle401()
     return Promise.reject(err)
   }
 )

@@ -1002,6 +1002,8 @@ export function useBotSaveFlow(deps) {
         updateSnapshot()
       }
     } catch (e) {
+      // 401 由全局拦截器统一跳登录，这里不再弹错（避免显示 Not authenticated）。
+      if (e?.response?.status === 401) return
       logger.error(e)
       ElMessage.error('加载机器人配置失败')
       router.push({ name: 'BotList' })

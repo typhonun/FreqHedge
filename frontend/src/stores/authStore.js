@@ -28,8 +28,10 @@ export const useAuthStore = defineStore('auth', {
       try {
         const { data } = await api.get('/auth/me')
         this.user = data
-      } catch {
-        this.logout()
+      } catch (e) {
+        // 只有明确 401 才判定登录失效并登出；网络抖动/5xx 不清 token，
+        // 避免刷新瞬间一次失败导致后续请求全部裸奔 401。
+        if (e?.response?.status === 401) this.logout()
       } finally {
         this.initialized = true
       }
