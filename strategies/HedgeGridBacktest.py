@@ -395,8 +395,23 @@ class HedgeGridBacktest(GridBotBase):
         self._ensure_legs()
         long_engine = self._hedge_legs["long"]
         short_engine = self._hedge_legs["short"]
-        df_long = long_engine.populate_entry_trend(dataframe.copy(), metadata)
-        df_short = short_engine.populate_entry_trend(dataframe.copy(), metadata)
+        # 双腿信号帧须隔离写入：浅拷贝后对信号/派生列做列级独立复制，其余列共享只读引用。
+        # 两条腿不改数值列（只读比较并写信号列），列级隔离与整帧深拷贝等价（原深拷贝在
+        # 长区间×细周期下峰值达帧内存 3–4 倍，曾实测 ArrayMemoryError）。
+        _signal_cols = (
+            "enter_long", "enter_short", "enter_tag",
+            "grid_lower_bound", "grid_upper_bound", "grid_vol_step_factor",
+        )
+
+        def _leg_frame(src):
+            df = src.copy(deep=False)
+            for _c in _signal_cols:
+                if _c in df.columns:
+                    df[_c] = df[_c].copy()
+            return df
+
+        df_long = long_engine.populate_entry_trend(_leg_frame(dataframe), metadata)
+        df_short = short_engine.populate_entry_trend(_leg_frame(dataframe), metadata)
 
         result = df_long
         result["enter_short"] = df_short.get(
@@ -439,8 +454,16 @@ class HedgeGridBacktest(GridBotBase):
         self._ensure_legs()
         long_engine = self._hedge_legs["long"]
         short_engine = self._hedge_legs["short"]
-        df_long = long_engine.populate_exit_trend(dataframe.copy(), metadata)
-        df_short = short_engine.populate_exit_trend(dataframe.copy(), metadata)
+
+        def _exit_frame(src):
+            df = src.copy(deep=False)
+            for _c in ("exit_long", "exit_short", "exit_tag"):
+                if _c in df.columns:
+                    df[_c] = df[_c].copy()
+            return df
+
+        df_long = long_engine.populate_exit_trend(_exit_frame(dataframe), metadata)
+        df_short = short_engine.populate_exit_trend(_exit_frame(dataframe), metadata)
         result = df_long
         result["exit_short"] = df_short.get("exit_short", 0)
         if "exit_tag" not in result.columns:
