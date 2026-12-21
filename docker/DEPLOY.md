@@ -23,7 +23,7 @@ docker compose up -d --build
 ```
 
 - 构建阶段（`docker/Dockerfile`）：浅克隆钉死版 freqtrade（`freqtrade_version.txt`）→ `git apply patches/freqtrade-core.patch` → 同一 venv 内先装 `backend/requirements.txt -c constraints.txt` 再装 editable freqtrade → `pip check`；前端 `pnpm build` 后由 nginx 镜像托管。
-- 运行拓扑：`web`（nginx:80，映射宿主机 `${WEB_PORT:-8080}`）托管前端静态产物并把 `/api/` 反代到 `backend:9000`（剥除 `/api` 前缀，前端全部相对路径请求）；`backend` 只在 compose 网络内暴露 9000。
+- 运行拓扑：`web`（nginx:80，映射宿主机 `${WEB_PORT:-8080}`）托管前端静态产物，前端全部走相对路径：按后端路由前缀（`auth|bots|position|chart|logs|exchange|combo`）正则反代到 `backend:9000`（路径原样转发，不剥前缀），带 `/api` 前缀的风险/扫描路由（`/api/risk`、`/api/scanner`）另设 `/api/` 块原样转发；`backend` 只在 compose 网络内暴露 9000。
 - 数据持久化：命名卷 `backend-data`（`backend/data`，含主库与回测数据）与 `freqtrade-user-data`（`freqtrade/user_data`，含各 bot 配置/交易库/日志/回测结果）。**镜像重建与容器重建不丢数据**；注意不要对这两个卷执行 `down -v`。
 - 升级代码：`git pull` 后重新 `docker compose up -d --build`。改业务代码不会自动同步——镜像内置代码，改完必须 rebuild 后容器才生效（前端同理）。仅改 `.env`（变量类）时 `docker compose up -d` 重启容器即可，不必 rebuild。
 - 查日志：`docker compose logs -f backend` / `docker compose logs -f web`。
@@ -40,7 +40,7 @@ cd ../frontend && pnpm build   # 产物 dist/ 交给宿主机 nginx 托管并反
 ```
 
 - `install.sh` 与 `install.ps1` 逻辑一致：补丁先规范化为 LF、已应用自动跳过、依赖顺序为“constraints 锁定后再 editable freqtrade”、`.env` 已存在不覆盖（`--force-env` 强制）。路径全部由环境变量驱动（`FREQHEDGE_FREQTRADE_DIR` 等），不依赖盘符/PowerShell。
-- 前端静态托管：用宿主机 nginx 托管 `frontend/dist`，`location /api/` 反代到 `127.0.0.1:9000` 并剥除 `/api` 前缀（配置示例见 `docker/nginx.conf`，把 `backend:9000` 换成 `127.0.0.1:9000` 即可）。
+- 前端静态托管：用宿主机 nginx 托管 `frontend/dist` 并按同样规则反代到 `127.0.0.1:9000`——按后端路由前缀（`auth|bots|position|chart|logs|exchange|combo`）正则匹配后原样转发（不剥前缀），`/api/` 前缀亦原样转发（配置示例见 `docker/nginx.conf`，把 `backend:9000` 换成 `127.0.0.1:9000` 即可）。
 - 后端进程保活：建议用 systemd unit 或 `nohup` 包裹；裸机方式下代码变更需 `git pull` + 重启后端进程（前端需重新 `pnpm build`）。
 
 ## 服务器部署须知
