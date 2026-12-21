@@ -282,10 +282,11 @@
                 ? '单策略同时回测多空两腿，共享同一钱包/时钟/风险敞口；组合利润触达目标时强平全部持仓，按配置不换币。'
                 : '单策略同时回测多空两腿，共享同一钱包/时钟/风险敞口；未启用联合止盈，不模拟平仓换币。') }}
           </div>
-          <div v-if="backtestResult.hedge.group_name || backtestResult.hedge.pair || backtestResult.hedge.temporary" class="bt-hedge__meta">
+          <div v-if="backtestResult.hedge.group_name || backtestResult.hedge.pair || backtestResult.hedge.switch_enabled || backtestResult.hedge.pair_mode === 'switch_scan' || backtestResult.hedge.temporary" class="bt-hedge__meta">
             <span v-if="backtestResult.hedge.temporary">草稿临时配置（未创建机器人）</span>
             <span v-if="backtestResult.hedge.group_name">对冲组：{{ backtestResult.hedge.group_name }}</span>
-            <span v-if="backtestResult.hedge.pair">固定交易对：{{ backtestResult.hedge.pair }}</span>
+            <span v-if="backtestResult.hedge.switch_enabled || backtestResult.hedge.pair_mode === 'switch_scan'">交易对：扫描换币</span>
+            <span v-else-if="backtestResult.hedge.pair">固定交易对：{{ backtestResult.hedge.pair }}</span>
           </div>
         </el-alert>
         <div class="bt-hedge__legs">

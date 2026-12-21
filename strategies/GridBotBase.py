@@ -3953,7 +3953,12 @@ class GridBotBase(DcaTpBotBase):
                     if self._is_backtesting() and self._historical_scanner_enabled():
                         try:
                             self._update_historical_universe(current_time)
-                            if trade.pair not in (self._historical_universe_whitelist or set()):
+                            _allowed_pairs = self._historical_universe_whitelist or set()
+                            _hedge_active = getattr(self, "_historical_active_pair", None)
+                            _is_hedge = bool((self._grid_cfg() or {}).get("hedge_mode"))
+                            if trade.pair not in _allowed_pairs and not (
+                                _is_hedge and _hedge_active and trade.pair == _hedge_active
+                            ):
                                 logger.info(
                                     f"{GRID_TAG} [{trade.pair}] 已不在历史白名单中，跳过重启"
                                 )

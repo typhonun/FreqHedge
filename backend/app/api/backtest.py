@@ -1161,18 +1161,64 @@ def _hedge_leg_public(leg: dict, result: dict | None = None) -> dict:
     return item
 
 
+_HEDGE_LEG_TOP_LEVEL_KEYS = (
+    "stake_amount",
+    "leverage",
+    "dry_run_wallet",
+    "max_open_trades",
+    "minimal_roi",
+    "stoploss",
+    "stoploss_on_exchange",
+    "stoploss_on_exchange_interval",
+    "trailing_stop",
+    "trailing_stop_positive",
+    "trailing_stop_positive_offset",
+    "trailing_only_offset_is_reached",
+    "order_types",
+    "order_time_in_force",
+    "unfilledtimeout",
+    "entry_pricing",
+    "exit_pricing",
+    "margin_mode",
+    "trading_mode",
+    "stake_currency",
+    "tradable_balance_ratio",
+    "max_stake",
+    "soft_stop_entry",
+)
+
+
+def _hedge_leg_top_level_overrides(config: dict) -> dict:
+    return {
+        key: copy.deepcopy(config[key])
+        for key in _HEDGE_LEG_TOP_LEVEL_KEYS
+        if isinstance(config, dict) and key in config
+    }
+
+
 def _prepare_hedge_joint_config(
     long_path: Path, short_path: Path, hedge: dict, report_path: Path
 ) -> Path:
-    """以多腿扫描器配置为底，注入两腿 custom_params 与 combo 参数，生成 HedgeGridBacktest 合并配置。"""
+    """以多腿扫描器配置为底，注入两腿 custom_params 与 combo 参数，生成 HedgeGridBacktest 合并配置。
+    两腿的顶层参数（stake_amount/leverage/max_open_trades 等）按腿保存在
+    hedge_legs[].config 中，由 HedgeGridBacktest 应用到对应腿引擎；
+    合并配置顶层仅保留共享钱包与全局持仓上限。"""
     config = ConfigService.read_json(long_path)
     short_config = ConfigService.read_json(short_path)
     custom = config.setdefault("custom_params", {})
     long_custom = copy.deepcopy(custom)
     short_custom = copy.deepcopy(short_config.get("custom_params") or {})
     custom["hedge_legs"] = [
-        {"side": "long", "custom_params": long_custom},
-        {"side": "short", "custom_params": short_custom},
+        {
+            "side": "long",
+            "custom_params": long_custom,
+            "config": _hedge_leg_top_level_overrides(config),
+        },
+        {
+            "side": "short",
+            "custom_params": short_custom,
+            "config": _hedge_leg_top_level_overrides(short_config),
+        },
     ]
     try:
         target_profit = float(hedge.get("target_profit") or 0.0)
@@ -1319,7 +1365,9 @@ def _finish_hedge_joint_result(
     merge_meta = {
         "mode": mode_label,
         "execution_mode": "hedge_shared_wallet",
-        "pair": hedge.get("pair"),
+        "shared_wallet": True,
+        "pair_mode": "switch_scan" if switch_enabled else "fixed",
+        "pair": None if switch_enabled else hedge.get("pair"),
         "timeframe": timeframe,
         "timerange": timerange,
         "joint_switch": switch_enabled,
@@ -1536,7 +1584,8 @@ def _start_hedge_backtest(bot_id: int, req: BacktestRequest, plan: dict, timeran
         "hedge": {
             "mode": mode_label,
             "execution_mode": "hedge_shared_wallet",
-            "pair": hedge.get("pair"),
+            "pair_mode": "switch_scan" if switch_enabled else "fixed",
+            "pair": None if switch_enabled else hedge.get("pair"),
             "joint_switch": switch_enabled,
             "switch_enabled": switch_enabled,
             "combo_close_enabled": combo_close_enabled,

@@ -1,4 +1,6 @@
 """策略配置摘要（配置值 vs 实际生效值）报告测试。"""
+import ast
+from pathlib import Path
 from types import SimpleNamespace
 
 from app.services.backtest_report import (
@@ -6,6 +8,20 @@ from app.services.backtest_report import (
     _build_strategy_config_summary,
     _format_strategy_config_lines,
 )
+
+ROOT = Path(__file__).resolve().parent.parent
+
+
+def _load_schedule_same_bar_signals():
+    tree = ast.parse((ROOT / "strategies" / "HedgeGridBacktest.py").read_text(encoding="utf-8"))
+    nodes = [
+        n for n in tree.body
+        if isinstance(n, ast.FunctionDef) and n.name == "_schedule_same_bar_signals"
+    ]
+    assert len(nodes) == 1
+    namespace = {}
+    exec(compile(ast.Module(body=nodes, type_ignores=[]), "HedgeGridBacktest.py", "exec"), namespace)  # noqa: S102
+    return namespace["_schedule_same_bar_signals"]
 
 
 def _grid(**overrides):
@@ -94,7 +110,7 @@ def test_single_grid_config_summary_shows_configured_and_effective():
 
     groups = summary["groups"]
     assert [g["key"] for g in groups] == ["global", "leg_long_0"]
-    assert _row(groups, "global", "最大持仓数")["effective"] == "1"
+    assert _row(groups, "global", "最大持仓数(全局)")["effective"] == "1"
     assert _row(groups, "leg_long_0", "网格数量")["configured"] == "30"
     assert _row(groups, "leg_long_0", "网格数量")["effective"] == "30"
     assert _row(groups, "leg_long_0", "动态加仓步长")["configured"] == "关"
@@ -145,10 +161,12 @@ def test_hedge_config_summary_marks_merged_and_forced_effective_values():
                 {
                     "side": "long",
                     "custom_params": {"config": {"grid": long_effective}},
+                    "config": {"stake_amount": 10, "leverage": 3, "max_open_trades": 1},
                 },
                 {
                     "side": "short",
                     "custom_params": {"config": {"grid": short_effective}},
+                    "config": {"stake_amount": 20, "leverage": 5, "max_open_trades": 1},
                 },
             ],
         },
@@ -180,10 +198,12 @@ def test_hedge_config_summary_marks_merged_and_forced_effective_values():
 
     groups = summary["groups"]
     assert [g["key"] for g in groups] == ["global", "leg_long_0", "leg_short_1"]
-    max_open = _row(groups, "global", "最大持仓数")
+    max_open = _row(groups, "global", "最大持仓数(全局)")
     assert max_open["configured"] == "多 1 / 空 1"
     assert max_open["effective"] == "2"
-    assert max_open["note"] == "两腿合并值"
+    assert max_open["note"] == "单腿按各自配置"
+    assert _row(groups, "global", "杠杆")["effective"] == "多 3 / 空 5"
+    assert _row(groups, "global", "每格金额")["effective"] == "多 10 / 空 20"
 
     wallet = _row(groups, "global", "初始资金/钱包")
     assert wallet["configured"] == "1000 + 1000 = 2000"
@@ -204,7 +224,8 @@ def test_hedge_config_summary_marks_merged_and_forced_effective_values():
     text = "\n".join(_format_strategy_config_lines(summary))
     assert "【策略配置】" in text
     assert "[全局配置]" in text
-    assert "最大持仓数: 配置 多 1 / 空 1 | 实际生效 2（两腿合并值）" in text
+    assert "最大持仓数(全局): 配置 多 1 / 空 1 | 实际生效 2（单腿按各自配置）" in text
+    assert "每格金额: 配置" in text and "实际生效 多 10 / 空 20" in text
     assert "动态加仓步长: 配置 开 (0.1) | 实际生效 开 (0.1)" in text
 
 
@@ -257,3 +278,51 @@ def test_report_text_includes_strategy_config_section():
     report = _build_backtest_report_text(job)
     assert "【策略配置】" in report
     assert "网格数量: 配置 25 | 实际生效 25" in report
+
+
+def test_schedule_same_bar_signals_delays_other_side_by_one_bar():
+    schedule = _load_schedule_same_bar_signals()
+
+    out_long, out_short = schedule([1, 0, 0], [1, 0, 0])
+    assert out_long == [1, 0, 0]
+    assert out_short == [0, 1, 0]
+
+    out_long, out_short = schedule([1, 1, 1], [1, 1, 1])
+    assert out_long == [1, 0, 1]
+    assert out_short == [0, 1, 0]
+    assert all(not (l and s) for l, s in zip(out_long, out_short))
+
+    out_long, out_short = schedule([1, 0, 1], [0, 1, 0])
+    assert out_long == [1, 0, 1]
+    assert out_short == [0, 1, 0]
+
+
+def test_hedge_switch_report_does_not_show_fixed_pair():
+    job = SimpleNamespace(
+        bot_id=33,
+        job_id="job456",
+        result={
+            "summary": {},
+            "trades": [],
+            "config": {
+                "side": "hedge",
+                "timeframe": "5m",
+                "timerange": "20250101-20250102",
+                "strategy": "HedgeGridBacktest",
+            },
+            "hedge": {
+                "mode": "joint_switch",
+                "pair_mode": "switch_scan",
+                "pair": None,
+                "switch_enabled": True,
+                "combo_close_enabled": True,
+                "target_profit": 3.0,
+                "legs": [],
+                "combo_replay": {"events": [], "trigger_count": 0},
+            },
+            "result_file": None,
+        },
+    )
+    report = _build_backtest_report_text(job)
+    assert "扫描换币" in report
+    assert "固定交易对: NIGHT/USDT:USDT" not in report

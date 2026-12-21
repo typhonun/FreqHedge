@@ -646,16 +646,16 @@ def _precompute_historical_scanner(
     target_key = "scanner_target_short" if side == "short" else "scanner_target_long"
     try:
         if hedge:
-            target_count = max(
-                int(scanner.get("scanner_target_long", 0) or 0),
-                int(scanner.get("scanner_target_short", 0) or 0),
-            )
+            # 对冲回测与实盘一致：强制单币（active_pair），忽略多币目标数。
+            target_count = 1
         else:
             target_count = int(scanner.get(target_key, 0) or 0)
     except (TypeError, ValueError):
         target_count = 0
-    if target_count <= 0:
+    if target_count <= 0 and not hedge:
         target_count = max(1, int(bot.get("maxOpenTrades", 1) or 1))
+    if target_count <= 0:
+        target_count = 1
 
     mcap_top_n = int(settings.get("mcap_top_n", 0) or 0)
     mcap_supplies = None

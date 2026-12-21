@@ -587,6 +587,12 @@ class DcaTpBotBase(IStrategy):
 
     def _historical_target_count(self) -> int:
         config = self._historical_scanner_config()
+        # 对冲模式与实盘一致：强制单币（active_pair），忽略 scanner_target_*。
+        try:
+            if bool(config.get("hedge_mode")):
+                return 1
+        except Exception:
+            pass
         key = "scanner_target_short" if self._is_short else "scanner_target_long"
         try:
             target = int(config.get(key, 0) or 0)
@@ -932,6 +938,19 @@ class DcaTpBotBase(IStrategy):
             return 60
 
     def _historical_pair_allowed(self, pair: str, current_time) -> bool:
+        # 对冲模式：只允许共享 active_pair（若由 HedgeGridBacktest 同步），
+        # 不再对已持仓交易对自动豁免，避免白名单刷新后多币并存。
+        try:
+            hedge = bool(self._historical_scanner_config().get("hedge_mode"))
+        except Exception:
+            hedge = False
+        if hedge:
+            active = getattr(self, "_historical_active_pair", None)
+            if active:
+                return str(pair) == str(active)
+            if self._historical_universe_whitelist is None:
+                self._update_historical_universe(current_time)
+            return pair in (self._historical_universe_whitelist or set())
         try:
             if list(Trade.get_trades_proxy(pair=pair, is_open=True)):
                 return True

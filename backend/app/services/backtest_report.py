@@ -2270,6 +2270,22 @@ def _cfg_effective_params_by_side(config: dict, mode: str, side: str | None = No
     return {"__single__": _cfg_extract_params(config, side)}
 
 
+def _cfg_effective_top_by_side(config: dict, mode: str) -> dict:
+    if mode != "hedge":
+        return {}
+    custom = (config or {}).get("custom_params") if isinstance(config, dict) else {}
+    if not isinstance(custom, dict):
+        return {}
+    result = {}
+    for leg in custom.get("hedge_legs") or []:
+        if not isinstance(leg, dict):
+            continue
+        leg_side = str(leg.get("side") or "").lower()
+        top = leg.get("config") or leg.get("top_level") or {}
+        result[leg_side] = top if isinstance(top, dict) else {}
+    return result
+
+
 def _cfg_looks_like_grid(grid: dict) -> bool:
     return isinstance(grid, dict) and any(key in grid for key in _GRID_KEY_HINTS)
 
@@ -2516,6 +2532,26 @@ def _build_strategy_config_summary(
     elif scanner_active:
         pairs_note = "扫描器模式"
 
+    effective_top = _cfg_effective_top_by_side(effective_config, mode)
+    has_leg_top = any(
+        bool(effective_top.get(str(leg.get("side") or "").lower()))
+        for leg in legs
+    )
+
+    def effective_join_top(key: str, fallback_key: str | None = None) -> str:
+        fallback_key = fallback_key or key
+        if mode != "hedge":
+            return _cfg_value(effective_config.get(fallback_key))
+        parts = []
+        for leg in legs:
+            leg_side = str(leg.get("side") or "").lower()
+            top = effective_top.get(leg_side) or {}
+            if key in top:
+                parts.append(f"{_cfg_side_cn(leg_side)} {_cfg_value(top.get(key))}")
+        if parts:
+            return " / ".join(parts)
+        return _cfg_value(effective_config.get(fallback_key))
+
     rows = [
         {
             "label": "交易模式",
@@ -2538,20 +2574,20 @@ def _build_strategy_config_summary(
         {
             "label": "杠杆",
             "configured": configured_join(lambda leg: bot_of(leg).get("leverage")),
-            "effective": _cfg_value(effective_config.get("leverage")),
+            "effective": effective_join_top("leverage"),
             "note": "",
         },
         {
             "label": "每格金额",
             "configured": configured_join(configured_stake),
-            "effective": _cfg_value(effective_config.get("stake_amount")),
-            "note": "合并配置取多腿顶层值" if mode == "hedge" else "",
+            "effective": effective_join_top("stake_amount"),
+            "note": "" if (mode != "hedge" or has_leg_top) else "合并配置取多腿顶层值",
         },
         {
-            "label": "最大持仓数",
+            "label": "最大持仓数(全局)",
             "configured": configured_join(lambda leg: bot_of(leg).get("maxOpenTrades")),
             "effective": _cfg_value(effective_config.get("max_open_trades")),
-            "note": "两腿合并值" if mode == "hedge" else "",
+            "note": "单腿按各自配置" if mode == "hedge" else "",
         },
         {
             "label": "position_stacking",
@@ -2723,7 +2759,11 @@ def _build_backtest_report_text(job) -> str:
             f"- 联合止盈平仓: {'已启用' if combo_close_enabled else '未启用'}",
             f"- 临时配置回测: {'是（草稿配置，未创建机器人）' if hedge_meta.get('temporary') else '否'}",
             f"- 对冲组: {hedge_meta.get('group_name') or hedge_meta.get('group_id') or '-'}",
-            f"- 固定交易对: {hedge_meta.get('pair') or '-'}",
+            (
+                "- 交易对: 扫描换币（每轮换币见下方联合止盈事件）"
+                if hedge_meta.get("switch_enabled") or hedge_meta.get("pair_mode") == "switch_scan"
+                else f"- 固定交易对: {hedge_meta.get('pair') or '-'}"
+            ),
         ])
         for leg in hedge_meta.get("legs") or []:
             if not isinstance(leg, dict):

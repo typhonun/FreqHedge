@@ -7,12 +7,13 @@
 把 freqtrade 的单策略回调按 trade.is_short 路由到对应引擎，从而在一次
 backtest 中真实模拟：
   - 组合利润（两腿浮盈+已实现）达到 target_profit → combo_tp 强平全部持仓
-  - 双腿 flat 后按历史扫描排名换到最优币（排除刚平仓的交易对，直到白名单刷新）
+  - 双腿共享同一个 active_pair（对冲强制单币）；combo 全平后立即刷新历史
+    扫描快照并同步切换两腿，刚平仓的交易对若仍排名靠前也可入选
   - 触发事件写入 custom_params.hedge_combo.report_path 供后端合并展示
 
 已知近似：
   - freqtrade 在同一根K线 enter_long/enter_short 同时为1时返回 None（两个方向都不开），
-    因此本策略在信号重叠时按 K 线序号奇偶拆分方向，另一方向顺延到下一根K线。
+    因此本策略在一根K线只发出一个方向，另一方向顺延到下一根K线补开（最小延迟 1 根）。
   - 强平以 custom_exit 市价单模拟，成交价为下一可成交K线。
 """
 
@@ -31,6 +32,42 @@ from GridBotShort import GridBotShort
 import logging
 
 logger = logging.getLogger(__name__)
+
+
+def _schedule_same_bar_signals(long_want, short_want):
+    """同根双方向信号的最小延迟调度。
+
+    返回 (out_long, out_short)：每根最多一个方向为 1；同一根同时想要
+    多空时，当根发一个方向，另一方向顺延到下一根；下一根若也有双信号，
+    优先发上一根顺延的方向。纯函数，便于单测。
+    """
+    n = len(long_want)
+    out_long = [0] * n
+    out_short = [0] * n
+    pending = None
+    for idx in range(n):
+        want_long = bool(long_want[idx]) or pending == "long"
+        want_short = bool(short_want[idx]) or pending == "short"
+        pending_prev = pending
+        pending = None
+        if want_long and want_short:
+            if pending_prev == "short":
+                out_short[idx] = 1
+                pending = "long"
+            elif pending_prev == "long":
+                out_long[idx] = 1
+                pending = "short"
+            elif idx % 2 == 0:
+                out_long[idx] = 1
+                pending = "short"
+            else:
+                out_short[idx] = 1
+                pending = "long"
+        elif want_long:
+            out_long[idx] = 1
+        elif want_short:
+            out_short[idx] = 1
+    return out_long, out_short
 
 
 class HedgeGridBacktest(GridBotBase):
@@ -67,6 +104,7 @@ class HedgeGridBacktest(GridBotBase):
         self._combo_pending_pairs = set()
         self._combo_banned_pairs = set()
         self._combo_ban_snapshot = None
+        self._combo_active_pair = None
         self._combo_events = []
         self._last_rate = {}
         # 已平仓盈亏增量累计（LocalTrade.bt_trades 只在平仓时追加，避免每根K线全量遍历）
@@ -99,8 +137,19 @@ class HedgeGridBacktest(GridBotBase):
             leg_config = copy.deepcopy(self.config)
             leg_config.setdefault("runmode", "backtest")
             leg_config["custom_params"] = copy.deepcopy(leg.get("custom_params") or {})
+            # 按腿保留顶层参数（stake_amount/leverage/max_open_trades 等），
+            # 不再让两条腿都继承合并后的顶层配置。
+            overrides = leg.get("config") or leg.get("top_level") or {}
+            if isinstance(overrides, dict):
+                for _key, _value in overrides.items():
+                    leg_config[_key] = copy.deepcopy(_value)
+                if "max_open_trades" not in overrides:
+                    leg_config["max_open_trades"] = 1
+            else:
+                leg_config["max_open_trades"] = 1
             engine = cls(config=leg_config)
             engine.dp = getattr(self, "dp", None)
+            engine._historical_active_pair = getattr(self, "_combo_active_pair", None)
             self._hedge_legs[side] = engine
         if "long" not in self._hedge_legs:
             raise RuntimeError("HedgeGridBacktest 缺少 long 腿配置")
@@ -177,6 +226,77 @@ class HedgeGridBacktest(GridBotBase):
         ranked = getattr(engine, "_historical_universe_ranked", None)
         return list(ranked) if isinstance(ranked, list) else []
 
+    def _mirror_long_universe_to_short(self):
+        self._ensure_legs()
+        long_engine = self._hedge_legs["long"]
+        short_engine = self._hedge_legs["short"]
+        for attr in (
+            "_historical_universe_whitelist",
+            "_historical_universe_ranked",
+            "_historical_universe_last_scan",
+            "_historical_universe_pending_at",
+            "_historical_snapshot_cache",
+        ):
+            if hasattr(long_engine, attr):
+                setattr(short_engine, attr, getattr(long_engine, attr))
+
+    def _sync_active_pair_to_legs(self):
+        if not getattr(self, "_hedge_legs_ready", False):
+            return
+        for engine in self._hedge_legs.values():
+            engine._historical_active_pair = self._combo_active_pair
+
+    def _combo_active_candidate_from_snapshot(self):
+        ranked = self._combo_ranked_pairs()
+        if ranked:
+            return str(ranked[0])
+        whitelist = self._combo_current_whitelist()
+        if whitelist:
+            return str(sorted(whitelist)[0])
+        return None
+
+    def _combo_fixed_pair_from_config(self):
+        exchange = (self.config or {}).get("exchange") or {}
+        whitelist = exchange.get("pair_whitelist") if isinstance(exchange, dict) else []
+        if isinstance(whitelist, list) and whitelist:
+            first = whitelist[0]
+            return str(first.get("name") if isinstance(first, dict) else first) or None
+        return None
+
+    def _combo_refresh_active_pair(self, current_time, force: bool = False):
+        """换币模式下立即刷新一帧历史扫描快照并更新共同 active_pair。
+
+        刷新不等待定时周期：通过 pending_at=now + last_scan=None 强制
+        _update_historical_universe 在当前K线重算/读取当前 4h 快照。
+        刚平仓的交易对若仍排名第一，也可继续被选为 active_pair。
+        """
+        if not self._combo_switch_enabled:
+            return self._combo_active_pair
+        self._ensure_legs()
+        long_engine = self._hedge_legs["long"]
+        try:
+            if long_engine._historical_scanner_enabled():
+                if force:
+                    try:
+                        ts = pd.Timestamp(current_time)
+                        if ts.tzinfo is None:
+                            ts = ts.tz_localize("UTC")
+                        else:
+                            ts = ts.tz_convert("UTC")
+                        long_engine._historical_universe_pending_at = ts
+                        long_engine._historical_universe_last_scan = None
+                    except Exception:
+                        pass
+                long_engine._update_historical_universe(current_time)
+        except Exception as exc:
+            logger.warning(f"[HedgeGrid] combo 后立即刷新历史快照失败: {exc}")
+        self._mirror_long_universe_to_short()
+        candidate = self._combo_active_candidate_from_snapshot()
+        if candidate:
+            self._combo_active_pair = candidate
+        self._sync_active_pair_to_legs()
+        return self._combo_active_pair
+
     def _combo_write_report(self):
         if not self._combo_report_path or self._combo_target <= 0:
             return
@@ -204,29 +324,19 @@ class HedgeGridBacktest(GridBotBase):
             return
         self._ensure_legs()
 
-        # 白名单刷新后解除换币封禁（对应实盘重新扫描选币）
-        if self._combo_banned_pairs:
-            current = frozenset(self._combo_current_whitelist())
-            if self._combo_ban_snapshot is not None and current != self._combo_ban_snapshot:
-                self._combo_banned_pairs = set()
-                self._combo_ban_snapshot = None
-                logger.info("[HedgeGrid] 历史白名单已刷新，解除联合止盈换币封禁")
-
         equity = self._combo_equity()
 
         if self._combo_force_exit:
             open_trades = self._combo_open_trades()
             if not open_trades:
-                # 双腿 flat：换币开启时按历史排名切换，关闭时保持原交易对并重置基线
+                # 双腿 flat：换币开启时立即刷新快照并切换共同 active_pair；
+                # 刚平仓交易对若仍排名第一也可继续入选，不再封禁。
                 if self._combo_switch_enabled:
-                    ranked = self._combo_ranked_pairs()
-                    banned = set(self._combo_pending_pairs)
-                    new_pair = next(
-                        (p for p in ranked if p not in banned), None
-                    ) or next((p for p in ranked if p), None)
+                    new_pair = self._combo_refresh_active_pair(current_time, force=True)
+                    banned = set()
                 else:
                     banned = set()
-                    new_pair = None
+                    new_pair = self._combo_active_pair
                 event = {
                     **(self._combo_events[-1] if self._combo_events else {}),
                     "flat_at": str(current_time),
@@ -240,18 +350,14 @@ class HedgeGridBacktest(GridBotBase):
                 if self._combo_events:
                     self._combo_events[-1] = event
                 self._combo_baseline = equity
-                self._combo_banned_pairs = banned
-                self._combo_ban_snapshot = (
-                    frozenset(self._combo_current_whitelist())
-                    if self._combo_switch_enabled
-                    else None
-                )
+                self._combo_banned_pairs = set()
+                self._combo_ban_snapshot = None
                 self._combo_pending_pairs = set()
                 self._combo_force_exit = False
                 logger.info(
                     f"[HedgeGrid] 联合止盈平仓完成 | 组合权益={equity:.2f} "
                     f"换币={'开启' if self._combo_switch_enabled else '关闭'} "
-                    f"新交易对={new_pair} 封禁={sorted(banned)}"
+                    f"共同交易对={new_pair}"
                 )
                 self._combo_write_report()
             return
@@ -303,21 +409,16 @@ class HedgeGridBacktest(GridBotBase):
                     f"强平 {len(open_trades)} 笔"
                 )
             else:
-                # 恰好双腿已空仓：换币开启时直接切换，关闭时只重置基线
+                # 恰好双腿已空仓：换币开启时立即刷新并切换，关闭时只重置基线
                 self._combo_baseline = equity
                 if self._combo_switch_enabled:
-                    self._combo_banned_pairs = set(self._combo_pending_pairs)
-                    self._combo_ban_snapshot = frozenset(
-                        self._combo_current_whitelist()
-                    )
-                    ranked = self._combo_ranked_pairs()
-                    new_pair = next(
-                        (p for p in ranked if p not in self._combo_banned_pairs), None
-                    )
+                    self._combo_banned_pairs = set()
+                    self._combo_ban_snapshot = None
+                    new_pair = self._combo_refresh_active_pair(current_time, force=True)
                 else:
                     self._combo_banned_pairs = set()
                     self._combo_ban_snapshot = None
-                    new_pair = None
+                    new_pair = self._combo_active_pair
                 self._combo_events[-1].update(
                     {
                         "flat_at": str(current_time),
@@ -354,16 +455,19 @@ class HedgeGridBacktest(GridBotBase):
             long_engine.bot_loop_start(current_time=current_time, **kwargs)
         except Exception as exc:
             logger.warning(f"[HedgeGrid] long 引擎 bot_loop_start 异常: {exc}")
-        short_engine = self._hedge_legs["short"]
-        for attr in (
-            "_historical_universe_whitelist",
-            "_historical_universe_ranked",
-            "_historical_universe_last_scan",
-            "_historical_universe_pending_at",
-            "_historical_snapshot_cache",
-        ):
-            if hasattr(long_engine, attr):
-                setattr(short_engine, attr, getattr(long_engine, attr))
+        self._mirror_long_universe_to_short()
+        # 维护两腿共同 active_pair：持仓期间钉住旧币，双腿空仓时跟随
+        # 历史快照首位切换；固定模式则钉住配置中的固定交易对。
+        if self._combo_switch_enabled:
+            if self._combo_active_pair is None:
+                self._combo_active_pair = self._combo_active_candidate_from_snapshot()
+            elif not self._combo_open_trades():
+                candidate = self._combo_active_candidate_from_snapshot()
+                if candidate:
+                    self._combo_active_pair = candidate
+        elif self._combo_active_pair is None:
+            self._combo_active_pair = self._combo_fixed_pair_from_config()
+        self._sync_active_pair_to_legs()
         self._combo_tick(current_time)
 
     def informative_pairs(self):
@@ -436,18 +540,24 @@ class HedgeGridBacktest(GridBotBase):
         ) == 1
         both = long_sig & short_sig
         if both.any():
-            keep_long = pd.Series(
-                range(len(result)), index=result.index
-            ) % 2 == 0
-            result.loc[both & keep_long, "enter_short"] = 0
-            result.loc[both & ~keep_long, "enter_long"] = 0
-            if "enter_tag" in df_short.columns:
-                short_rows = (result["enter_short"] == 1) & (
-                    result["enter_long"] == 0
-                )
-                result.loc[short_rows, "enter_tag"] = df_short.loc[
-                    short_rows, "enter_tag"
-                ]
+            # freqtrade 同根双方向返回 None，改为一根发一个方向、另一方向
+            # 顺延到下一根补开（最小延迟 1 根）。若下一根本身也有双信号，
+            # 优先发出上一根顺延的方向，再把本根未发方向继续顺延。
+            long_want = long_sig.to_numpy(dtype=bool)
+            short_want = short_sig.to_numpy(dtype=bool)
+            out_long, out_short = _schedule_same_bar_signals(long_want, short_want)
+            result["enter_long"] = out_long
+            result["enter_short"] = out_short
+            if "enter_tag" in result.columns:
+                tag_col = result.columns.get_loc("enter_tag")
+                if "enter_tag" in df_long.columns:
+                    rows = [i for i, value in enumerate(out_long) if value]
+                    if rows:
+                        result.iloc[rows, tag_col] = df_long["enter_tag"].to_numpy()[rows]
+                if "enter_tag" in df_short.columns:
+                    rows = [i for i, value in enumerate(out_short) if value]
+                    if rows:
+                        result.iloc[rows, tag_col] = df_short["enter_tag"].to_numpy()[rows]
         return result
 
     def populate_exit_trend(self, dataframe, metadata):
@@ -477,9 +587,9 @@ class HedgeGridBacktest(GridBotBase):
     def confirm_trade_entry(self, pair, order_type, amount, rate, time_in_force,
                             current_time, entry_tag, side, **kwargs):
         self._ensure_legs()
-        if self._combo_force_exit or (
-            self._combo_switch_enabled and pair in self._combo_banned_pairs
-        ):
+        if self._combo_force_exit:
+            return False
+        if self._combo_active_pair and str(pair) != str(self._combo_active_pair):
             return False
         return self._leg_for_side(side).confirm_trade_entry(
             pair, order_type, amount, rate, time_in_force, current_time,
