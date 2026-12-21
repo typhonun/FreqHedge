@@ -276,6 +276,35 @@ def pure_unrealized_usdt(positions, rate, is_short, fee_open=0.0005, fee_close=0
         total += gross - est_fee
     return total
 
+
+def pure_full_close_adjust_allowed(actual_amount, price, min_exit_stake,
+                                    executable_qty, min_qty, min_cost):
+    """负仓位调整整笔平仓是否会被 freqtrade 精度/最小退出金额护栏拒绝。"""
+    try:
+        actual = float(actual_amount or 0.0)
+        px = float(price or 0.0)
+        min_exit = float(min_exit_stake or 0.0)
+        exec_qty = float(executable_qty or 0.0)
+        min_q = float(min_qty or 0.0)
+        min_c = float(min_cost or 0.0)
+    except (TypeError, ValueError):
+        return False
+    if actual <= 0 or px <= 0:
+        return False
+    if not np.isfinite(actual) or not np.isfinite(px) or not np.isfinite(exec_qty):
+        return False
+    if exec_qty <= 0:
+        return False
+    remaining_stake = (actual - exec_qty) * px
+    if min_exit > 0 and remaining_stake != 0 and remaining_stake < min_exit:
+        return False
+    if min_q > 0 and exec_qty + 1e-12 < min_q:
+        return False
+    if min_c > 0 and exec_qty * px + 1e-12 < min_c:
+        return False
+    return True
+
+
 RED = "\033[31m"
 GREEN = "\033[32m"
 YELLOW = "\033[33m"
@@ -1163,6 +1192,85 @@ class GridBotBase(DcaTpBotBase):
         """统一清理碎片平仓重试锁的内存与持久化字段，防止不一致。"""
         self._full_reduce_retry_after.pop(trade.id, None)
         self._set(trade, "grid_full_reduce_retry_until", None)
+
+    def _schedule_full_reduce_retry(self, trade, current_time, seconds: float = 60.0):
+        """整笔/尾仓清理被拒后做一次退避，避免每个周期重复请求与刷日志。"""
+        try:
+            until = float(current_time.timestamp()) + max(1.0, float(seconds or 60.0))
+        except Exception:
+            return
+        self._full_reduce_retry_after[trade.id] = until
+        self._set(trade, "grid_full_reduce_retry_until", until)
+
+    def _clear_full_exit_fallback(self, trade):
+        self._set(trade, "grid_full_exit_reason", None)
+
+    def _resolve_min_exit_stake(self, trade, price: float, kwargs: dict) -> float:
+        try:
+            value = float((kwargs or {}).get("min_exit_stake", 0.0) or 0.0)
+        except (TypeError, ValueError):
+            value = 0.0
+        if value > 0:
+            return value
+        try:
+            exchange = getattr(self.dp, "_exchange", None)
+            if exchange is not None and hasattr(exchange, "get_min_pair_stake_amount"):
+                value = float(exchange.get_min_pair_stake_amount(trade.pair, float(price), -0.1) or 0.0)
+        except Exception:
+            value = 0.0
+        return max(0.0, value)
+
+    def _full_close_adjust_allowed(self, trade, price: float, min_exit_stake: float) -> bool:
+        """检查返回 -trade_stake 是否能通过 freqtrade 负仓位调整整笔平仓。
+
+        freqtrade 会把负 stake 再换算为数量并做精度截断；若剩余价值小于
+        min_exit_stake 会直接拒绝下单。此时改走 custom_exit 整笔退出，
+        避免回测/实盘反复请求同一笔清理却永远不成交。
+        """
+        try:
+            actual_amount = float(getattr(trade, "amount", 0.0) or 0.0)
+            trade_stake = float(getattr(trade, "stake_amount", 0.0) or 0.0)
+            price = float(price or 0.0)
+        except (TypeError, ValueError):
+            return False
+        if actual_amount <= 0 or trade_stake <= 0 or price <= 0:
+            return False
+        try:
+            min_qty, amount_step, min_cost = self._get_amount_limits(trade)
+        except Exception:
+            min_qty, amount_step, min_cost = 0.0, 0.0, 0.0
+        exchange = getattr(self.dp, "_exchange", None)
+        executable_qty = actual_amount
+        if exchange is not None and hasattr(exchange, "amount_to_contract_precision"):
+            try:
+                executable_qty = float(exchange.amount_to_contract_precision(trade.pair, actual_amount))
+            except Exception:
+                executable_qty = actual_amount
+        elif amount_step > 0:
+            executable_qty = np.floor((actual_amount + amount_step * 1e-9) / amount_step) * amount_step
+        if not np.isfinite(executable_qty) or executable_qty <= 0:
+            return False
+        return pure_full_close_adjust_allowed(
+            actual_amount, price, min_exit_stake,
+            executable_qty, min_qty, min_cost,
+        )
+
+    def _request_full_exit(self, trade, reason: str, current_time, price: float,
+                           trade_stake: float, kwargs: dict):
+        """整笔/尾仓清理统一入口：可走负仓位调整则保持原逻辑，否则切到 custom_exit。"""
+        min_exit_stake = self._resolve_min_exit_stake(trade, price, kwargs)
+        if self._full_close_adjust_allowed(trade, price, min_exit_stake):
+            return -float(trade_stake), reason
+        previous = self._get(trade, "grid_full_exit_reason", None)
+        self._set(trade, "grid_full_exit_reason", reason)
+        if previous != reason:
+            logger.info(
+                f"{GRID_TAG} 整笔平仓无法通过负仓位调整成交，切换 custom_exit 清理 | "
+                f"Pair={trade.pair} | reason={reason} | "
+                f"数量={float(getattr(trade, 'amount', 0) or 0):.8f} | "
+                f"最小退出金额={min_exit_stake:.6f}"
+            )
+        return None
 
     def _combo_exit_reason(self, trade_id):
         bot_id = self._get_bot_id()
@@ -3769,6 +3877,16 @@ class GridBotBase(DcaTpBotBase):
             if retry_until > 0:
                 self._clear_full_reduce_retry(trade)
 
+            # 已切换 custom_exit 整笔清理时，adjust 不再重复发起请求
+            if self._get(trade, "grid_full_exit_reason", None):
+                try:
+                    if float(getattr(trade, "amount", 0) or 0) <= 0:
+                        self._clear_full_exit_fallback(trade)
+                    else:
+                        return None
+                except (TypeError, ValueError):
+                    self._clear_full_exit_fallback(trade)
+
             df, _ = self.dp.get_analyzed_dataframe(trade.pair, self.timeframe)
             if df is None or df.empty: return None
             # The last dataframe row is the still-forming candle in live mode.
@@ -3940,7 +4058,10 @@ class GridBotBase(DcaTpBotBase):
                     self._last_candle_str[trade.pair] = candle_str
                     self._set(trade, "grid_pending_reduce", [])
                     self._set(trade, "grid_cleanup_pending", True)
-                    return -trade_stake, "grid_reduce_cleanup"
+                    return self._request_full_exit(
+                        trade, "grid_reduce_cleanup", current_time,
+                        executable_price, trade_stake, kwargs,
+                    )
 
                 restart = bool(g.get("restart_after_all_tp", False)) and not trend_blocked
                 if restart:
@@ -4263,7 +4384,10 @@ class GridBotBase(DcaTpBotBase):
                         f"批次数量={requested_qty:.6f} | 实际持仓={actual_amount:.6f} | "
                         f"格位数={len(positions)}"
                     )
-                    return -float(trade_stake), "grid_reduce_full"
+                    return self._request_full_exit(
+                        trade, "grid_reduce_full", current_time,
+                        executable_price, trade_stake, kwargs,
+                    )
 
                 # Only a final grid whose quantity covers the whole position may close the trade.
                 if (
@@ -4276,7 +4400,10 @@ class GridBotBase(DcaTpBotBase):
                     self._set(trade, "grid_pending_reduce", [])
                     self._set(trade, "grid_deferred_reduce", [])
                     self._set(trade, "grid_cleanup_pending", True)
-                    return -float(trade_stake), "grid_reduce_full"
+                    return self._request_full_exit(
+                        trade, "grid_reduce_full", current_time,
+                        executable_price, trade_stake, kwargs,
+                    )
 
                 # Freqtrade converts a negative adjustment stake back into quantity.
                 # Reverse that conversion so the order matches the selected grid quantity.
@@ -4316,7 +4443,10 @@ class GridBotBase(DcaTpBotBase):
                             f"剩余数量={exec_info['remaining_qty']:.6f} | "
                             f"剩余保证金={exec_info['remaining_stake_after_precision']:.6f}"
                         )
-                        return -float(trade_stake), "grid_reduce_tail_cleanup"
+                        return self._request_full_exit(
+                            trade, "grid_reduce_tail_cleanup", current_time,
+                            executable_price, trade_stake, kwargs,
+                        )
 
                     deferred_reduce_set.update(
                         int(item[0]) for item in to_close
@@ -4672,6 +4802,7 @@ class GridBotBase(DcaTpBotBase):
                 self._set(trade, "grid_allow_restart", False)
                 self._set(trade, "grid_trailing_candle", None)
                 self._set(trade, "grid_realized_profit", 0.0)
+                self._clear_full_exit_fallback(trade)
                 # ★ 动态加仓步长：首仓计为 1 格持仓风险
                 self._set(trade, "grid_add_streak", 1)
                 # ★ 加仓冷却：记录最近一次建仓/加仓成交时间
@@ -4811,6 +4942,7 @@ class GridBotBase(DcaTpBotBase):
                 filled_price = entry_price
                 is_tail_cleanup = reason.startswith("grid_reduce_tail_cleanup")
                 self._clear_full_reduce_retry(trade)
+                self._clear_full_exit_fallback(trade)
                 self._set(trade, "grid_pending_reduce", [])
                 self._set(trade, "grid_deferred_reduce", [])
 
@@ -4848,13 +4980,14 @@ class GridBotBase(DcaTpBotBase):
 
                 actual_amount = float(getattr(trade, "amount", 0) or 0)
                 remaining_after = max(0.0, actual_amount - float(qty))
+                flat_tol = max(1e-8, abs(actual_amount) * 1e-9)
                 is_trade_closed = not bool(getattr(trade, "is_open", True))
                 order_status = str(getattr(order, "status", "") or "").lower()
-                is_order_closed = order_status in ("closed", "filled") and remaining_after <= 1e-8
+                is_order_closed = order_status in ("closed", "filled") and remaining_after <= flat_tol
 
                 is_flat = (
                         actual_amount <= 1e-12
-                        or remaining_after <= 1e-8
+                        or remaining_after <= flat_tol
                         or is_trade_closed
                         or is_order_closed
                 )
@@ -5062,6 +5195,7 @@ class GridBotBase(DcaTpBotBase):
             # ---- D. 网格状态已清空后的实际数量清理 ----
             elif reason.startswith("grid_reduce_cleanup"):
                 self._clear_full_reduce_retry(trade)
+                self._clear_full_exit_fallback(trade)
                 self._pending_reduce.pop(trade.id, None)
                 self._pending_add.pop(trade.id, None)
                 self._set(trade, "grid_positions", "{}")
@@ -5071,7 +5205,17 @@ class GridBotBase(DcaTpBotBase):
                 # ★ 动态加仓步长：残余仓位清理后复位
                 self._set(trade, "grid_add_streak", 0)
                 actual_amount = float(getattr(trade, "amount", 0) or 0)
-                is_flat = actual_amount <= 0
+                remaining_after = max(0.0, actual_amount - float(qty))
+                flat_tol = max(1e-8, abs(actual_amount) * 1e-9)
+                is_trade_closed = not bool(getattr(trade, "is_open", True))
+                order_status = str(getattr(order, "status", "") or "").lower()
+                is_order_closed = order_status in ("closed", "filled") and remaining_after <= flat_tol
+                is_flat = (
+                        actual_amount <= 1e-12
+                        or remaining_after <= flat_tol
+                        or is_trade_closed
+                        or is_order_closed
+                )
                 self._set(trade, "grid_allow_restart", is_flat)
                 self._set(trade, "grid_cleanup_pending", not is_flat)
                 # ★ 新增：清理残余仓位后若已 flat，触发扫描
@@ -5216,6 +5360,7 @@ class GridBotBase(DcaTpBotBase):
                 if is_full_exit:
                     self._set(trade, "grid_allow_restart", True)
                     self._set(trade, "grid_cleanup_pending", False)
+                    self._clear_full_exit_fallback(trade)
                     self._set_grid_positions(trade, {})
                     # ★ 动态加仓步长：手动全平后完全复位
                     self._set(trade, "grid_add_streak", 0)
@@ -5333,7 +5478,12 @@ class GridBotBase(DcaTpBotBase):
             self._pending_reduce.pop(trade.id, None)
             self._set(trade, "grid_pending_reduce", [])
             self._set(trade, "grid_deferred_reduce", [])
-        self._clear_full_reduce_retry(trade)
+        self._clear_full_exit_fallback(trade)
+        reason = str(getattr(order, "ft_order_tag", None) or "").strip().lower()
+        if reason.startswith(("grid_reduce_full", "grid_reduce_tail_cleanup", "grid_reduce_cleanup")):
+            self._schedule_full_reduce_retry(trade, current_time, 60)
+        else:
+            self._clear_full_reduce_retry(trade)
         if trade.id in self._pending_add:
             self._pending_add.pop(trade.id, None)
             self._set(trade, "grid_pending_add", None)
@@ -5347,7 +5497,12 @@ class GridBotBase(DcaTpBotBase):
             self._pending_reduce.pop(trade.id, None)
             self._set(trade, "grid_pending_reduce", [])
             self._set(trade, "grid_deferred_reduce", [])
-        self._clear_full_reduce_retry(trade)
+        self._clear_full_exit_fallback(trade)
+        reason = str(getattr(order, "ft_order_tag", None) or "").strip().lower()
+        if reason.startswith(("grid_reduce_full", "grid_reduce_tail_cleanup", "grid_reduce_cleanup")):
+            self._schedule_full_reduce_retry(trade, current_time, 60)
+        else:
+            self._clear_full_reduce_retry(trade)
         if trade.id in self._pending_add:
             self._pending_add.pop(trade.id, None)
             self._set(trade, "grid_pending_add", None)
@@ -5361,6 +5516,17 @@ class GridBotBase(DcaTpBotBase):
             rate = float(current_rate or 0.0)
             if rate <= 0:
                 return None
+
+            # 0) 整笔/尾仓清理已切换 custom_exit：直接返回整笔退出原因
+            fallback_reason = self._get(trade, "grid_full_exit_reason", None)
+            if fallback_reason:
+                try:
+                    actual_amount = float(getattr(trade, "amount", 0.0) or 0.0)
+                except (TypeError, ValueError):
+                    actual_amount = 0.0
+                if actual_amount > 0:
+                    return str(fallback_reason)
+                self._clear_full_exit_fallback(trade)
 
             # 1) 单交易对整体止盈检测（优先于区间止损）
             # 单币止盈仅多因子筛选模式可用：手动模式下 BotConfig.buildPayload

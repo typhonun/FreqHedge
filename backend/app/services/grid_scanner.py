@@ -2,6 +2,7 @@
 import ccxt
 import pandas as pd
 import numpy as np
+import os
 import time
 import threading
 import logging
@@ -57,8 +58,13 @@ class GridScanner:
     _HEDGE_EMA_PENALTY = 15.0
 
     def __init__(self):
+        try:
+            timeout_ms = int(os.getenv("GRID_SCANNER_TIMEOUT_MS", "15000") or "15000")
+        except (TypeError, ValueError):
+            timeout_ms = 15000
         self.exchange = ccxt.binance({
             'enableRateLimit': True,
+            'timeout': max(1000, timeout_ms),
             'options': {'defaultType': 'future'}
         })
         self.timeframe = '4h'
@@ -705,6 +711,12 @@ class GridScanner:
             "scores": scores,
         }
 
+    @retry(
+        stop=stop_after_attempt(2),
+        wait=wait_exponential(multiplier=1, min=1, max=4),
+        retry=retry_if_exception_type((ccxt.NetworkError, ccxt.RequestTimeout, ccxt.RateLimitExceeded)),
+        reraise=True,
+    )
     def _candidate_symbols(self, top_n, mcap_max_rank):
         """公共候选池：USDT 永续 + 成交量 TopN + 市值 TopN 过滤，返回 symbol 列表"""
         markets = self.exchange.load_markets()

@@ -5,10 +5,27 @@ from pydantic import BaseModel
 from typing import Optional
 from app.services.grid_scanner import GridScanner
 import asyncio
+import logging
 import time
+import ccxt
+
+logger = logging.getLogger(__name__)
 
 router = APIRouter()
 scanner = GridScanner()
+
+
+def _scanner_http_error(exc: Exception) -> HTTPException:
+    if isinstance(exc, ccxt.RequestTimeout):
+        detail = "连接 Binance 超时，请检查网络或代理后重试"
+    elif isinstance(exc, ccxt.RateLimitExceeded):
+        detail = "Binance 请求过于频繁，请稍后重试"
+    elif isinstance(exc, ccxt.NetworkError):
+        detail = "连接 Binance 失败，请检查网络后重试"
+    else:
+        detail = "行情扫描失败，请稍后重试"
+    logger.warning(f"[Scanner] 上游行情接口异常: {exc}")
+    return HTTPException(502, detail)
 
 class BotBoundsRequest(BaseModel):
     bot_id: int
@@ -25,12 +42,15 @@ async def scan_grid_pairs(
     mcap_max_rank: int = Query(200, ge=0, le=2000),
 ):
     # 放到线程池执行，防止阻塞 FastAPI 主事件循环
-    result = await asyncio.to_thread(
-        scanner.scan,
-        long_count, short_count,
-        top_n=volume_top_n,
-        mcap_max_rank=mcap_max_rank,
-    )
+    try:
+        result = await asyncio.to_thread(
+            scanner.scan,
+            long_count, short_count,
+            top_n=volume_top_n,
+            mcap_max_rank=mcap_max_rank,
+        )
+    except ccxt.BaseError as exc:
+        raise _scanner_http_error(exc) from exc
     return result
 
 
@@ -41,12 +61,15 @@ async def scan_hedge_pairs(
     mcap_max_rank: int = Query(200, ge=0, le=2000),
 ):
     """对冲模式选币：高波动 + 低方向性（ADX 低 / EMA 纠缠 / 震荡市）评分榜"""
-    result = await asyncio.to_thread(
-        scanner.scan_hedge,
-        count,
-        top_n=volume_top_n,
-        mcap_max_rank=mcap_max_rank,
-    )
+    try:
+        result = await asyncio.to_thread(
+            scanner.scan_hedge,
+            count,
+            top_n=volume_top_n,
+            mcap_max_rank=mcap_max_rank,
+        )
+    except ccxt.BaseError as exc:
+        raise _scanner_http_error(exc) from exc
     return {"candidates": result}
 
 
@@ -67,7 +90,10 @@ async def get_bot_range(req: BotBoundsRequest):
     if not pairs:
         raise HTTPException(400, "白名单为空")
 
-    results = await asyncio.to_thread(scanner.get_all_ranges, pairs, req.days)
+    try:
+        results = await asyncio.to_thread(scanner.get_all_ranges, pairs, req.days)
+    except ccxt.BaseError as exc:
+        raise _scanner_http_error(exc) from exc
 
     if req.persist:
         try:
