@@ -1,0 +1,7 @@
+# pnpm 10 构建脚本批准清单（pnpm 11+ 起 package.json 的 pnpm.* 字段失效，统一用此文件）。
+# onlyBuiltDependencies：允许运行构建脚本的包（esbuild 需 postinstall 解压二进制）。
+# ignoredBuiltDependencies：明确跳过构建脚本（如 vue-demi 仅做版本切换，构建非必需）。
+onlyBuiltDependencies:
+  - esbuild
+ignoredBuiltDependencies:
+  - vue-demi

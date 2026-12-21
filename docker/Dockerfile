@@ -24,12 +24,13 @@ RUN VERSION=$(grep -E '^[0-9]{4}\.' /build/freqtrade_version.txt | head -1); \
     && echo "patch applied OK"
 
 # ============ 阶段 2：前端构建 + nginx 托管镜像（web 服务直接构建此 target）============
-FROM node:20-slim AS frontend-build
+# Node 22 LTS：pnpm-lock 中的少数包要求 >=22.18；pnpm 钉 10.x 与本地/CI 一致，
+# 避开 pnpm 11+ 忽略 package.json pnpm.* 批准清单导致的 ERR_PNPM_IGNORED_BUILDS。
+FROM node:22-slim AS frontend-build
 
 WORKDIR /src
-COPY frontend/package.json frontend/pnpm-lock.yaml ./
-# .npmrc 若不存在不影响：corepack 启用 pnpm 后按 lockfile 安装
-RUN corepack enable pnpm && pnpm install --frozen-lockfile
+COPY frontend/package.json frontend/pnpm-lock.yaml frontend/pnpm-workspace.yaml ./
+RUN corepack enable && corepack prepare pnpm@10 --activate && pnpm install --frozen-lockfile
 COPY frontend/ ./
 RUN pnpm build
 
