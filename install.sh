@@ -26,7 +26,8 @@ ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 cd "$ROOT"
 
 # gawk 兼容：版本提取失败时回退到钉死默认值
-VERSION="$(grep -E '^[0-9]{4}\.' freqtrade_version.txt | head -1 || true)"
+# 版本提取时剥 \r：Windows checkout 可能把钉子文件转成 CRLF，尾随回车会污染分支名
+VERSION="$(tr -d '\r' < freqtrade_version.txt | grep -E '^[0-9]{4}\.' | head -1 || true)"
 VERSION="${VERSION:-2026.5.1}"
 FT_DIR="$ROOT/freqtrade-src"
 

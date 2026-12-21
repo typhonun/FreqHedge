@@ -14,7 +14,7 @@ WORKDIR /build
 # 版本钉子从 freqtrade_version.txt 读取（构建时需把该文件 COPY 进来，见下）
 COPY freqtrade_version.txt /build/freqtrade_version.txt
 COPY patches/ /build/patches/
-RUN VERSION=$(grep -E '^[0-9]{4}\.' /build/freqtrade_version.txt | head -1); \
+RUN VERSION=$(tr -d '\r' < /build/freqtrade_version.txt | grep -E '^[0-9]{4}\.' | head -1); \
     VERSION=${VERSION:-2026.5.1}; \
     echo "freqtrade version: $VERSION"; \
     git clone --depth 1 --branch "$VERSION" https://github.com/freqtrade/freqtrade.git /build/freqtrade-src \

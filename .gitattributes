@@ -6,3 +6,5 @@ install.sh text eol=lf
 docker/** text eol=lf
 docker-compose.yml text eol=lf
 .github/workflows/*.yml text eol=lf
+# 版本钉子参与构建上下文：Windows checkout 转 CRLF 会让 grep 提取出尾随 \r，分支名失效
+freqtrade_version.txt text eol=lf
