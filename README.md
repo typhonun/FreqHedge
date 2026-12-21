@@ -2,9 +2,9 @@
 
 # FreqHedge
 
-Manage multiple trading bots from a single web UI: configure dynamic grid (manual single-pair / multi-factor multi-pair / long-short hedge) or DCA strategies, run backtests and download reports, monitor positions, track trade events, and enforce unified risk control with cross-bot take-profit.
+Manage multiple trading bots from a single web UI: DCA and dynamic grid (manual single-pair / multi-factor multi-pair / long-short hedge) with elastic slots, timeout release, optimal pair selection, unified backtesting, monitoring, trade review, and portfolio-level risk control.
 
-[Overview](#what-is-freqhedge) · [Preview](#-features) · [Core Capabilities](#core-capabilities) · [Get Started](#quick-start) · [Database Design](./DATABASE_DESIGN.md) · [Core Workflows](./CORE_WORKFLOWS.md)
+[Overview](#what-is-freqhedge) · [Features](#features) · [Core Capabilities](#core-capabilities) · [Backtest Realism](#backtest-realism) · [Security & Auth](#security--auth) · [Engineering Quality](#engineering-quality--testing) · [Quick Start](#quick-start) · [Database Design](./DATABASE_DESIGN.md) · [Core Workflows](./CORE_WORKFLOWS.md)
 
 </div>
 
@@ -12,83 +12,42 @@ Manage multiple trading bots from a single web UI: configure dynamic grid (manua
 
 ### What is FreqHedge
 
-Freqtrade executes the trading strategies; FreqHedge orchestrates multiple Freqtrade instances into a complete, easy-to-use workflow:
+Freqtrade executes the trading strategies; FreqHedge orchestrates multiple Freqtrade instances into a complete workflow:
 
 ```text
 Configure strategy → Prepare data → Backtest → Start bot → Monitor live → Review & adjust
 ```
 
-It is designed for individual users and small teams who want to manage quant trading through a web interface — especially when running multiple strategies, trading pairs, or directions at the same time. Independent bots across coins, directions, and strategies spread capital and strategy exposure across different markets, while global risk controls manage portfolio-level risk.
-
+It is designed for individual users and small teams who want to manage quant trading through a web interface — especially when running multiple strategies, trading pairs, or directions at the same time. Independent bots across coins, directions, and strategies spread capital and strategy exposure across markets, while global risk controls constrain portfolio-level risk.
 
 ### Problems FreqHedge solves
 
-
 - No more manually maintaining config files, ports, and launch commands for every bot;
-
 - No more switching between terminals and log files to check positions;
-
-- No more looking only at final returns — replay every add, reduce, and exit on the K-line chart;
-
-- No more separating backtest parameters from runtime parameters — saved configs can be used directly for backtests and live runs;
-
-- No more digging through terminal output — download a detailed report with summary metrics and per-trade order details right from the results page;
-
-- No more relying only on per-trade stop loss — take profit, stop loss, and trailing stop can be enforced on overall bot returns;
-- No more managing each bot in isolation — joint take-profit, stop loss, and trailing stop can be applied to the combined returns of all bots.
-
+- No more looking only at final returns — replay every add, reduce, take-profit, stop-loss, and exit on the K-line chart;
+- Backtests and live runs share the same strategy parameters — saved configs can be used directly for both;
+- No more digging through terminal output — download a detailed report with summary metrics and per-order details;
+- No more relying only on per-trade stop loss — take-profit, stop-loss, and trailing stop can be enforced on a single bot or the combined returns of all bots.
 
 > FreqHedge is a trading management tool. It does not promise returns and is not investment advice. Before connecting a real account, run in `dry_run` first and verify your strategy, fees, slippage, and exchange settings yourself.
 
 ## Features
 
-
-[//]: # (### 📹 Demo Video)
-
-
-[//]: # ([![Demo Video]&#40;https://img.shields.io/badge/▶_Watch_Demo-3min-red?style=for-the-badge&#41;]&#40;https://www.bilibili.com/video/xxxxx&#41;)
-
-
-[//]: # (> Demo flow: Login → Select strategy → View live K-line → Replay trade events → Adjust parameters → Start backtest.)
-
-
-[//]: # (### 📸 Screenshots)
-
-
 #### Live K-line & trade events
 
-
-[//]: # (![Chart]&#40;./screenshots/chart.png&#41;)
-
-
-The K-line chart consolidates signal entries, DCA adds, grid buys/sells, take-profit, stop-loss, and global close events. Each bot type uses its own event types, so you can see exactly why the strategy adjusted a position at a given moment — no need to reconstruct the process from long logs.
-
+The K-line chart consolidates signal entries, DCA adds, trend adds, grid buys/sells, take-profit, stop-loss, timeout releases, and global close events, so you can see exactly why the strategy adjusted a position at a given moment — no need to reconstruct the process from long logs.
 
 #### Strategy configuration panel
 
-
-[//]: # (![Strategy Config]&#40;./screenshots/strategy-config.png&#41;)
-
-
-Depending on the bot type, configure DCA parameters or grid ranges, pair-selection mode, launch mode, stop loss, indicators, ROI rules, and candle timeframe through forms. Grid supports manual, multi-factor, and hedge modes, each with its own scan range, concurrency, dynamic whitelist, and take-profit/risk settings in the same panel. FreqHedge then generates the corresponding Freqtrade configs automatically — no manual editing of complex JSON.
-
+Depending on the bot type, configure DCA parameters or grid ranges, pair-selection mode, launch mode, stop loss, indicators, ROI rules, and candle timeframe through forms. Grid supports manual, multi-factor, and hedge modes, each with its own scan range, concurrency, dynamic whitelist, elastic slots, and risk settings in the same panel. FreqHedge then generates the corresponding Freqtrade configs automatically — no manual editing of complex JSON.
 
 #### Real-time position monitoring
 
-
-[//]: # (![Dashboard]&#40;./screenshots/dashboard.png&#41;)
-
-
 View positions, direction, PnL, leverage, margin, and "target take-profit %" for multiple bots on a single dashboard, with filtering by bot, direction, or trading pair. For DCA bots the target take-profit shows the current ROI tier; for grid bots it shows the return rate at the expected next reduce price.
-
 
 #### Backtest results
 
-
-[//]: # (![Backtest]&#40;./screenshots/backtest.png&#41;)
-
-
-Run backtests with the current strategy config and review starting/final balance, returns, CAGR, drawdown, win rate, Sharpe/Sortino, profit factor, and exit reasons before deciding whether to start a dry-run or live instance. The results page supports one-click download of a detailed TXT report; grid hedge groups can also run dual-leg long/short backtests and replay/simulate joint take-profit triggers when joint take-profit switching is enabled.
+Run backtests with the current strategy config and review starting/final balance, returns, CAGR, drawdown, win rate, Sharpe/Sortino, profit factor, and exit reasons before deciding whether to start a dry-run or live instance. The results page supports one-click download of a detailed TXT report; grid hedge groups can also run dual-leg long/short backtests and replay joint take-profit triggers when joint take-profit switching is enabled.
 
 ## Core Capabilities
 
@@ -104,12 +63,11 @@ Bot #N
 
 - Instances do not interfere with each other — ideal for running multiple strategies and parameter sets;
 - Configs, logs, and trade records are isolated per bot;
-- The Freqtrade RPC endpoint is checked automatically after startup;
-- Supports background start, status queries, per-direction restarts, and health monitoring;
+- The Freqtrade RPC endpoint is checked automatically after startup; supports background start, per-direction restart, and health monitoring;
 - Bots can be created per exchange account, trading pair, capital, and leverage;
-- The strategy type (DCA / grid) acts as a unified identifier across the stack: frontend forms, backend storage, Freqtrade config generation, and position reporting all stay consistent.
+- The strategy type (DCA / grid) acts as a unified identifier across frontend forms, backend storage, config generation, and position reporting.
 
-Independent bot combinations can span multiple coins, strategies, and directions: when one coin trends one way, other coins or directions keep running independently, reducing reliance on any single market at the portfolio level. Global take-profit, stop-loss, trailing-stop, and long/short exposure-difference risk controls constrain the whole bot portfolio so a single bot's risk cannot grow unbounded.
+Independent bot combinations can span multiple coins, strategies, and directions, reducing reliance on any single market at the portfolio level. Global take-profit, stop-loss, trailing-stop, long/short exposure-difference, and margin-usage controls constrain overall risk.
 
 > **Exchange position mode**: when a futures bot enables both Long and Short, the config enables Hedge Mode, and the exchange account must already be in dual-side position mode.
 
@@ -118,17 +76,16 @@ Independent bot combinations can span multiple coins, strategies, and directions
 Strategy parameters are managed through web forms and saved as reusable bot configs:
 
 | Scope | Configurable content |
-| --- |----------------------|
+| --- | --- |
 | Trading basics | Pairs, capital, stake amount, leverage, max open trades, candle timeframe, trading mode (spot/futures) |
-| DCA bot | Entry indicators, layered adds, per-layer add amount, amount/percent mode, cooldown |
-| Exit rules | ROI ladder, stop loss, DCA take-profit, TP/KDJ partial exits, time stop |
-| Market protection | Higher-timeframe trend filter, pump protection, per-pair position cap |
-| Grid bot | Price bounds, grid count, max open grids, arithmetic/geometric spacing, per-grid buy/reduce amount, launch mode, dynamic bounds, up/down trailing |
-| Multi-factor mode | Volume/market-cap TopN, target count per direction, range strategy (7/30/90 days), concurrency and capital split, dynamic whitelist and refresh interval, per-pair take-profit |
+| DCA bot | Entry indicators, layered adds, per-layer add amount/percent, add multiplier, cooldown, trend add, profit rebuy, time stop |
+| DCA exits | ROI ladder, stop loss, DCA take-profit, partial reduce amount/ratio, time stop |
+| Grid basics | Price bounds, grid count, max open grids, arithmetic/geometric spacing, classic/scalping/follow mode, per-grid TP %, launch mode, dynamic bounds, up/down trailing |
+| Smart sizing | Dynamic per-grid amount, add-size decay, dynamic add step, adaptive range, add cooldown, elastic slots, one-slot timeout release |
+| Trend & protection | 4h multi-window momentum/Z-Score, 4h EMA structure, daily EMA structure, Pump protection, per-pair position cap |
+| Multi-factor / optimal selection | Volume/market-cap TopN, target count per direction, 7/30/90-day range strategy, concurrency and capital split, cumulative-optimal mode, dynamic whitelist and refresh interval, per-pair take-profit |
 | Grid hedge | Hedge scan range, same-group long/short legs, 50/50 capital split, joint take-profit switching, group-level joint risk control |
-| Add pacing | Dynamic add step, add-size decay (anti-martingale), add cooldown, grid trend filter |
 | Margin usage | Per-pair margin ratio and total-position margin ratio (auto-derived from per-pair ratio × max positions by default) |
-| Pair selection | Manual pair selection, or multi-factor scanning for automatic pair selection (supported by both grid and DCA) |
 | Instance risk | Per-bot take-profit, stop-loss, trailing stop, and auto-stop after trigger |
 | Portfolio risk | Bot-level take/stop/trailing, joint take-profit, and long/short exposure difference limits |
 
@@ -142,41 +99,53 @@ Web form → Save params → Generate bot/direction configs → Backtest → Sta
 
 The DCA bot suits scenarios where you want to add in layers on price drawdowns and exit on a rebound:
 
-- **Layered adds**: each next layer triggers on a price offset; supports automatic or manual levels;
-- **Per-layer sizing**: every add layer can independently use a fixed amount or a percentage of the account, with different scales per level;
-- **Flexible exits**: on take-profit, KDJ exit, or risk triggers, positions can be partially reduced by fixed amount, ratio, or target size — or fully closed;
-- **Position control**: supports fixed amount or account percentage, with base amount, multiplier, max count, and cooldown;
-- **Entry filters**: RSI, KDJ, MACD, EMA, and Bollinger Bands combinations;
-- **Multi-level take-profit**: ROI ladder, floating-loss rebound take-profit, staged partial exits, and time stop;
-- **Higher-timeframe protection**: 4h, 12h, 1d trend filters reduce counter-trend entries and adds;
+- **Layered adds**: the next layer triggers at `base offset × multiplier^level`, filtered by RSI / KDJ conditions (`or` / `and` / single indicator);
+- **Per-layer sizing**: auto mode scales a base amount/percent by a multiplier; manual mode lets every layer use its own fixed amount or account percentage;
+- **Trend add & KDJ reduce**: MACD, KDJ, and EMA alignment combinations add with the trend; reverse KDJ signals reduce by amount or ratio;
+- **Profit reduce & rebuy**: after an ROI-tier take-profit, reduce by fixed amount, ratio, or target size, then rebuy back to the target size on a pullback;
+- **DCA take-profit**: after DCA adds, close fully or reduce to a target size once the configured return threshold is reached;
+- **Time stop**: exit when time since the last fill exceeds a configured number of hours and cumulative profit (realized + floating) is below a threshold — by percentage or amount;
+- **Market protection**: 4h / 12h / 1d higher-timeframe trend filters, Pump protection, per-pair position cap;
 - **Multi-factor pair selection**: can switch to scanner mode, where a multi-factor selector picks pairs automatically and dynamically replaces the whitelist on position rotation.
 
 DCA uses limit-order logic; dry-run and backtests assume maker fees, while live trading follows actual exchange fills. The Long and Short directions share a single strategy config and run in separate Freqtrade processes.
 
 ### Grid bot
 
-The grid bot supports three modes — manual single-pair, multi-factor multi-pair, and long/short hedge. Manual mode automatically buys low and sells high within a configured absolute price range, suited to ranges you are confident about; multi-factor mode lets the selector pick pairs dynamically, compute grid ranges automatically, and split capital across a max concurrency count; hedge mode creates long and short legs that trade the same pair in opposite directions.
+The grid bot supports three modes — manual single-pair, multi-factor multi-pair, and long/short hedge. Manual mode buys low and sells high within a configured absolute range; multi-factor mode lets the selector pick pairs dynamically, compute grid ranges automatically, and split capital across a max concurrency count; hedge mode creates long and short legs that trade the same pair in opposite directions.
 
 - **Price range**: manual mode sets lower/upper bounds; multi-factor mode derives the range from scan results and offers aggressive (7d) / moderate (30d) / conservative (90d) range strategies computed independently from each pair's historical extremes;
 - **Grid spacing**: arithmetic and geometric spacing algorithms, configurable grid count, and selectable candle timeframe (1m / 3m / 5m / 15m / 30m);
+- **Grid fill modes**: `classic` (reduce distance = grid step), `scalping` (take-profit at a percentage of entry price, refill after reduce fills), and `follow` (after a reduce fill, the add anchor follows the next remaining slot);
 - **Dynamic grid**: anchored on current positions and executed grids rather than pre-placing all orders; as price runs toward the range edge, adjacent grids keep being generated and grid state updates on fills;
-- **Grid trading**: longs add when price drops and reduce at the next grid level on the way up; shorts work in reverse;
+- **Grid trading**: longs add on drops and reduce at the next grid level on rallies; shorts work in reverse; each held slot computes its own take-profit price;
 - **Launch modes**: grid-triggered, trigger-price, and immediate start;
 - **Position limits**: caps the number of simultaneously held grids and sizes each grid from capital and grid count; multi-factor mode splits capital by concurrency;
 - **Range stop-loss & trailing**: clear positions when price breaks the lower/upper bound, or enable up/down trailing to shift the whole range one grid at a time;
-- **Add pacing**: dynamic add step (widens spacing after consecutive adds), add-size decay (anti-martingale: smaller adds as depth grows), add cooldown (prevents immediate re-adds on a breakout), and a trend filter (avoids catching a falling knife in one-way moves);
 - **Margin usage**: cap per-pair margin usage; multi-factor mode can also cap total-position margin usage (auto = per-pair ratio × max positions by default);
 - **Grid preview**: the config page shows grid lines, spacing, expected per-grid profit, and estimated investment, with a warning when per-grid profit cannot cover fees.
 
-#### Multi-factor mode parameters
+#### Smart sizing & pacing controls
 
-Multi-factor mode manages scanning and runtime parameters in one panel:
+- **Dynamic per-grid amount**: each grid size = `(dry_run_wallet + bot cumulative PnL) / (grid count × max open trades)`. Cumulative PnL uses per-slot realized and floating PnL and only counts trades in this process, never the total account equity or other bots. It scales up while profitable and down while losing; falls back to static `stake_amount` when the anchor is invalid;
+- **Add-size decay (anti-martingale)**: grid amount is multiplied by `factor^consecutive adds`, so deeper adds are smaller. Decay is applied before the minimum-margin clamp to stay above the exchange's minimum notional;
+- **Dynamic add step**: widens add spacing after consecutive adds with `mult = (1 + factor × streak^1.5) × volatility factor`; only affects adds, never reduce steps;
+- **Adaptive range (volatility scaling)**: does not redraw grid bounds. It derives ATR-implied range width from 4h ATR(14) as a percentage of price (clamped to 2%–30%, configurable multiplier), divides by the base range width to get an add-step factor, and clamps it around 1.0–1.8 (by default it only widens, never narrows). The factor is smoothed with a 15-minute bucket EMA (default 0.7) and only affects add steps; backtests and live use the same formula and time granularity;
+- **Add cooldown**: when the add line is crossed but not enough minutes have passed since the last entry/add, ignore it and add after the cooldown ends;
+- **Trend filter**: one master switch enables multiple layers — 4h fast/slow momentum (single 4h bar, 12h, 5-day, 7-day adverse moves), dynamic Z-Score thresholds, 4h EMA20/50/100 alignment, and daily EMA20/50 alignment. Both entering and clearing a block require consecutive closed-bar confirmation, with an ATR-buffer reset and a maximum-block timeout, to avoid catching a falling knife in one-way markets;
+- **Elastic slots (zombie-derived expansion slots)**: effective max positions = `base limit + min(zombie count, max expansion)`, while the hard cap is written by the backend as `max_open_trades = base limit + max expansion`. A zombie position is one idle longer than `zombie_idle_hours` and either in unrealized loss or blocked by trend/EMA/daily filters. Expansion slots only relax new entries and never force-close existing positions; the effective limit falls back naturally after exits. Available only in multi-factor (scanner) mode; expansion candidates need a scan score of at least 60 and are still gated by total-position margin usage;
+- **One-slot timeout release**: when time since the last fill exceeds `timeout_hours` and no slot has reached its take-profit price, select one losing slot by `oldest` or `max_loss` (deepest loss) and feed it into the normal reduce pipeline. A release fill refreshes `last_fill_time`, so the strategy naturally releases one slot per timeout instead of closing the whole position at once; slots that cannot currently execute are excluded to avoid spinning.
+
+#### Multi-factor mode & optimal selection
 
 - **Scan scope**: 24h volume TopN, market-cap TopN (0 disables the filter), result count, and per-direction target count;
+- **Scoring factors**: ATR volatility, Hurst (lower = more mean-reverting), ADX (lower = less trending), Z-Score / RSI tiers, EMA20/50/100 alignment bonus/penalty, 4h deviation from EMA20 normalized by ATR (soft penalty and hard veto), funding-rate crowding (short/long squeeze risk) veto and linear penalty, and trend/range regime classification; candidates below the score threshold are excluded;
+- **Optimal selection mode (cumulative optimal)**: every refresh re-scores the entire pool and ranks it globally; held pairs stay pinned, and remaining slots are filled by current top scores up to max open trades. This matches the backtest `HistoricalScanner` cumulative mode and avoids missing stronger candidates by only rotating on close;
+- **Regular rotation mode**: take the top candidates per direction up to the target count and replace the closed pair with the new best pair; both modes support held-pair priority, descending candidates, and baseline backfill;
 - **Concurrency and capital**: max open trades equals the number of concurrent pairs; bot capital is split evenly across them, while per-pair take-profit and stop-loss stay independent;
 - **Dynamic whitelist**: switch pairs on close or on a timer (refresh interval in hours; 0 means close-triggered only); entries are locked during a scan to avoid duplicate orders, and the whitelist updates automatically after a position closes;
 - **Per-pair take-profit**: set a threshold by return rate or amount for each pair's cumulative round profit, then market-close that pair when reached; with the dynamic whitelist enabled, a new pair is scanned automatically;
-- **Fair backtesting**: backtests prepare full-market scan data first, then select actually tradeable pairs at each historical timestamp instead of replaying today's ranking.
+- **Fair backtesting**: backtests prepare full-market scan data first, then select the pairs actually tradeable at each historical timestamp instead of replaying today's ranking.
 
 #### Grid hedge mode
 
@@ -196,40 +165,45 @@ Typical grid workflow:
 Choose mode (manual / multi-factor / hedge) → Set range or scan params → Preview grid → Backtest → Start bot
 ```
 
-### Backtesting & data preparation
+## Backtest Realism
 
-Backtests and historical data downloads are managed centrally by FreqHedge:
+Backtesting is not a separate "demo mode"; it reuses the same strategies, parameters, and indicator conventions as live trading:
 
-- Checks whether local candles cover the pair, timeframe, and timerange, and triggers downloads when data is missing;
-- **Download preflight**: filters unsupported pairs (missing/delisted markets, non-USDT linear perpetuals, etc.) and shows the exclusion reasons in the UI;
-- **Multi-factor backtests**: prepares full-market 4h scan data (historical selection snapshots) first, then downloads the backtest period for historically selected pairs; strict historical backtests require market-cap TopN to be disabled so current rankings are not substituted for historical ones;
-- **Progress and logs**: counts download progress by data file, shows live logs, and supports cancellation;
-- **Report download**: one-click TXT report from the results page, including summary metrics, wallet/strategy stats, per-pair and exit-reason tables, and per-trade order details (open/close price, fees, funding, stop-loss/take-profit, order fills);
+- **Same strategy & config**: backtests load `GridBotBase` / `DcaTpBotBase` with the saved bot config, so grid slots, ROI ladder, add step/decay, adaptive volatility factor, trend filters, and stop rules match live behavior. Core grid math is extracted into pure functions and aligned across backend `position_grid`, strategy `pure_*` functions, and frontend `gridMath.js` using one set of golden cases;
+- **Causal historical selection**: multi-factor backtests generate a selection snapshot for each cutoff using only candles closed at that time. Volume ranking uses trailing 24h quote-volume estimates; market-cap ranking uses a "historical price × circulating supply" proxy with supplies frozen in the manifest. Regular mode stores selected pair lists and cumulative-optimal mode stores full-pool score tables, so replay never uses current tickers or current rankings;
+- **Causal indicators & ranges**: historical grid bounds are computed only from completed candles preceding each row (rolling `shift(1)`), and multi-factor 1d extreme ranges are lagged the same way. Adaptive-range 4h ATR is aligned to become available after the 4h candle closes (`merge_asof` backward), with the same 15-minute smoothing buckets as live; trend filters only read closed 4h / 1d candles — no look-ahead;
+- **Data completeness**: preflight filters out missing, delisted, or non-USDT linear perpetual markets before downloading. Multi-factor backtests prepare full-market 4h scan data; grid trend filters, adaptive range, and daily filters download 4h / 1d data as needed. Futures backtests also download `funding_rate` and `mark` prices — without mark data, Freqtrade funding fees stay at zero;
+- **Warm-up windows**: backtest start time is extended automatically by strategy — about 26 days for scanner selection, 20 days for 4h EMA100, 90 days for daily EMA50, and 7/30/90 days for smart ranges — so indicators are warm at the start instead of producing distorted signals;
+- **Costs & execution assumptions**: DCA assumes maker fees on limit orders, grid assumes taker fees on market orders; futures funding fees use historical funding and mark prices. Reports recompute per-order fees (`cost - qty × fill price`), funding, initial margin, and peak margin from order details, and list every open/close, exit reason, and fill;
 - **Dual-leg hedge backtests**: hedge groups can backtest both long and short legs; with "joint take-profit switching" enabled, the run simulates historical pair switching and replays joint take-profit triggers, otherwise it backtests fixed single-pair long/short positions;
-- Runs Freqtrade in the background without blocking web requests, with clear errors for config issues, missing data, process failures, and missing reports;
-- Uses the same config as the bot, reducing divergence between backtest and live.
+- **Honest limits**: market-cap TopN uses current circulating supply as a historical supply proxy (it changes daily, cached for 24h), so strict historical backtests should disable market-cap TopN. Backtests also cannot fully model real slippage, order-book depth, or failed fills in extreme conditions — verify in `dry_run` before going live;
+- **Job management**: Freqtrade runs in the background without blocking web requests; download progress is counted by data file, live logs and cancellation are supported, and clear errors are shown for config issues, missing data, process failures, and missing reports.
 
-### Real-time monitoring & trade review
+## Security & Auth
 
-- Aggregates account, positions, realized PnL, and floating PnL across bots;
-- Shows equity curve, return curve, margin, and risk exposure;
-- Filter positions by bot, direction, and trading pair;
-- The position table shows current return rate and target take-profit rate (ROI tier for DCA, estimated next reduce price for grid);
-- Supports manual open/close and bot start/stop;
-- Trade events are saved and mapped onto the K-line chart for locating each strategy action;
-- Clicking a position jumps to the corresponding K-line chart with grid or DCA events rendered per strategy type.
+### User authentication
 
-### Unified risk control
+- **JWT Bearer auth**: login issues an HS256 JWT containing user `sub`, email, and `exp` (7 days by default); the backend validates signature, expiry, and active-user status and returns 401 on failure;
+- **Frontend token handling**: an Axios interceptor injects `Authorization: Bearer <token>` automatically and clears the local token / redirects to login on 401;
+- **Password storage**: passwords are hashed with Passlib's PBKDF2-SHA256, never stored in plaintext;
+- **Login rate limiting**: failed attempts are counted per `IP + email`; by default 5 failures lock the pair for 5 minutes, and a successful login resets the counter;
+- **Reset & verification**: the forgot-password endpoint does not reveal whether an email exists; reset tokens are random, expire in 30 minutes, and are single-use; email verification and resend are supported (falls back to local echo in dev mode when SMTP is not configured);
+- **Fail-fast secrets**: `FREQHEDGE_SECRET_KEY` must come from the environment or `backend/.env`; the backend refuses to start without it. CORS uses an explicit allowlist rather than a wildcard.
 
-Risk control computes "round returns" per bot, including both realized and floating PnL:
+### Service-to-service auth & secret protection
 
-- Trigger take-profit or stop-loss by amount or return rate;
-- Supports profit-drawdown and loss-direction trailing stops;
-- Executes a full close on trigger and waits until positions are confirmed flat;
-- Can auto-stop the bot after triggering, per config;
-- Prevents the same risk condition from triggering repeatedly.
+- **Strategy callback allowlist**: strategy processes have no user session and call back with `X-Service-Token`, compared in constant time. The token is accepted only on whitelisted endpoints (scanner range prefetch, direction risk, chart events, dynamic whitelist scan); all other endpoints still require a user JWT;
+- **Freqtrade RPC secrets**: each instance's `jwt_secret_key` and `ws_token` come from environment variables or are generated randomly at startup, and are enforced to be at least 32 characters;
+- **Exchange key encryption**: `apiSecret` / `passphrase` are encrypted with Fernet and stored with an `enc:v1:` prefix, then decrypted only when generating configs; API responses are always masked (`***` for secrets, last 4 chars for `apiKey`). Production should set `FREQHEDGE_ENCRYPTION_KEY`; running without it is for local development only;
+- **Deployment isolation**: Docker deployment exposes only the web port; backend port 9000 and per-bot RPC ports 8100–8900 are reachable only inside the Compose network. Use a reverse proxy with HTTPS in production.
 
-Beyond per-bot risk control, FreqHedge also supports **cross-bot joint take-profit**: realized and floating PnL of multiple independent bots are aggregated into a portfolio return, and all positions are closed uniformly once a target amount is reached. A grid hedge group can additionally enable "joint take-profit switching" to rescan and switch both legs to a new pair in sync after the joint close.
+## Engineering Quality & Testing
+
+- **Unified strategy registry**: strategy types are defined in `backend/app/core/strategy_registry.py`; adding a new bot type only requires registering metadata, without touching config generation or position reporting;
+- **Three-way golden alignment**: core grid and ROI math is extracted into pure functions (grid levels/step, add-step multiplier, add-size decay, ROI target, unrealized PnL, etc.) shared by backend `position_grid`, strategy `pure_*` functions, and frontend `gridMath.js`, pinned by `tests/golden/grid_math_cases.json` so backtest, live, and UI calculations cannot drift;
+- **CI gates**: GitHub Actions runs backend pytest (golden alignment and hedge backtest smoke tests), frontend lint, frontend unit tests, and a production build; dependencies are locked with `requirements.txt` + `constraints.txt` and verified with `pip check`;
+- **Upstream maintainability**: local changes to Freqtrade live in `patches/freqtrade-core.patch`, with the upstream version pinned in `freqtrade_version.txt`; installer scripts are idempotent;
+- **Config/secret separation**: paths, defaults, and environment settings live in `backend/config/settings.py`; all secrets come from environment variables.
 
 ## How it works
 
@@ -237,9 +211,9 @@ Beyond per-bot risk control, FreqHedge also supports **cross-bot joint take-prof
 ┌────────────────────┐
 │  Vue Web Console    │  Config / Dashboard / K-line / Backtest
 └─────────┬──────────┘
-          │ REST API
+          │ REST API (JWT / Service Token)
 ┌─────────▼──────────┐
-│  FastAPI Service    │  bot / config / backtest / risk / monitoring
+│  FastAPI Service    │  bot / config / backtest / risk / monitoring / auth
 └────┬──────────┬────┘
      │          │
 ┌────▼─────┐ ┌──▼──────────────────┐
@@ -250,7 +224,7 @@ Beyond per-bot risk control, FreqHedge also supports **cross-bot joint take-prof
 └──────────┘ └────────────────────┘
 ```
 
-FreqHedge is built with Vue 3, FastAPI, SQLite, SQLAlchemy, APScheduler, and Freqtrade. It does not replace Freqtrade's trade execution — it provides the configuration, orchestration, observability, and risk-control layer. Strategy types are defined in a unified registry (`backend/app/core/strategy_registry.py`); adding a new bot type only requires registering its metadata, without touching the config generation or position reporting pipeline.
+FreqHedge is built with Vue 3, FastAPI, SQLite, SQLAlchemy, APScheduler, and Freqtrade. It does not replace Freqtrade's trade execution — it provides the configuration, orchestration, observability, authentication, and risk-control layer.
 
 ## Quick Start
 
@@ -272,30 +246,30 @@ cd FreqHedge
 
 cp .env.example backend/.env
 # Edit backend/.env: set at least FREQHEDGE_SECRET_KEY (openssl rand -hex 32)
-# For production, also fix FREQHEDGE_SERVICE_TOKEN / FREQHEDGE_RPC_JWT_SECRET / FREQHEDGE_RPC_WS_TOKEN (>=32 chars)
+# For production, also set FREQHEDGE_ENCRYPTION_KEY / FREQHEDGE_SERVICE_TOKEN /
+# FREQHEDGE_RPC_JWT_SECRET / FREQHEDGE_RPC_WS_TOKEN (the last three >=32 chars)
 
 docker compose up -d --build
 ```
 
 Then open `http://<server-ip>:8080` (override with `WEB_PORT` in `.env`).
 
-- The build shallow-clones the pinned upstream Freqtrade (see `freqtrade_version.txt`), applies `patches/freqtrade-core.patch`, then installs `backend/requirements.txt -c backend/constraints.txt` before the editable Freqtrade install — the same isolation as `install.ps1`, inside the image.
-- Runtime data lives in named volumes (`backend-data`, `freqtrade-user-data`), so image rebuilds and container recreations do not lose saved bot configs or history.
-- Code updates are **not** automatic: after `git pull`, run `docker compose up -d --build` again (the frontend is rebuilt as well).
-- Only the web port is exposed; the backend (9000) and per-bot RPC ports (8100–8900) stay inside the Compose network.
-- Full notes (reverse proxy + HTTPS, binding to VPN/intranet only, port-range conflicts, dry-run first): [`docker/DEPLOY.md`](./docker/DEPLOY.md).
+- The build shallow-clones the pinned upstream Freqtrade (see `freqtrade_version.txt`), applies `patches/freqtrade-core.patch`, installs `backend/requirements.txt -c backend/constraints.txt`, then installs Freqtrade editable;
+- Runtime data lives in named volumes (`backend-data`, `freqtrade-user-data`), so image rebuilds do not lose saved configs or history;
+- Code updates are not automatic: after `git pull`, run `docker compose up -d --build` again;
+- Only the web port is exposed; full notes (reverse proxy + HTTPS, binding to VPN/intranet only, port-range conflicts, dry-run first): [`docker/DEPLOY.md`](./docker/DEPLOY.md).
 
 ### Windows local development
 
 Install the following software:
 
-- [Python 3.12.x](https://www.python.org/downloads/) (3.11 - 3.12 supported; check `Add Python to PATH` during install)
+- [Python 3.12.x](https://www.python.org/downloads/) (3.11–3.12 supported; check `Add Python to PATH` during install)
 - [Node.js 20 LTS](https://nodejs.org/) (18+ supported) and [pnpm 10](https://pnpm.io/installation)
 - [Git](https://git-scm.com/)
 
 ### Install dependencies
 
-FreqHedge runs on a locally patched Freqtrade (hedge-mode position limits, backtest logging/progress, config encoding fixes). The upstream source is **not** vendored in this repo — clone it separately, check out the pinned version, apply `patches/`, then install editable:
+FreqHedge runs on a locally patched Freqtrade (hedge-mode position limits, backtest logging/progress, config encoding fixes). The upstream source is not vendored in this repo — clone it separately, check out the pinned version, apply `patches/`, then install editable:
 
 ```powershell
 git clone --depth 1 https://github.com/typhonun/FreqHedge
@@ -311,12 +285,11 @@ notepad backend\.env
 ```
 
 > **Notes**
-> - `install.ps1` handles every failure-prone step: the pinned upstream version `2026.5.1` (see `freqtrade_version.txt`), already-applied-patch detection, venv + editable install, and frontend `pnpm install`. Re-running is safe (existing pieces are skipped).
-> - Do NOT create a junction/symlink named `freqtrade` in this repo — that directory already exists (it holds the tracked `requirements.txt`) and the shortcut fails with “DirectoryNotEmpty”. Point the backend at the separate `freqtrade-src` checkout via `FREQHEDGE_FREQTRADE_DIR` (must be an **absolute** path).
-> - A full `git clone` of this repo is ~170 MiB because its git history still contains the pre-de-vendoring snapshots; `--depth 1` above avoids downloading that history. A full freqtrade clone is ~800 MiB; the script uses `--depth 1 --branch 2026.5.1` to fetch only the pinned version.
-> - Manual equivalent without the script: `git clone --depth 1 --branch 2026.5.1 https://github.com/freqtrade/freqtrade.git freqtrade-src` → inside the checkout `git apply patches\freqtrade-core.patch` → `py -3.12 -m venv venv` and activate → `pip install -r backend\requirements.txt -c backend\constraints.txt && pip install -e .\freqtrade-src` → copy `.env.example` to `backend/.env` and fill the two values above → `cd frontend; pnpm install`.
+> - The script handles the pinned version `2026.5.1`, already-applied-patch detection, venv + editable install, and frontend `pnpm install`; re-running is safe.
+> - Do NOT create a junction/symlink named `freqtrade` in this repo — that directory already exists (it holds the tracked `requirements.txt`). Point `FREQHEDGE_FREQTRADE_DIR` at the separate `freqtrade-src` checkout with an absolute path.
+> - Manual equivalent: `git clone --depth 1 --branch 2026.5.1 https://github.com/freqtrade/freqtrade.git freqtrade-src` → inside the checkout `git apply patches\freqtrade-core.patch` → `py -3.12 -m venv venv` and activate → `pip install -r backend\requirements.txt -c backend\constraints.txt && pip install -e .\freqtrade-src` → copy `.env.example` to `backend/.env` and fill the two values above → `cd frontend; pnpm install`.
 
-> Strategies live in `strategies/` at the repo root (single source of truth). The backend copies them into `<FREQTRADE_DIR>/user_data/strategies/` on startup, before generating configs, and before launching bots — no manual linking step needed. If you fork and modify strategies, edit files under `strategies/` only. The same pure grid/ROI math is shared with backend `position_grid` and frontend `gridMath.js` and pinned by `tests/golden/grid_math_cases.json`.
+> Strategies live in `strategies/` at the repo root (single source of truth). The backend copies them into `<FREQTRADE_DIR>/user_data/strategies/` on startup, before generating configs, and before launching bots; edit only files under `strategies/`.
 
 ### Start the services
 
@@ -339,7 +312,7 @@ cd frontend
 pnpm dev
 ```
 
-Open http://localhost:5173 in your browser to enter the FreqHedge console. When creating a bot, choose the DCA or grid strategy, then configure pairs, direction, capital, and strategy parameters; grid strategies can run in manual, multi-factor, or hedge mode.
+Open http://localhost:5173 in your browser to enter the FreqHedge console.
 
 ### Linux bare-metal deployment (alternative)
 
@@ -361,22 +334,26 @@ Prefer Docker unless you specifically need host-level Python control.
 ```text
 FreqHedge/
 ├── backend/
-│   ├── app/api/                 # bot, backtest, chart, position, risk, log, exchange endpoints
-│   ├── app/services/            # instance, process, config, backtest, RPC, risk, grid scanner services
-│   ├── app/core/                # strategy registry, defaults, config management
+│   ├── app/api/                 # bot, backtest, chart, position, risk, log, exchange, auth endpoints
+│   ├── app/services/            # instance, process, config, backtest, RPC, risk, scanner, auth services
+│   ├── app/core/                # strategy registry, defaults, config management, secret crypto
 │   ├── app/models/              # users, trade events, profit and balance snapshots
-│   └── config/settings.py       # project paths and runtime config
+│   └── config/settings.py       # project paths, environment variables and runtime config
 ├── frontend/src/
-│   ├── features/                # dashboard, strategy config, multi-factor/hedge scanner and other feature modules
+│   ├── features/                # dashboard, strategy config, multi-factor/hedge scanner modules
 │   ├── views/                   # dashboard, positions, charts, bot and settings pages
-│   ├── config/                  # frontend strategy registry and default configs
-│   ├── api/                     # backend API wrappers
+│   ├── config/                  # frontend strategy registry, default configs, grid pure math
+│   ├── api/                     # backend API wrappers and token injection
 │   └── stores/                  # Pinia state management
 ├── strategies/                  # DCA/grid strategy bases, direction strategies, event recorder (source of truth)
 │   ├── DcaTpBotBase.py          # DCA bot base strategy
 │   ├── GridBotBase.py           # grid bot base strategy
+│   ├── GridScanner.py           # live multi-factor/hedge scanner and scoring
+│   ├── HistoricalScanner.py     # backtest historical selection and cumulative snapshots
+│   ├── HedgeGridBacktest.py     # dual-leg hedge group backtest
 │   └── config_template.json     # Freqtrade config template
 ├── patches/                     # Local patches applied to upstream freqtrade (see patches/README.md)
+├── tests/                       # three-way golden alignment tests and hedge backtest smoke tests
 ├── docker/
 │   ├── Dockerfile               # Multi-stage image build (frontend + backend + patched Freqtrade)
 │   ├── nginx.conf               # Static hosting + /api reverse proxy
