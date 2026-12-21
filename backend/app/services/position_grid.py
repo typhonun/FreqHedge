@@ -167,8 +167,11 @@ def _grid_step(lower, upper, count, algo):
 def _grid_step_at_price(lower, upper, count, algo, price):
     """与 GridBotBase._grid_step_at_price 一致：等比网格按该格价格取步长。"""
     step = _grid_step(lower, upper, count, algo)
-    if step <= 0 or str(algo).lower() != "geometric" or count <= 0 or price <= 0:
+    if step <= 0 or str(algo).lower() != "geometric" or count <= 0:
         return step
+    if price <= 0:
+        # 金标准：等比且 price<=0 返回 0（与策略 pure_grid_step_at_price、前端 gridStepAtPrice 同口径）
+        return 0.0
     try:
         ratio = (upper / lower) ** (1.0 / count)
         return price * (ratio - 1.0) if ratio > 1 else 0.0
@@ -200,6 +203,9 @@ def _grid_reduce_distance(anchor, step, tp_pct) -> float:
         p = float(tp_pct)
     except (TypeError, ValueError):
         p = 0.0
+    if a <= 0:
+        # 金标准：anchor<=0 返回 0（与策略 pure_grid_reduce_distance、前端 gridReduceDistance 同口径）
+        return 0.0
     if a > 0 and p > 0:
         return a * p / 100.0
     try:

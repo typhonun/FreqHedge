@@ -8,6 +8,8 @@
 
 export function gridReduceDistance(anchor, step, tpPct) {
   const a = Number(anchor)
+  // 金标准：anchor<=0 返回 0（与后端/策略同口径），避免无持仓时退回步长污染下游判断
+  if (!(a > 0)) return 0
   const p = Number(tpPct)
   if (Number.isFinite(a) && a > 0 && Number.isFinite(p) && p > 0) {
     return (a * p) / 100
