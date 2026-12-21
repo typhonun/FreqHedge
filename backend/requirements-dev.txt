@@ -1,0 +1,2 @@
+# 测试专用依赖（不进 backend/constraints.txt 运行时锁定清单）
+pytest>=8,<9
