@@ -231,14 +231,6 @@ DCA 使用限价单逻辑，模拟盘和回测按 maker 费率估算，实盘以
 
 在 bot 级风控之外，FreqHedge 还支持**机器人间联合止盈**：把多个独立 bot 的已实现收益和浮动收益汇总为组合收益，达到金额目标后统一平仓。网格对冲组可在此基础上开启「联合止盈换币」，在统一平仓后重新扫描并同步切换多空双向的交易对。
 
-### 安全与密钥
-
-- **鉴权**：除 `/auth/*` 与 `/` 健康检查外，所有接口必须携带有效 JWT；策略回调（动态白名单扫描、方向状态、事件上报、区间预取）额外允许携带 `X-Service-Token` 请求头。
-- **交易所凭据落库加密**：`apiSecret`、`passphrase` 写入前经 Fernet 加密（`enc:v1:<密文>`，密钥来自 `FREQHEDGE_ENCRYPTION_KEY`），接口返回经脱敏处理，明文不会离开后端。
-- **配置走环境变量**：所有机密集中在环境变量 / `backend/.env`（模板见 `.env.example`），不写入源码。`FREQHEDGE_SECRET_KEY` 为必填项；`FREQHEDGE_SERVICE_TOKEN`、`FREQHEDGE_RPC_JWT_SECRET`、`FREQHEDGE_RPC_WS_TOKEN` 未设置时本地开发会随机生成，生产环境应固定，否则重启后实例配置失效。
-- **登录保护**：按 IP + 邮箱对失败登录限速。
-- **部署加固**：反代 + HTTPS、仅绑内网/VPN、端口段避让、先 dry_run 验证等见 [`docker/DEPLOY.md`](./docker/DEPLOY.md)。
-
 ## 工作方式
 
 ```text
@@ -356,83 +348,37 @@ cd ../frontend && pnpm build   # dist/ 交给宿主机 nginx 托管，并按后�
 
 无特殊需求时请优先使用 Docker。
 
-### 测试与 CI
-
-测试套件锁定共享数学口径与关键不变量，每次 push/PR 由 [`.github/workflows/ci.yml`](./.github/workflows/ci.yml) 自动运行两个 job：
-
-```bash
-# 后端 + 策略金标准测试（共享用例在 tests/golden/grid_math_cases.json）
-python -m pip install -r backend/requirements-dev.txt
-python -m pytest tests/ -q
-
-# 前端：lint（零错误门禁）、vitest 金标准对齐、生产构建
-cd frontend
-pnpm lint
-pnpm test
-pnpm build
-```
-
-- `tests/test_grid_golden_backend.py` 与 `tests/test_grid_golden_strategy.py` 用同一份金标准 JSON 校验后端 `position_grid` 与策略 `pure_*` 函数；`frontend/src/config/__tests__/gridMath.spec.js` 校验前端 `gridMath.js`，三端实现保持同步。
-- `tests/test_hedge_backtest_smoke.py` 校验 `HedgeGridBacktest` 的浅拷贝双腿信号帧与整帧深拷贝结果一致。
-- CI 后端 job 按 `backend/requirements.txt -c backend/constraints.txt` 安装并运行 `pip check` 与 pytest；前端 job 用 `pnpm install --frozen-lockfile` 安装后跑 lint、test、build。后端依赖由 `backend/requirements.txt`（直接依赖）+ `backend/constraints.txt`（传递依赖精确版本）锁定，测试专用依赖在 `backend/requirements-dev.txt`。
-
 ## 项目结构
 
 ```text
 FreqHedge/
 ├── backend/
-│   ├── app/api/                 # bot、回测、图表、持仓、风控、联合止盈、扫描、日志、交易所、认证接口
-│   ├── app/services/            # bot/配置/进程/风控/RPC 服务；backtest_* 与 position_* 已拆分
-│   │   ├── backtest_job.py      # 回测任务生命周期与进度
-│   │   ├── backtest_data.py     # 本地数据检查与下载工具
-│   │   ├── backtest_config.py   # 配置解读、预检与对冲回测计划
-│   │   ├── backtest_scanner.py  # 历史选币快照
-│   │   ├── backtest_report.py   # 报告解析与生成
-│   │   ├── position_account.py  # 账户聚合、资金/收益指标
-│   │   ├── position_profit.py   # 已平仓/归档收益汇总
-│   │   ├── position_grid.py     # 网格目标止盈与共享网格纯函数
-│   │   ├── bot_validation.py    # payload 校验与归一化
-│   │   └── bot_hedge.py         # 对冲组辅助逻辑
-│   ├── app/core/                # 策略注册表、默认值、配置管理、加密、策略同步
-│   ├── app/models/              # 用户、交易事件、收益/资金快照、归档 bot/trade/profit
-│   ├── app/scheduler/           # APScheduler 收益/资金历史任务
-│   ├── config/settings.py       # 环境变量驱动的路径与运行配置（无硬编码密钥）
-│   ├── scripts/                 # 一次性脚本（如 migrate_encrypt_secrets.py）
-│   ├── requirements.txt         # 后端直接依赖（范围约束）
-│   ├── constraints.txt          # 传递依赖精确版本锁定
-│   └── requirements-dev.txt     # 测试专用依赖（pytest）
-├── frontend/
-│   ├── src/
-│   │   ├── features/            # dashboard、策略配置、多因子/对冲选币等功能模块
-│   │   ├── views/               # 仪表盘、持仓、图表、bot 和设置页面
-│   │   ├── config/              # 前端策略注册表、默认配置、gridMath.js、vitest 金标准用例
-│   │   ├── api/                 # 后端接口封装（生产环境走相对路径）
-│   │   └── stores/              # Pinia 状态管理
-│   ├── vitest.config.js
-│   └── pnpm-workspace.yaml      # pnpm 构建脚本批准清单
+│   ├── app/api/                 # bot、回测、图表、持仓、风控、日志、交易所接口
+│   ├── app/services/            # 实例、进程、配置、回测、RPC、风控、网格扫描服务
+│   ├── app/core/                # 策略注册表、默认值、配置管理
+│   ├── app/models/              # 用户、交易事件、收益和资金快照
+│   └── config/settings.py       # 项目路径与运行配置
+├── frontend/src/
+│   ├── features/                # dashboard、策略配置、多因子/对冲选币等功能模块
+│   ├── views/                   # 仪表盘、持仓、图表、bot 和设置页面
+│   ├── config/                  # 前端策略注册表与默认配置
+│   ├── api/                     # 后端接口封装
+│   └── stores/                  # Pinia 状态管理
 ├── strategies/                  # DCA/网格策略基类、方向策略、事件记录器（唯一事实来源）
-│   ├── DcaTpBotBase.py          # DCA 机器人基础策略（含 pure_* 纯函数）
-│   ├── GridBotBase.py           # 网格机器人基础策略（含 pure_* 纯函数）
-│   ├── HedgeGridBacktest.py     # 对冲双腿回测策略
-│   ├── core/config_manager.py   # 策略侧共享数据库/KV 访问
+│   ├── DcaTpBotBase.py          # DCA 机器人基础策略
+│   ├── GridBotBase.py           # 网格机器人基础策略
 │   └── config_template.json     # Freqtrade 配置模板
 ├── patches/                     # 对上游 freqtrade 的本地修改（说明见 patches/README.md）
-├── tests/                       # pytest 测试与共享金标准用例（tests/golden/grid_math_cases.json）
-├── pytest.ini                   # pytest 配置（pythonpath=backend）
 ├── docker/
 │   ├── Dockerfile               # 多阶段镜像构建（前端 + 后端 + 打补丁的 Freqtrade）
-│   ├── nginx.conf               # 静态托管 + 按路由前缀正则反代
+│   ├── nginx.conf               # 静态托管 + /api 反代
 │   └── DEPLOY.md                # 服务器部署文档（Docker 与裸机）
-├── docker-compose.yml           # Docker 一键部署（含命名数据卷）
+├── docker-compose.yml           # Docker 一键部署（含数据卷）
 ├── install.ps1                  # Windows 本机安装脚本
 ├── install.sh                   # Linux 裸机安装脚本（install.ps1 等价移植）
 ├── freqtrade_version.txt        # 钉死的上游 freqtrade 版本
-├── freqtrade/                   # 仅保留上游依赖清单参考（见快速开始）
-├── freqtrade-src/               # 钉死版上游 checkout（安装脚本生成，不入库）
-│   └── user_data/bots/{bot_id}/ # 实例配置、日志与交易数据库（运行时生成）
-├── DATABASE_DESIGN.md           # 存储布局、表结构、JSON 列与文件存储
-├── CORE_WORKFLOWS.md            # 关键业务链路与文件/函数定位
-└── .github/workflows/ci.yml     # CI：后端（pip check + pytest）与前端（lint + test + build）
+└── freqtrade/                   # 上游 freqtrade checkout（不入库，见快速开始）
+    └── user_data/bots/{bot_id}/ # 实例配置、日志与交易数据库（运行时生成）
 ```
 
 ## 免责声明
