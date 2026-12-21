@@ -35,6 +35,10 @@ jobs:
       - name: 依赖完整性校验
         run: python -m pip check
       - name: 金标准三端对齐（后端 + 策略纯函数）
+        env:
+          # settings.py 在 import 时强校验，未设即抛错；CI 无 backend/.env，注入假值
+          # （tests/conftest.py 亦有相同 setdefault，双保险）
+          FREQHEDGE_SECRET_KEY: ci-test-only-secret-key-not-for-production
         run: python -m pytest tests/ -q
 
   frontend:
