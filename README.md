@@ -254,10 +254,41 @@ FreqHedge is built with Vue 3, FastAPI, SQLite, SQLAlchemy, APScheduler, and Fre
 
 ## Quick Start
 
-Follow these steps to run FreqHedge locally.
+FreqHedge can run locally for development or be deployed on a Linux server. **Docker is the recommended server deployment method**; bare-metal Linux is an alternative when you already manage Python environments yourself.
 
-### Prerequisites
+| Method | Best for | Entry point |
+| --- | --- | --- |
+| **Docker (recommended)** | Long-running server deployment | `docker compose up -d --build` |
+| Windows local development | Development and debugging | `install.ps1` + `pnpm dev` |
+| Linux bare metal | Existing venv / direct debugging on the host | `install.sh` |
+
+### Docker deployment (recommended)
+
+Prerequisites: Docker Engine + Docker Compose v2 on a Linux host.
+
+```bash
+git clone --depth 1 https://github.com/typhonun/FreqHedge.git
+cd FreqHedge
+
+cp .env.example backend/.env
+# Edit backend/.env: set at least FREQHEDGE_SECRET_KEY (openssl rand -hex 32)
+# For production, also fix FREQHEDGE_SERVICE_TOKEN / FREQHEDGE_RPC_JWT_SECRET / FREQHEDGE_RPC_WS_TOKEN (>=32 chars)
+
+docker compose up -d --build
+```
+
+Then open `http://<server-ip>:8080` (override with `WEB_PORT` in `.env`).
+
+- The build shallow-clones the pinned upstream Freqtrade (see `freqtrade_version.txt`), applies `patches/freqtrade-core.patch`, then installs `backend/requirements.txt -c backend/constraints.txt` before the editable Freqtrade install — the same isolation as `install.ps1`, inside the image.
+- Runtime data lives in named volumes (`backend-data`, `freqtrade-user-data`), so image rebuilds and container recreations do not lose saved bot configs or history.
+- Code updates are **not** automatic: after `git pull`, run `docker compose up -d --build` again (the frontend is rebuilt as well).
+- Only the web port is exposed; the backend (9000) and per-bot RPC ports (8100–8900) stay inside the Compose network.
+- Full notes (reverse proxy + HTTPS, binding to VPN/intranet only, port-range conflicts, dry-run first): [`docker/DEPLOY.md`](./docker/DEPLOY.md).
+
+### Windows local development
+
 Install the following software:
+
 - [Python 3.12.x](https://www.python.org/downloads/) (3.11 - 3.12 supported; check `Add Python to PATH` during install)
 - [Node.js 20 LTS](https://nodejs.org/) (18+ supported) and [pnpm 10](https://pnpm.io/installation)
 - [Git](https://git-scm.com/)
@@ -310,6 +341,21 @@ pnpm dev
 
 Open http://localhost:5173 in your browser to enter the FreqHedge console. When creating a bot, choose the DCA or grid strategy, then configure pairs, direction, capital, and strategy parameters; grid strategies can run in manual, multi-factor, or hedge mode.
 
+### Linux bare-metal deployment (alternative)
+
+No Docker required; the flow mirrors `install.ps1`:
+
+```bash
+git clone --depth 1 https://github.com/typhonun/FreqHedge.git
+cd FreqHedge
+bash install.sh        # shallow-clone pinned Freqtrade -> apply patches -> venv + deps -> backend/.env
+# Edit backend/.env: set FREQHEDGE_SECRET_KEY and an absolute FREQHEDGE_FREQTRADE_DIR (freqtrade-src)
+cd backend && ../venv/bin/python -m uvicorn app.main:app --host 0.0.0.0 --port 9000
+cd ../frontend && pnpm build   # serve dist/ via your own nginx with /api reverse proxy (see docker/nginx.conf)
+```
+
+Prefer Docker unless you specifically need host-level Python control.
+
 ## Project Structure
 
 ```text
@@ -331,6 +377,13 @@ FreqHedge/
 │   ├── GridBotBase.py           # grid bot base strategy
 │   └── config_template.json     # Freqtrade config template
 ├── patches/                     # Local patches applied to upstream freqtrade (see patches/README.md)
+├── docker/
+│   ├── Dockerfile               # Multi-stage image build (frontend + backend + patched Freqtrade)
+│   ├── nginx.conf               # Static hosting + /api reverse proxy
+│   └── DEPLOY.md                # Server deployment guide (Docker & bare metal)
+├── docker-compose.yml           # One-command Docker deployment (data volumes)
+├── install.ps1                  # Windows local-development installer
+├── install.sh                   # Linux bare-metal installer (install.ps1 equivalent)
 ├── freqtrade_version.txt        # Pinned upstream freqtrade version
 └── freqtrade/                   # Upstream freqtrade checkout (not tracked; see Quick Start)
     └── user_data/bots/{bot_id}/ # per-instance configs, logs and trade databases (runtime-generated)

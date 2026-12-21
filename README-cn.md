@@ -250,11 +250,41 @@ DCA 使用限价单逻辑，模拟盘和回测按 maker 费率估算，实盘以
 
 FreqHedge 使用 Vue 3、FastAPI、SQLite、SQLAlchemy、APScheduler 和 Freqtrade 构建。它不替换 Freqtrade 的交易执行能力，而是提供配置、编排、观测和风控层。策略类型通过统一注册表（`backend/app/core/strategy_registry.py`）定义，新增机器人类型只需注册元信息，无需改动配置生成和持仓回显的主流程。
 
-##  快速开始
+## 快速开始
 
-请按照以下步骤在本地运行 FreqHedge。
+FreqHedge 既可在本机开发运行，也可部署到 Linux 服务器。**服务器部署推荐 Docker**；已有 Python 环境管理体系时，Linux 裸机方式可作备选。
 
-### 环境准备
+| 方式 | 适用场景 | 入口 |
+| --- | --- | --- |
+| **Docker（推荐）** | 服务器长期运行 | `docker compose up -d --build` |
+| Windows 本机开发 | 开发与调试 | `install.ps1` + `pnpm dev` |
+| Linux 裸机 | 已有 venv 体系 / 需在宿主机直接调试 | `install.sh` |
+
+### Docker 部署（推荐）
+
+前置：Linux 主机已装 Docker Engine + Compose v2。
+
+```bash
+git clone --depth 1 https://github.com/typhonun/FreqHedge.git
+cd FreqHedge
+
+cp .env.example backend/.env
+# 编辑 backend/.env：至少填写 FREQHEDGE_SECRET_KEY（openssl rand -hex 32）
+# 生产环境请固定 FREQHEDGE_SERVICE_TOKEN / FREQHEDGE_RPC_JWT_SECRET / FREQHEDGE_RPC_WS_TOKEN（均 ≥32 字符）
+
+docker compose up -d --build
+```
+
+浏览器访问 `http://<服务器IP>:8080`（可在 `.env` 中用 `WEB_PORT` 覆盖）。
+
+- 构建阶段（与 `install.ps1` 同隔离）：浅克隆钉死版上游 Freqtrade（见 `freqtrade_version.txt`）→ 应用 `patches/freqtrade-core.patch` → 先装 `backend/requirements.txt -c backend/constraints.txt` 再装 editable Freqtrade。
+- 运行数据在命名卷中（`backend-data`、`freqtrade-user-data`），镜像重建/容器重建不丢已保存配置与历史。
+- 代码更新**不会自动同步**：`git pull` 后需重新 `docker compose up -d --build`（前端一并重建）。
+- 仅 web 端口对外暴露；后端 9000 与各 bot 的 RPC 端口段 8100–8900 仅在 Compose 网络内可达。
+- 完整说明（反代 + HTTPS、仅绑内网/VPN、端口段避让、先 dry_run）：[`docker/DEPLOY.md`](./docker/DEPLOY.md)。
+
+### Windows 本机开发
+
 请先安装以下软件：
 - [Python 3.12.x](https://www.python.org/downloads/)（支持 3.11 - 3.12。安装时请勾选 `Add Python to PATH`）
 - [Node.js 20 LTS](https://nodejs.org/)（支持 18+）与 [pnpm 10](https://pnpm.io/installation)
@@ -303,6 +333,21 @@ pnpm dev
 
 打开浏览器访问 http://localhost:5173，即可进入 FreqHedge 控制台。创建 bot 后选择 DCA 或网格策略，配置交易对、方向、资金和策略参数；网格策略可选择手动、多因子或对冲模式。
 
+### Linux 裸机部署（备选）
+
+无需 Docker，流程与 `install.ps1` 等价：
+
+```bash
+git clone --depth 1 https://github.com/typhonun/FreqHedge.git
+cd FreqHedge
+bash install.sh        # 浅克隆钉死版 Freqtrade → 打 patch → venv + 依赖 → 生成 backend/.env
+# 编辑 backend/.env：填写 FREQHEDGE_SECRET_KEY，并确认 FREQHEDGE_FREQTRADE_DIR 为绝对路径（指向 freqtrade-src）
+cd backend && ../venv/bin/python -m uvicorn app.main:app --host 0.0.0.0 --port 9000
+cd ../frontend && pnpm build   # dist/ 交给宿主机 nginx 托管并反代 /api（配置参考 docker/nginx.conf）
+```
+
+无特殊需求时请优先使用 Docker。
+
 ## 项目结构
 
 ```text
@@ -324,6 +369,13 @@ FreqHedge/
 │   ├── GridBotBase.py           # 网格机器人基础策略
 │   └── config_template.json     # Freqtrade 配置模板
 ├── patches/                     # 对上游 freqtrade 的本地修改（说明见 patches/README.md）
+├── docker/
+│   ├── Dockerfile               # 多阶段镜像构建（前端 + 后端 + 打补丁的 Freqtrade）
+│   ├── nginx.conf               # 静态托管 + /api 反代
+│   └── DEPLOY.md                # 服务器部署文档（Docker 与裸机）
+├── docker-compose.yml           # Docker 一键部署（含数据卷）
+├── install.ps1                  # Windows 本机安装脚本
+├── install.sh                   # Linux 裸机安装脚本（install.ps1 等价移植）
 ├── freqtrade_version.txt        # 钉死的上游 freqtrade 版本
 └── freqtrade/                   # 上游 freqtrade checkout（不入库，见快速开始）
     └── user_data/bots/{bot_id}/ # 实例配置、日志与交易数据库（运行时生成）
