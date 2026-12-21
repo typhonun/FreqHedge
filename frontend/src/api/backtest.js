@@ -1,7 +1,7 @@
 // src/api/backtest.js
 import axios from 'axios'
 
-const API = 'http://localhost:9000'
+const API = ''
 
 /** 同步回测（保留兼容，不推荐前端使用） */
 export async function runBacktest(botId, payload) {

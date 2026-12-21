@@ -3,7 +3,7 @@ import { reactive } from 'vue'
 import axios from 'axios'
 import { useModeStore } from './modeStore'
 
-const API = 'http://localhost:9000'
+const API = ''
 
 const state = reactive({
   bots: [],

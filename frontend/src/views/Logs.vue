@@ -108,7 +108,7 @@ import { ref, nextTick, computed, onMounted, onUnmounted, watch } from "vue"
 import axios from "axios"
 import { useModeStore } from '@/stores/modeStore'
 
-const API = "http://localhost:9000"
+const API = ""
 const modeStore = useModeStore()
 
 // ★ 不再写死，动态拉取

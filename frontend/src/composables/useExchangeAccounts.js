@@ -105,7 +105,7 @@ const refreshLiveBalances = async (accountId = null) => {
       && (accountId == null || account.id === accountId)
       && account.apiKey && account.apiSecret)
     .map(async (account) => {
-      const { data } = await axios.post('http://localhost:9000/exchange/wallets', {
+      const { data } = await axios.post('/exchange/wallets', {
         exchange: account.exchange,
         apiKey: account.apiKey,
         apiSecret: account.apiSecret,

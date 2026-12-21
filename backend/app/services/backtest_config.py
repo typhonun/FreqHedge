@@ -69,11 +69,17 @@ __all__ = [
 ]
 
 def _resolve_freqtrade_exe() -> str:
+    # 跨平台候选：Windows 的 venv\Scripts\freqtrade.exe 与 Linux 容器的
+    # venv/bin/freqtrade（venv 置于 FREQTRADE_DIR 或同级目录，二选一均可）。
     candidates = [
         FREQTRADE_DIR / "venv" / "Scripts" / "freqtrade.exe",
         FREQTRADE_DIR / ".venv" / "Scripts" / "freqtrade.exe",
         FREQTRADE_DIR.parent / "venv" / "Scripts" / "freqtrade.exe",
         FREQTRADE_DIR.parent / ".venv" / "Scripts" / "freqtrade.exe",
+        FREQTRADE_DIR / "venv" / "bin" / "freqtrade",
+        FREQTRADE_DIR / ".venv" / "bin" / "freqtrade",
+        FREQTRADE_DIR.parent / "venv" / "bin" / "freqtrade",
+        FREQTRADE_DIR.parent / ".venv" / "bin" / "freqtrade",
     ]
     for p in candidates:
         if p.exists():

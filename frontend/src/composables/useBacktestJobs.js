@@ -856,7 +856,7 @@ export function useBacktestJobs(deps) {
     const peerId = Number(getStrategyConfig()?.grid?.hedge_peer_id) || null
     if (getIsHedge() && peerId) ids.push(peerId)
     try {
-      const { data } = await axios.get('/combo', { baseURL: 'http://localhost:9000' })
+      const { data } = await axios.get('/combo', { baseURL: '' })
       const groups = Array.isArray(data?.groups) ? data.groups : []
       return groups.some(group => {
         if (group?.enabled === false || !(Number(group?.target_profit) > 0)) return false

@@ -5,7 +5,7 @@
 // （axios 的全局拦截器对默认实例生效），401 时清 token 跳登录。
 import axios from 'axios'
 
-export const API = 'http://localhost:9000'
+export const API = ''
 export const TOKEN_KEY = 'dcatp_token'
 
 const http = axios.create({ baseURL: API })

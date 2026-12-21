@@ -213,7 +213,7 @@ import { Plus } from '@element-plus/icons-vue'
 import { useExchangeAccounts } from '@/composables/useExchangeAccounts'
 import axios from 'axios'
 import { useModeStore } from '@/stores/modeStore'
-const API = 'http://localhost:9000'
+const API = ''
 const modeStore = useModeStore()
 const isSimulation = computed(() => modeStore.isSimulation.value)
 

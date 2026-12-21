@@ -212,7 +212,7 @@ import axios from "axios"
 import { ElMessage } from "element-plus"
 import { useRouter } from "vue-router"
 
-const API = "http://localhost:9000"
+const API = ""
 const router = useRouter()
 
 const dialogVisible = ref(false)

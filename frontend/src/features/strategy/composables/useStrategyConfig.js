@@ -2,7 +2,7 @@ import axios from "axios"
 import {ref, computed} from "vue"
 import { ElMessage } from "element-plus"
 
-const API = "http://localhost:9000"
+const API = ""
 
 const roiLevels = [
     { minutes: 1440, roi: 1.5 },

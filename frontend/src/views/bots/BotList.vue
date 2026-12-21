@@ -302,7 +302,7 @@ import { useBotStore } from '@/stores/botStore.js'
 import { useModeStore } from '@/stores/modeStore'
 import StrategySelectDialog from '@/components/common/StrategySelectDialog.vue'
 import axios from 'axios'
-const API = 'http://localhost:9000'
+const API = ''
 
 const router = useRouter()
 

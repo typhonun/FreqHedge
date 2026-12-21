@@ -85,7 +85,7 @@
 <script setup>
 import { ref, computed, watch } from 'vue'
 import axios from 'axios'
-const API = 'http://localhost:9000'
+const API = ''
 import { ElMessage, ElMessageBox } from 'element-plus'
 import { forceEnter, closeAll, getAvailablePairs } from '@/api/position'
 import { useBotStore } from '@/stores/botStore'

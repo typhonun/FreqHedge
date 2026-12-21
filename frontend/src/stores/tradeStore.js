@@ -3,7 +3,7 @@ import axios from "axios"
 import { useModeStore } from './modeStore'
 import { useExchangeAccounts } from '@/composables/useExchangeAccounts'
 
-const API = "http://localhost:9000"
+const API = ""
 let profitCurveSeq = 0
 let accountCurveSeq = 0
 const accountRequests = new Map()

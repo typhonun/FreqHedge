@@ -14,7 +14,7 @@ import { ref } from 'vue'
 import { BOT_DEFAULTS, RISK_DEFAULTS } from '@/config/botDefaults.js'
 import { logger } from '@/utils/logger'
 
-const API = 'http://localhost:9000'
+const API = ''
 
 export function parseCfg(v) {
   if (!v) return null

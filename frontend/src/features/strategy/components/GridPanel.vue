@@ -681,7 +681,7 @@ import { ElMessage } from 'element-plus'
 import { InfoFilled, WarningFilled, ArrowDown } from '@element-plus/icons-vue'
 import { gridReduceDistance } from '@/config/gridMath.js'
 
-const API = 'http://localhost:9000'
+const API = ''
 const FEE_RATE = 0.001 // 双边预计手续费 0.1% (Taker)
 
 const props = defineProps({

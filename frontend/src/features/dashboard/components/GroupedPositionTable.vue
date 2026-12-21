@@ -69,7 +69,7 @@ import axios from 'axios'                                        // ★ 加 axio
 import PositionTableCommon from './PositionTableCommon.vue'
 import { useGroupExpansion } from '@/composables/useGroupExpansion'
 
-const API = 'http://localhost:9000'
+const API = ''
 
 const props = defineProps({
   positions: { type: [Array, Object], default: () => [] },

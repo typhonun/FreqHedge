@@ -1,7 +1,7 @@
 import axios from "axios"
 import { ref } from "vue"
 
-const API = "http://localhost:9000"
+const API = ""
 
 // ★ 后端 API max_usage 是百分数（90），前端内部统一用小数（0.9）
 const _apiToLocal = (v) => {

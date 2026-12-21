@@ -186,7 +186,7 @@ import BacktestCard from '@/features/backtest/components/BacktestCard.vue'
 /* ══════════════════════════════════════════════════════════════════
  * 2. 常量 / 路由 / Store
  * ══════════════════════════════════════════════════════════════════ */
-const API = 'http://localhost:9000'
+const API = ''
 
 // ★ 加载完成标志必须最先声明：后续 watch 回调与 9.5/15 装配注入在 setup 期
 //   会立即读取 loaded（经 useBotSaveFlow({ loaded })），声明靠后会命中 TDZ。

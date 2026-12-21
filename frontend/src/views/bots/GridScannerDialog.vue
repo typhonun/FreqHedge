@@ -142,7 +142,7 @@ import { ref, watch, computed } from 'vue'
 import axios from 'axios'
 import { ElMessage } from 'element-plus'
 
-const API = 'http://localhost:9000/api/scanner'
+const API = '/api/scanner'
 const FILTER_STORAGE_KEY = 'grid_scanner_filters_v1'
 
 const defaultFilters = () => ({

@@ -106,7 +106,7 @@ import PositionTableCommon from '@features/dashboard/components/PositionTableCom
 import { useBotStore } from '@/stores/botStore.js'
 import { useModeStore } from '@/stores/modeStore'
 
-const API = "http://localhost:9000"
+const API = ""
 const route = useRoute()
 
 const botStore = useBotStore()
