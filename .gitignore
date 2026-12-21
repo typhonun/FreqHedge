@@ -63,7 +63,7 @@ backend/.env
 backend/config/combo_profit.json
 backend/config/risk_config.json
 
-# 本地笔记（正式文档 数据库设计.md / 核心业务流程.md 入库）
+# 本地笔记（正式文档 DATABASE_DESIGN.md / CORE_WORKFLOWS.md 入库）
 启动.txt
 回测.txt
 工作.txt

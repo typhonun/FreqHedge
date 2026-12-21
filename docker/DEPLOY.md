@@ -36,7 +36,7 @@ cd FreqHedge
 bash install.sh        # 浅克隆 freqtrade → 打 patch → venv + 依赖 → 生成 backend/.env
 # 编辑 backend/.env 并确认 FREQHEDGE_FREQTRADE_DIR 为绝对路径（指向 freqtrade-src）
 cd backend && ../venv/bin/python -m uvicorn app.main:app --host 0.0.0.0 --port 9000 &
-cd ../frontend && pnpm build   # 产物 dist/ 交给宿主机 nginx 托管并反代 /api
+cd ../frontend && pnpm build   # 产物 dist/ 交给宿主机 nginx 托管，并按后端路由前缀反代（配置参考 docker/nginx.conf）
 ```
 
 - `install.sh` 与 `install.ps1` 逻辑一致：补丁先规范化为 LF、已应用自动跳过、依赖顺序为“constraints 锁定后再 editable freqtrade”、`.env` 已存在不覆盖（`--force-env` 强制）。路径全部由环境变量驱动（`FREQHEDGE_FREQTRADE_DIR` 等），不依赖盘符/PowerShell。

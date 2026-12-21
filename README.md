@@ -4,7 +4,7 @@
 
 Manage multiple trading bots from a single web UI: configure dynamic grid (manual single-pair / multi-factor multi-pair / long-short hedge) or DCA strategies, run backtests and download reports, monitor positions, track trade events, and enforce unified risk control with cross-bot take-profit.
 
-[Overview](#what-is-freqhedge) · [Preview](#-features) · [Core Capabilities](#core-capabilities) · [Get Started](#quick-start)
+[Overview](#what-is-freqhedge) · [Preview](#-features) · [Core Capabilities](#core-capabilities) · [Get Started](#quick-start) · [Database Design](./DATABASE_DESIGN.md) · [Core Workflows](./CORE_WORKFLOWS.md)
 
 </div>
 
@@ -231,6 +231,14 @@ Risk control computes "round returns" per bot, including both realized and float
 
 Beyond per-bot risk control, FreqHedge also supports **cross-bot joint take-profit**: realized and floating PnL of multiple independent bots are aggregated into a portfolio return, and all positions are closed uniformly once a target amount is reached. A grid hedge group can additionally enable "joint take-profit switching" to rescan and switch both legs to a new pair in sync after the joint close.
 
+### Security & secrets
+
+- **Authentication**: every API route except `/auth/*` and the `/` health check requires a valid JWT; strategy callbacks (dynamic whitelist scan, direction status, event reporting, range prefetch) are additionally allowed via the `X-Service-Token` header.
+- **Exchange credentials at rest**: `apiSecret` and `passphrase` are encrypted with Fernet before being stored (`enc:v1:<ciphertext>`, key from `FREQHEDGE_ENCRYPTION_KEY`) and are masked in API responses — plaintext never leaves the backend.
+- **Environment-driven configuration**: all secrets live in environment variables / `backend/.env` (see `.env.example`), never in source. `FREQHEDGE_SECRET_KEY` is mandatory; `FREQHEDGE_SERVICE_TOKEN`, `FREQHEDGE_RPC_JWT_SECRET`, and `FREQHEDGE_RPC_WS_TOKEN` fall back to random values for local dev but should be fixed in production so instance configs remain valid across restarts.
+- **Login protection**: failed logins are rate-limited per IP + email.
+- **Deployment hardening**: see [`docker/DEPLOY.md`](./docker/DEPLOY.md) for reverse proxy + HTTPS, bind-to-intranet/VPN-only guidance, port range avoidance, and running `dry_run` before connecting a live account.
+
 ## How it works
 
 ```text
@@ -316,7 +324,7 @@ notepad backend\.env
 > - A full `git clone` of this repo is ~170 MiB because its git history still contains the pre-de-vendoring snapshots; `--depth 1` above avoids downloading that history. A full freqtrade clone is ~800 MiB; the script uses `--depth 1 --branch 2026.5.1` to fetch only the pinned version.
 > - Manual equivalent without the script: `git clone --depth 1 --branch 2026.5.1 https://github.com/freqtrade/freqtrade.git freqtrade-src` → inside the checkout `git apply patches\freqtrade-core.patch` → `py -3.12 -m venv venv` and activate → `pip install -r backend\requirements.txt -c backend\constraints.txt && pip install -e .\freqtrade-src` → copy `.env.example` to `backend/.env` and fill the two values above → `cd frontend; pnpm install`.
 
-> Strategies live in `strategies/` at the repo root (single source of truth). The backend copies them into `freqtrade/user_data/strategies/` on startup and before generating configs / launching bots — no manual linking step needed. If you fork and modify strategies, edit files under `strategies/` only.
+> Strategies live in `strategies/` at the repo root (single source of truth). The backend copies them into `<FREQTRADE_DIR>/user_data/strategies/` on startup, before generating configs, and before launching bots — no manual linking step needed. If you fork and modify strategies, edit files under `strategies/` only. The same pure grid/ROI math is shared with backend `position_grid` and frontend `gridMath.js` and pinned by `tests/golden/grid_math_cases.json`.
 
 ### Start the services
 
@@ -351,42 +359,88 @@ cd FreqHedge
 bash install.sh        # shallow-clone pinned Freqtrade -> apply patches -> venv + deps -> backend/.env
 # Edit backend/.env: set FREQHEDGE_SECRET_KEY and an absolute FREQHEDGE_FREQTRADE_DIR (freqtrade-src)
 cd backend && ../venv/bin/python -m uvicorn app.main:app --host 0.0.0.0 --port 9000
-cd ../frontend && pnpm build   # serve dist/ via your own nginx with /api reverse proxy (see docker/nginx.conf)
+cd ../frontend && pnpm build   # serve dist/ via your own nginx and reverse-proxy the backend route prefixes (see docker/nginx.conf)
 ```
 
 Prefer Docker unless you specifically need host-level Python control.
+
+### Testing & CI
+
+The test suite pins shared math and key invariants; both jobs run on every push/PR via [`.github/workflows/ci.yml`](./.github/workflows/ci.yml):
+
+```bash
+# Backend + strategy golden tests (shared cases in tests/golden/grid_math_cases.json)
+python -m pip install -r backend/requirements-dev.txt
+python -m pytest tests/ -q
+
+# Frontend: lint (zero-error gate), vitest golden alignment, production build
+cd frontend
+pnpm lint
+pnpm test
+pnpm build
+```
+
+- `tests/test_grid_golden_backend.py` and `tests/test_grid_golden_strategy.py` validate backend `position_grid` helpers and strategy `pure_*` functions against the shared golden JSON; `frontend/src/config/__tests__/gridMath.spec.js` validates the frontend `gridMath.js` triple against the same file, keeping the three implementations in lockstep.
+- `tests/test_hedge_backtest_smoke.py` checks that the shallow-copy dual-leg signal frames used by `HedgeGridBacktest` produce identical results to full deep copies.
+- CI backend job runs `pip check` against `backend/requirements.txt -c backend/constraints.txt` and then pytest; frontend job installs with `pnpm install --frozen-lockfile`, then runs lint, test, and build. Backend dependencies are pinned by `backend/requirements.txt` (direct deps) + `backend/constraints.txt` (exact transitive versions); test-only deps live in `backend/requirements-dev.txt`.
 
 ## Project Structure
 
 ```text
 FreqHedge/
 ├── backend/
-│   ├── app/api/                 # bot, backtest, chart, position, risk, log, exchange endpoints
-│   ├── app/services/            # instance, process, config, backtest, RPC, risk, grid scanner services
-│   ├── app/core/                # strategy registry, defaults, config management
-│   ├── app/models/              # users, trade events, profit and balance snapshots
-│   └── config/settings.py       # project paths and runtime config
-├── frontend/src/
-│   ├── features/                # dashboard, strategy config, multi-factor/hedge scanner and other feature modules
-│   ├── views/                   # dashboard, positions, charts, bot and settings pages
-│   ├── config/                  # frontend strategy registry and default configs
-│   ├── api/                     # backend API wrappers
-│   └── stores/                  # Pinia state management
+│   ├── app/api/                 # bot, backtest, chart, position, risk, combo, scanner, log, exchange, auth endpoints
+│   ├── app/services/            # bot/config/process/risk/RPC services; backtest_* split; position_* split
+│   │   ├── backtest_job.py      # backtest job lifecycle and progress
+│   │   ├── backtest_data.py     # local data checks and download helpers
+│   │   ├── backtest_config.py   # config interpretation, preflight, hedge plan
+│   │   ├── backtest_scanner.py  # historical scanner snapshots
+│   │   ├── backtest_report.py   # report parsing and generation
+│   │   ├── position_account.py  # account aggregation, equity/profit metrics
+│   │   ├── position_profit.py   # closed/archived profit summaries
+│   │   ├── position_grid.py     # grid TP ROI and shared grid math helpers
+│   │   ├── bot_validation.py    # payload validation and normalization
+│   │   └── bot_hedge.py         # hedge group helpers
+│   ├── app/core/                # strategy registry, defaults, config management, crypto, strategy sync
+│   ├── app/models/              # users, trade events, profit/equity snapshots, archived bot/trade/profit
+│   ├── app/scheduler/           # APScheduler equity/profit history jobs
+│   ├── config/settings.py       # env-driven paths and runtime config (no hardcoded secrets)
+│   ├── scripts/                 # one-off scripts (e.g. migrate_encrypt_secrets.py)
+│   ├── requirements.txt         # direct backend dependencies (ranges)
+│   ├── constraints.txt          # exact transitive dependency versions
+│   └── requirements-dev.txt     # test-only dependencies (pytest)
+├── frontend/
+│   ├── src/
+│   │   ├── features/            # dashboard, strategy config, multi-factor/hedge scanner and other feature modules
+│   │   ├── views/               # dashboard, positions, charts, bot and settings pages
+│   │   ├── config/              # frontend strategy registry, defaults, gridMath.js, golden vitest specs
+│   │   ├── api/                 # backend API wrappers (relative paths in production)
+│   │   └── stores/              # Pinia state management
+│   ├── vitest.config.js
+│   └── pnpm-workspace.yaml      # pnpm build-script approvals
 ├── strategies/                  # DCA/grid strategy bases, direction strategies, event recorder (source of truth)
-│   ├── DcaTpBotBase.py          # DCA bot base strategy
-│   ├── GridBotBase.py           # grid bot base strategy
+│   ├── DcaTpBotBase.py          # DCA bot base strategy (+ pure_* math helpers)
+│   ├── GridBotBase.py           # grid bot base strategy (+ pure_* math helpers)
+│   ├── HedgeGridBacktest.py     # dual-leg hedge backtest strategy
+│   ├── core/config_manager.py   # shared strategy DB/KV access
 │   └── config_template.json     # Freqtrade config template
 ├── patches/                     # Local patches applied to upstream freqtrade (see patches/README.md)
+├── tests/                       # pytest suite + shared golden cases (tests/golden/grid_math_cases.json)
+├── pytest.ini                   # pytest config (pythonpath=backend)
 ├── docker/
 │   ├── Dockerfile               # Multi-stage image build (frontend + backend + patched Freqtrade)
-│   ├── nginx.conf               # Static hosting + /api reverse proxy
+│   ├── nginx.conf               # Static hosting + API reverse proxy (route-prefix regex)
 │   └── DEPLOY.md                # Server deployment guide (Docker & bare metal)
-├── docker-compose.yml           # One-command Docker deployment (data volumes)
+├── docker-compose.yml           # One-command Docker deployment (named data volumes)
 ├── install.ps1                  # Windows local-development installer
 ├── install.sh                   # Linux bare-metal installer (install.ps1 equivalent)
 ├── freqtrade_version.txt        # Pinned upstream freqtrade version
-└── freqtrade/                   # Upstream freqtrade checkout (not tracked; see Quick Start)
-    └── user_data/bots/{bot_id}/ # per-instance configs, logs and trade databases (runtime-generated)
+├── freqtrade/                   # tracked upstream requirements reference only (see Quick Start)
+├── freqtrade-src/               # pinned upstream checkout (created by installers, not tracked)
+│   └── user_data/bots/{bot_id}/ # per-instance configs, logs and trade databases (runtime-generated)
+├── DATABASE_DESIGN.md           # Storage layout, tables, JSON columns and file stores
+├── CORE_WORKFLOWS.md            # End-to-end flows with file/function pointers
+└── .github/workflows/ci.yml     # CI: backend (pip check + pytest) and frontend (lint + test + build)
 ```
 
 ## Disclaimer
