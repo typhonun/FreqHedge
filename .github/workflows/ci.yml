@@ -1,0 +1,65 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+concurrency:
+  group: ci-${{ github.ref }}
+  cancel-in-progress: true
+
+permissions:
+  contents: read
+
+jobs:
+  backend:
+    name: backend (pytest 金标准)
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+          cache: pip
+          cache-dependency-path: |
+            backend/requirements.txt
+            backend/constraints.txt
+            backend/requirements-dev.txt
+      - name: 安装后端依赖（requirements + constraints 锁定 + 测试依赖）
+        run: |
+          python -m pip install --upgrade pip
+          python -m pip install -r backend/requirements.txt -c backend/constraints.txt
+          python -m pip install -r backend/requirements-dev.txt
+      - name: 依赖完整性校验
+        run: python -m pip check
+      - name: 金标准三端对齐（后端 + 策略纯函数）
+        run: python -m pytest tests/ -q
+
+  frontend:
+    name: frontend (lint + test + build)
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v4
+      - uses: pnpm/action-setup@v4
+        with:
+          version: 10
+      - uses: actions/setup-node@v4
+        with:
+          node-version: "20"
+          cache: pnpm
+          cache-dependency-path: frontend/pnpm-lock.yaml
+      - name: 安装依赖（冻结锁文件）
+        working-directory: frontend
+        run: pnpm install --frozen-lockfile
+      - name: Lint（零错误门禁；warning 单独跟踪，不阻断）
+        working-directory: frontend
+        run: pnpm lint
+      - name: 金标准对齐（前端 gridMath.js）
+        working-directory: frontend
+        run: pnpm test
+      - name: 构建
+        working-directory: frontend
+        run: pnpm build
