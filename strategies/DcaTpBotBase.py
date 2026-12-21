@@ -11,12 +11,24 @@ import numpy as np
 USER_DATA_DIR = Path(__file__).resolve().parents[1]
 if str(USER_DATA_DIR) not in sys.path:
     sys.path.insert(0, str(USER_DATA_DIR))
-# 策略文件在 user_data/strategies/ 下运行时，core 子包位于同级 strategies/core/，
-# 仅 user_data 在 path 里时 `from core...` 找不到包（容器部署曾实测）。
-# 同时把 strategies 目录本身放进 path，两种布局（仓库根 strategies/ 与 user_data/strategies/）都成立。
+# `from core...` 的可导入前提：core 子包所在目录在 sys.path 里。
+# 策略文件位置有两种布局：
+#  1) 仓库根 strategies/（后端进程内/本地开发）：core/ 是同级子目录 → strategies 目录即包根；
+#  2) freqtrade user_data/strategies/（容器子进程）：已同步时同上；若同步只拷了顶层文件，
+#     core/ 缺失（实测）→ 向上找含 core/config_manager.py 的祖先目录（/app、仓库根等）再兜底插。
+# 两种都尝试：先插 strategies 目录，再插每个祖先中首个命中 core 包的目录。
 _STRATEGIES_DIR = Path(__file__).resolve().parent
 if str(_STRATEGIES_DIR) not in sys.path:
     sys.path.insert(0, str(_STRATEGIES_DIR))
+if (_STRATEGIES_DIR / "core" / "config_manager.py").exists():
+    pass  # 布局 1/2 主路径已命中，无需再找
+else:
+    for _anc in _STRATEGIES_DIR.parents:
+        if (_anc / "core" / "config_manager.py").exists() or (_anc / "strategies" / "core" / "config_manager.py").exists():
+            for _cand in (_anc, _anc / "strategies"):
+                if str(_cand) not in sys.path:
+                    sys.path.insert(0, str(_cand))
+            break
 
 from freqtrade.strategy.interface import IStrategy
 from freqtrade.strategy import merge_informative_pair

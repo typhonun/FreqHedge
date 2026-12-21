@@ -72,9 +72,14 @@ RUN python -m venv /opt/venv \
 # 前端静态产物不进后端镜像（由 web 服务的 frontend target 独立托管），此处不复制
 
 # 运行数据目录（volume 挂载点，首次启动由后端自动建库/同步策略）
+# 构建时即把全量策略（含 core/ 子包）预置进 user_data/strategies：
+# named volume 首次挂载为空卷时 Docker 会自动以镜像内容填充，杜绝 core 包缺失导致的
+# ModuleNotFoundError("No module named 'core'")（实测：仅顶层文件同步时基类秒退）。
+COPY strategies/ /opt/freqtrade-src/user_data/strategies/
 RUN mkdir -p /app/backend/data /opt/freqtrade-src/user_data/bots \
              /opt/freqtrade-src/user_data/data /opt/freqtrade-src/user_data/backtest_results \
-             /opt/freqtrade-src/user_data/strategies /opt/freqtrade-src/user_data/logs
+             /opt/freqtrade-src/user_data/logs \
+    && rm -f /opt/freqtrade-src/user_data/strategies/config_template.json
 
 EXPOSE 9000
 
