@@ -1,4 +1,7 @@
 # backend/app/services/process_service.py
+import os
+import re
+import signal
 import subprocess
 import sys
 import time
@@ -8,6 +11,14 @@ import importlib.util
 from config.settings import FREQTRADE_DIR, SERVICE_TOKEN
 from app.services.freqtrade_client import FreqtradeClient
 from pathlib import Path
+
+# 子进程组创建方式跨平台：Windows 用 CREATE_NEW_PROCESS_GROUP，
+# POSIX（Linux/Docker）用 start_new_session（等价新会话/新进程组）
+_NEW_GROUP_KWARGS = (
+    {"creationflags": subprocess.CREATE_NEW_PROCESS_GROUP}
+    if os.name == "nt"
+    else {"start_new_session": True}
+)
 
 
 class ProcessService:
@@ -101,7 +112,7 @@ class ProcessService:
                 ],
                 cwd=str(base_dir),
                 env=_env,
-                creationflags=subprocess.CREATE_NEW_PROCESS_GROUP,
+                **_NEW_GROUP_KWARGS,
             )
             print(f"[ProcessService] started bot={bot_id} side={side} strategy={strategy} pid={proc.pid}")
             started.append((side, proc.pid))
@@ -175,7 +186,7 @@ class ProcessService:
             ],
             cwd=str(base_dir),
             env=_env,
-            creationflags=subprocess.CREATE_NEW_PROCESS_GROUP,
+            **_NEW_GROUP_KWARGS,
         )
         print(f"[ProcessService] restarted bot={bot_id} side={side} strategy={strategy}")
 
@@ -239,49 +250,69 @@ class ProcessService:
             print(name, "PROCESS IS NONE")
             return False
         print("PID:", process.pid)
-        result = subprocess.run(
-            ["taskkill", "/F", "/T", "/PID", str(process.pid)],
-            capture_output=True, text=True
-        )
-        print("return code:", result.returncode)
-        print("stdout:", result.stdout)
-        print("stderr:", result.stderr)
-        return result.returncode == 0
+        return ProcessService.terminate_pid(process.pid, name)
 
     @staticmethod
     def terminate_pid(pid, name):
         print(f"正在终止 {name} PID={pid}")
-        result = subprocess.run(
-            ["taskkill", "/F", "/T", "/PID", str(pid)],
-            capture_output=True, text=True
-        )
-        print(result.stdout)
-        print(result.stderr)
-        return result.returncode == 0
+        try:
+            if os.name == "nt":
+                result = subprocess.run(
+                    ["taskkill", "/F", "/T", "/PID", str(pid)],
+                    capture_output=True, text=True
+                )
+                print(result.stdout)
+                print(result.stderr)
+                return result.returncode == 0
+            # POSIX：先杀整个进程组（子进程由 start_new_session 起在同组），失败回退单 PID
+            try:
+                os.killpg(os.getpgid(pid), signal.SIGTERM)
+            except (ProcessLookupError, PermissionError):
+                os.kill(pid, signal.SIGTERM)
+            return True
+        except Exception as e:
+            print(f"terminate {name} PID={pid} 失败: {e}")
+            return False
 
     @staticmethod
     def get_port_pids(port):
-        result = subprocess.run(
-            ["cmd", "/c", f"netstat -ano | findstr LISTENING | findstr :{port}"],
-            capture_output=True, text=True
-        )
+        # 跨平台查占用端口的 PID：Windows netstat，POSIX ss（无 ss 时回退 lsof）
+        if os.name == "nt":
+            result = subprocess.run(
+                ["cmd", "/c", f"netstat -ano | findstr LISTENING | findstr :{port}"],
+                capture_output=True, text=True
+            )
+            pids = []
+            for line in result.stdout.splitlines():
+                parts = line.split()
+                if len(parts) >= 5:
+                    pid = parts[-1]
+                    if pid.isdigit() and pid != "0":
+                        if pid not in pids:
+                            pids.append(pid)
+            return pids
+        out = ""
+        if shutil.which("ss"):
+            r = subprocess.run(
+                ["ss", "-tlnp", f"sport = :{port}"],
+                capture_output=True, text=True
+            )
+            out = r.stdout or ""
+        elif shutil.which("lsof"):
+            r = subprocess.run(
+                ["lsof", "-ti", f"tcp:{port}", "-sTCP:LISTEN"],
+                capture_output=True, text=True
+            )
+            out = r.stdout or ""
         pids = []
-        for line in result.stdout.splitlines():
-            parts = line.split()
-            if len(parts) >= 5:
-                pid = parts[-1]
-                if pid.isdigit() and pid != "0":
-                    if pid not in pids:
-                        pids.append(pid)
+        for pid in re.findall(r"pid=(\d+)", out) or re.findall(r"^\s*(\d+)\s*$", out, re.M):
+            if pid != "0" and pid not in pids:
+                pids.append(pid)
         return pids
 
     @staticmethod
     def check_port(port):
-        result = subprocess.run(
-            ["cmd", "/c", f"netstat -ano | findstr LISTENING | findstr :{port}"],
-            capture_output=True, text=True
-        )
-        return bool(result.stdout.strip())
+        return bool(ProcessService.get_port_pids(port))
 
     @staticmethod
     def get_freqtrade_url(bot_id: int, side: str) -> str:
