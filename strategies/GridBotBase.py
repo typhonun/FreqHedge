@@ -17,6 +17,12 @@ from pandas import DataFrame
 USER_DATA_DIR = Path(__file__).resolve().parents[1]
 if str(USER_DATA_DIR) not in sys.path:
     sys.path.insert(0, str(USER_DATA_DIR))
+# 策略文件在 user_data/strategies/ 下运行时，core 子包位于同级 strategies/core/，
+# 仅 user_data 在 path 里时 `from core...` 找不到包（容器部署曾实测）。
+# 同时把 strategies 目录本身放进 path，两种布局（仓库根 strategies/ 与 user_data/strategies/）都成立。
+_STRATEGIES_DIR = Path(__file__).resolve().parent
+if str(_STRATEGIES_DIR) not in sys.path:
+    sys.path.insert(0, str(_STRATEGIES_DIR))
 
 from freqtrade.persistence import Trade
 from freqtrade.strategy import merge_informative_pair

@@ -6,11 +6,27 @@ from pathlib import Path
 
 logger = logging.getLogger(__name__)
 
-# ★ 计算 dcatp.db 的绝对路径（freqtrade 子进程也能用）
-# 文件位置：freqtrade/user_data/core/config_manager.py
-# parents[0]=core, parents[1]=user_data, parents[2]=freqtrade, parents[3]=DcaTp
-BASE_DIR = Path(__file__).resolve().parents[3]
-DB_FILE = BASE_DIR / "backend" / "data" / "strategy.db"
+# ★ 计算 strategy.db 的绝对路径（freqtrade 子进程也能用）
+# 本机 layout：仓库根/strategies/core/config_manager.py → parents[3] 为仓库根，DB 在 backend/data/。
+# 容器 layout：/opt/freqtrade-src/user_data/strategies/core/config_manager.py → parents[3] 为 /，
+# 原推导会把 DB 算到 /backend/data/ 而连错库。改为向上找 backend/data 标记目录，
+# 找不到时优先读环境变量 FREQHEDGE_DATA_DIR（Docker/后端已有该变量），最后回退原推导。
+import os as _os
+
+
+def _resolve_db_file() -> Path:
+    env_data = _os.environ.get("FREQHEDGE_DATA_DIR")
+    if env_data:
+        return Path(env_data) / "strategy.db"
+    here = Path(__file__).resolve()
+    for parent in here.parents:
+        cand = parent / "backend" / "data"
+        if cand.is_dir():
+            return cand / "strategy.db"
+    return here.parents[3] / "backend" / "data" / "strategy.db"
+
+
+DB_FILE = _resolve_db_file()
 
 
 def _get_conn():
