@@ -1,0 +1,53 @@
+# FreqHedge 一键部署（Docker）
+# 用法：
+#   cp .env.example backend/.env   # 填至少 FREQHEDGE_SECRET_KEY；Everything else 默认即可
+#   docker compose up -d --build
+# 数据持久化：backend-data（backend/data）与 freqtrade-user-data（user_data）为命名卷，
+# 镜像重建/容器重建不丢已保存配置与历史数据；bot 实例进程在容器内由后端拉起。
+
+services:
+  backend:
+    build:
+      context: .
+      dockerfile: docker/Dockerfile
+    image: freqhedge-backend:latest
+    container_name: freqhedge-backend
+    restart: unless-stopped
+    # 仅供同 compose 网络内的 web 访问，不直接对外暴露（对外只开 web 的 8080）
+    expose:
+      - "9000"
+    env_file:
+      - backend/.env
+    environment:
+      # 容器内固定路径（覆盖 .env 中可能的 Windows 绝对路径）
+      FREQHEDGE_FREQTRADE_DIR: /opt/freqtrade-src
+      FREQHEDGE_DATA_DIR: /app/backend/data
+      FREQHEDGE_STRATEGIES_DIR: /app/strategies
+      # 前端经 nginx 同源访问，CORS 实际不触发；保留域名收紧需在 .env 中改
+      FREQHEDGE_CORS_ORIGINS: ${FREQHEDGE_CORS_ORIGINS:-http://localhost:8080}
+      FREQHEDGE_FRONTEND_URL: ${FREQHEDGE_FRONTEND_URL:-http://localhost:8080}
+      FREQHEDGE_API_BASE_URL: http://backend:9000
+    volumes:
+      - backend-data:/app/backend/data
+      - freqtrade-user-data:/opt/freqtrade-src/user_data
+    # bot 实例 freqtrade 进程在容器内监听 8100-8900 段（config 生成时按 bot_id 分配），
+    # 仅容器网络内可达，经后端 RPC 代理访问，不对外映射。
+
+  web:
+    # 前端镜像由 Dockerfile 的 frontend target 产出（内含 nginx.conf 与静态产物）
+    build:
+      context: .
+      dockerfile: docker/Dockerfile
+      target: frontend
+    image: freqhedge-web:latest
+    container_name: freqhedge-web
+    restart: unless-stopped
+    depends_on:
+      - backend
+    ports:
+      # 对外入口（可经 .env 的 WEB_PORT 改；生产建议在宿主机再套反代 + HTTPS，见部署文档）
+      - "${WEB_PORT:-8080}:80"
+
+volumes:
+  backend-data:
+  freqtrade-user-data:
