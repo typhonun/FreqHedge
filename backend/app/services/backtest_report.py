@@ -72,6 +72,8 @@ __all__ = [
     "_report_trade_duration",
     "_report_timestamp_ms",
     "_report_bool_text",
+    "_build_strategy_config_summary",
+    "_format_strategy_config_lines",
     "_raw_group_row",
     "_report_profit_factor",
     "_parsed_pair_row",
@@ -2128,6 +2130,530 @@ def _append_trade_details(lines: list[str], trades: list) -> None:
             lines.append("订单明细: 无")
 
 
+_CFG_MISSING = object()
+_GRID_KEY_HINTS = {
+    "grid_count", "max_open_grids", "spacing_algo", "grid_mode",
+    "tp_per_grid_pct", "start_mode", "smart_range_mode", "lower_price",
+    "upper_price", "dynamic_step_enable", "add_size_decay_enable",
+    "add_cooldown_minutes", "pair_margin_limit_enable",
+    "total_margin_limit_enable", "elastic_slots", "pair_tp_enabled",
+    "time_stop", "stop_below_lower", "stop_above_upper",
+    "restart_after_all_tp", "adaptive_range_enable", "trailing_up",
+    "trailing_down", "dynamic_amount_enable", "trend_filter",
+    "scanner_volume_top_n", "scanner_mcap_top_n", "scanner_target_long",
+    "scanner_target_short", "scanner_accumulate", "dynamic_whitelist",
+    "hedge_joint_switch",
+}
+
+
+def _cfg_get(mapping, path: str, default=_CFG_MISSING):
+    cur = mapping
+    for key in path.split("."):
+        if not isinstance(cur, dict) or key not in cur:
+            return default
+        cur = cur[key]
+    return cur
+
+
+def _cfg_bool_text(value) -> str:
+    if value is _CFG_MISSING or value is None:
+        return "-"
+    if isinstance(value, str):
+        low = value.strip().lower()
+        if low in ("1", "true", "yes", "on"):
+            return "开"
+        if low in ("0", "false", "no", "off", ""):
+            return "关"
+    return "开" if bool(value) else "关"
+
+
+def _cfg_num(value, digits: int = 4) -> str:
+    if value is _CFG_MISSING or value is None or value == "":
+        return "-"
+    if isinstance(value, bool):
+        return "开" if value else "关"
+    try:
+        number = float(value)
+    except (TypeError, ValueError):
+        return str(value)
+    if not math.isfinite(number):
+        return str(value)
+    if abs(number - round(number)) < 1e-9:
+        return str(int(round(number)))
+    return f"{number:.{digits}f}".rstrip("0").rstrip(".") or "0"
+
+
+def _cfg_value(value) -> str:
+    if value is _CFG_MISSING or value is None or value == "":
+        return "-"
+    if isinstance(value, bool):
+        return "开" if value else "关"
+    if isinstance(value, (int, float)):
+        return _cfg_num(value)
+    if isinstance(value, (list, tuple)):
+        items = [_cfg_value(item) for item in value]
+        return ", ".join(item for item in items if item != "-") or "-"
+    if isinstance(value, dict):
+        return json.dumps(value, ensure_ascii=False, sort_keys=True, default=str)
+    return str(value)
+
+
+def _cfg_pct(value) -> str:
+    if value is _CFG_MISSING or value is None or value == "":
+        return "-"
+    return f"{_cfg_num(value)}%"
+
+
+def _cfg_switch_with_value(grid, enable_key: str, value_key: str, suffix: str = "") -> str:
+    enabled = _cfg_get(grid, enable_key)
+    if enabled is _CFG_MISSING:
+        return "-"
+    text = _cfg_bool_text(enabled)
+    if bool(enabled):
+        value = _cfg_get(grid, value_key)
+        if value is not _CFG_MISSING and value is not None and value != "":
+            text += f" ({_cfg_num(value)}{suffix})"
+    return text
+
+
+def _cfg_extract_grid(value) -> dict:
+    if not isinstance(value, dict):
+        return {}
+    if isinstance(value.get("grid"), dict):
+        return value["grid"]
+    inner = value.get("config")
+    if isinstance(inner, dict) and isinstance(inner.get("grid"), dict):
+        return inner["grid"]
+    grid_config = value.get("gridConfig")
+    if isinstance(grid_config, dict):
+        if isinstance(grid_config.get("grid"), dict):
+            return grid_config["grid"]
+        return grid_config
+    return value
+
+
+def _cfg_extract_params(config: dict, side: str | None = None) -> dict:
+    custom = (config or {}).get("custom_params") if isinstance(config, dict) else {}
+    if not isinstance(custom, dict):
+        return {}
+    if isinstance(custom.get("config"), dict):
+        return custom["config"]
+    if side and isinstance(custom.get(side), dict):
+        return custom[side]
+    for key in ("longConfig", "shortConfig", "gridConfig", "grid"):
+        if isinstance(custom.get(key), dict):
+            return custom[key]
+    return {}
+
+
+def _cfg_effective_params_by_side(config: dict, mode: str, side: str | None = None) -> dict:
+    custom = (config or {}).get("custom_params") if isinstance(config, dict) else {}
+    if not isinstance(custom, dict):
+        custom = {}
+    if mode == "hedge":
+        result = {}
+        for leg in custom.get("hedge_legs") or []:
+            if not isinstance(leg, dict):
+                continue
+            leg_side = str(leg.get("side") or "").lower()
+            leg_custom = leg.get("custom_params") if isinstance(leg.get("custom_params"), dict) else {}
+            params = {}
+            if isinstance(leg_custom.get("config"), dict):
+                params = leg_custom["config"]
+            else:
+                for key in ("gridConfig", "grid", "longConfig", "shortConfig"):
+                    if isinstance(leg_custom.get(key), dict):
+                        params = leg_custom[key]
+                        break
+            result[leg_side] = params
+        return result
+    return {"__single__": _cfg_extract_params(config, side)}
+
+
+def _cfg_looks_like_grid(grid: dict) -> bool:
+    return isinstance(grid, dict) and any(key in grid for key in _GRID_KEY_HINTS)
+
+
+def _cfg_grid_rows(configured_grid: dict, effective_grid: dict) -> list[dict]:
+    def row(label: str, getter):
+        return {
+            "label": label,
+            "configured": getter(configured_grid if isinstance(configured_grid, dict) else {}),
+            "effective": getter(effective_grid if isinstance(effective_grid, dict) else {}),
+            "note": "",
+        }
+
+    def bounds(grid):
+        if not grid:
+            return "-"
+        lower = _cfg_get(grid, "lower_price")
+        upper = _cfg_get(grid, "upper_price")
+        try:
+            valid = float(lower) > 0 and float(upper) > 0
+        except (TypeError, ValueError):
+            valid = False
+        if valid:
+            return f"{_cfg_num(lower)} ~ {_cfg_num(upper)}"
+        return "扫描器决定"
+
+    def pair_tp(grid):
+        enabled = _cfg_get(grid, "pair_tp_enabled")
+        if enabled is _CFG_MISSING:
+            return "-"
+        text = _cfg_bool_text(enabled)
+        if bool(enabled):
+            mode = str(_cfg_get(grid, "pair_tp_mode", "ratio") or "ratio").lower()
+            if mode == "amount":
+                text += f" (金额 {_cfg_num(_cfg_get(grid, 'pair_tp_amount'))} USDT)"
+            else:
+                text += f" (比例 {_cfg_pct(_cfg_get(grid, 'pair_tp_ratio'))})"
+        return text
+
+    def trailing(grid):
+        up = _cfg_get(grid, "trailing_up")
+        down = _cfg_get(grid, "trailing_down")
+        if up is _CFG_MISSING and down is _CFG_MISSING:
+            return "-"
+        return f"上 {_cfg_bool_text(up)} / 下 {_cfg_bool_text(down)}"
+
+    def range_stops(grid):
+        below = _cfg_get(grid, "stop_below_lower")
+        above = _cfg_get(grid, "stop_above_upper")
+        if below is _CFG_MISSING and above is _CFG_MISSING:
+            return "-"
+        return f"下沿 {_cfg_bool_text(below)} / 上沿 {_cfg_bool_text(above)}"
+
+    def scanner_top_n(grid):
+        volume = _cfg_get(grid, "scanner_volume_top_n")
+        mcap = _cfg_get(grid, "scanner_mcap_top_n")
+        if volume is _CFG_MISSING and mcap is _CFG_MISSING:
+            return "-"
+        return f"成交量 {_cfg_value(volume)} / 市值 {_cfg_value(mcap)}"
+
+    def scanner_targets(grid):
+        long_target = _cfg_get(grid, "scanner_target_long")
+        short_target = _cfg_get(grid, "scanner_target_short")
+        if long_target is _CFG_MISSING and short_target is _CFG_MISSING:
+            return "-"
+        return f"多 {_cfg_value(long_target)} / 空 {_cfg_value(short_target)}"
+
+    def minutes(grid):
+        value = _cfg_get(grid, "add_cooldown_minutes")
+        return "-" if value is _CFG_MISSING or value is None or value == "" else f"{_cfg_num(value)} 分钟"
+
+    return [
+        row("网格数量", lambda g: _cfg_value(_cfg_get(g, "grid_count"))),
+        row("最大持仓网格", lambda g: _cfg_value(_cfg_get(g, "max_open_grids"))),
+        row("间距算法", lambda g: _cfg_value(_cfg_get(g, "spacing_algo"))),
+        row("网格模式", lambda g: _cfg_value(_cfg_get(g, "grid_mode"))),
+        row("每格止盈", lambda g: _cfg_pct(_cfg_get(g, "tp_per_grid_pct"))),
+        row("启动模式", lambda g: _cfg_value(_cfg_get(g, "start_mode"))),
+        row("区间策略", lambda g: _cfg_value(_cfg_get(g, "smart_range_mode"))),
+        row("网格区间", bounds),
+        row("动态加仓步长", lambda g: _cfg_switch_with_value(g, "dynamic_step_enable", "dynamic_step_factor")),
+        row("加仓金额衰减", lambda g: _cfg_switch_with_value(g, "add_size_decay_enable", "add_size_decay_factor")),
+        row("加仓冷却", minutes),
+        row("单交易对占用率", lambda g: _cfg_switch_with_value(g, "pair_margin_limit_enable", "pair_margin_ratio", "%")),
+        row("全部持仓占用率", lambda g: _cfg_switch_with_value(g, "total_margin_limit_enable", "total_margin_ratio", "%")),
+        row("弹性仓位", lambda g: _cfg_bool_text(_cfg_get(g, "elastic_slots.enable"))),
+        row("单币止盈", pair_tp),
+        row("超时释放", lambda g: _cfg_switch_with_value(g, "time_stop.enable", "time_stop.timeout_hours", "h")),
+        row("区间止损", range_stops),
+        row("平仓后入场", lambda g: _cfg_bool_text(_cfg_get(g, "restart_after_all_tp"))),
+        row("自适应区间", lambda g: _cfg_bool_text(_cfg_get(g, "adaptive_range_enable"))),
+        row("上下追踪", trailing),
+        row("动态每格金额", lambda g: _cfg_bool_text(_cfg_get(g, "dynamic_amount_enable"))),
+        row("趋势过滤", lambda g: _cfg_bool_text(_cfg_get(g, "trend_filter.enabled"))),
+        row("扫描器 TopN", scanner_top_n),
+        row("扫描目标数", scanner_targets),
+        row("累积最优", lambda g: _cfg_bool_text(_cfg_get(g, "scanner_accumulate"))),
+        row("动态白名单", lambda g: _cfg_bool_text(_cfg_get(g, "dynamic_whitelist"))),
+        row("联合止盈换币", lambda g: _cfg_bool_text(_cfg_get(g, "hedge_joint_switch"))),
+    ]
+
+
+def _cfg_dca_rows(configured_params: dict, effective_params: dict) -> list[dict]:
+    def ps(params):
+        if not isinstance(params, dict):
+            return {}
+        pair_switch = params.get("pair_switch")
+        return pair_switch if isinstance(pair_switch, dict) else params
+
+    def row(label: str, getter):
+        return {
+            "label": label,
+            "configured": getter(ps(configured_params)),
+            "effective": getter(ps(effective_params)),
+            "note": "",
+        }
+
+    def top_n(params):
+        volume = _cfg_get(params, "scanner_volume_top_n")
+        mcap = _cfg_get(params, "scanner_mcap_top_n")
+        if volume is _CFG_MISSING and mcap is _CFG_MISSING:
+            return "-"
+        return f"成交量 {_cfg_value(volume)} / 市值 {_cfg_value(mcap)}"
+
+    def targets(params):
+        long_target = _cfg_get(params, "scanner_target_long")
+        short_target = _cfg_get(params, "scanner_target_short")
+        if long_target is _CFG_MISSING and short_target is _CFG_MISSING:
+            return "-"
+        return f"多 {_cfg_value(long_target)} / 空 {_cfg_value(short_target)}"
+
+    return [
+        row("交易对切换模式", lambda p: _cfg_value(_cfg_get(p, "mode"))),
+        row("动态白名单", lambda p: _cfg_bool_text(_cfg_get(p, "dynamic_whitelist"))),
+        row("扫描器 TopN", top_n),
+        row("扫描目标数", targets),
+        row("累积最优", lambda p: _cfg_bool_text(_cfg_get(p, "scanner_accumulate"))),
+    ]
+
+
+def _cfg_bot_pairs_text(bot: dict) -> str:
+    pairs = bot.get("pair") if isinstance(bot, dict) else []
+    if isinstance(pairs, str):
+        try:
+            pairs = json.loads(pairs)
+        except (TypeError, ValueError):
+            pairs = []
+    names = []
+    for item in pairs or []:
+        name = item.get("name") if isinstance(item, dict) else item
+        if isinstance(name, str) and name:
+            names.append(name)
+    return ", ".join(names) if names else "-"
+
+
+def _cfg_side_cn(side: str | None) -> str:
+    return {"long": "多", "short": "空"}.get(str(side or "").lower(), str(side or ""))
+
+
+def _build_strategy_config_summary(
+    *,
+    mode: str,
+    strategy: str,
+    side: str | None = None,
+    legs: list[dict] | None = None,
+    effective_config: dict | None = None,
+    hedge: dict | None = None,
+) -> dict:
+    """Build a compact configured-vs-effective strategy config summary."""
+    mode = "hedge" if str(mode).lower() == "hedge" else "single"
+    legs = [leg for leg in (legs or []) if isinstance(leg, dict)]
+    effective_config = effective_config if isinstance(effective_config, dict) else {}
+    hedge = hedge if isinstance(hedge, dict) else {}
+    custom = effective_config.get("custom_params") if isinstance(effective_config.get("custom_params"), dict) else {}
+    combo = custom.get("hedge_combo") if isinstance(custom.get("hedge_combo"), dict) else {}
+
+    def configured_join(getter) -> str:
+        parts = []
+        for leg in legs:
+            value = getter(leg)
+            if value is _CFG_MISSING or value is None or value == "":
+                continue
+            text = _cfg_value(value)
+            if text == "-":
+                continue
+            if mode == "hedge":
+                text = f"{_cfg_side_cn(leg.get('side'))} {text}"
+            parts.append(text)
+        return " / ".join(parts) if parts else "-"
+
+    def bot_of(leg: dict) -> dict:
+        return leg.get("bot") if isinstance(leg.get("bot"), dict) else {}
+
+    def configured_capital() -> str:
+        values = []
+        for leg in legs:
+            value = _safe_float(bot_of(leg).get("capital"), None)
+            if value is not None:
+                values.append(value)
+        if not values:
+            return "-"
+        if mode == "hedge" and len(values) > 1:
+            return " + ".join(_cfg_num(value) for value in values) + f" = {_cfg_num(sum(values))}"
+        return _cfg_num(values[0])
+
+    def configured_stake(leg: dict) -> str:
+        grid = leg.get("configured_grid") if isinstance(leg.get("configured_grid"), dict) else {}
+        amount_per_grid = _cfg_get(grid, "amount_per_grid")
+        try:
+            positive = float(amount_per_grid) > 0
+        except (TypeError, ValueError):
+            positive = False
+        if positive:
+            return _cfg_num(amount_per_grid)
+        if grid:
+            return "自动(资金/网格数)"
+        return _cfg_value(bot_of(leg).get("stakeAmount"))
+
+    def configured_pairs() -> str:
+        parts = []
+        for leg in legs:
+            text = _cfg_bot_pairs_text(bot_of(leg))
+            if text != "-":
+                parts.append(f"{_cfg_side_cn(leg.get('side'))} {text}" if mode == "hedge" else text)
+        return " / ".join(parts) if parts else "-"
+
+    exchange = effective_config.get("exchange") if isinstance(effective_config.get("exchange"), dict) else {}
+    whitelist = exchange.get("pair_whitelist") if isinstance(exchange.get("pair_whitelist"), list) else []
+    scanner_active = bool(
+        isinstance(custom.get("historical_scanner_universe"), list)
+        or (mode == "hedge" and bool(hedge.get("switch_enabled")))
+    )
+
+    def effective_pairs() -> str:
+        if not whitelist:
+            return "-"
+        if scanner_active or len(whitelist) > 3:
+            return f"扫描器 {len(whitelist)} 个候选"
+        return ", ".join(str(pair) for pair in whitelist)
+
+    pairs_note = ""
+    if mode == "hedge" and hedge.get("switch_enabled"):
+        pairs_note = "换币模式使用扫描器候选，非固定单币"
+    elif scanner_active:
+        pairs_note = "扫描器模式"
+
+    rows = [
+        {
+            "label": "交易模式",
+            "configured": configured_join(lambda leg: bot_of(leg).get("tradingMode")),
+            "effective": _cfg_value(effective_config.get("trading_mode")),
+            "note": "",
+        },
+        {
+            "label": "保证金模式",
+            "configured": configured_join(lambda leg: bot_of(leg).get("marginMode")),
+            "effective": _cfg_value(effective_config.get("margin_mode")),
+            "note": "",
+        },
+        {
+            "label": "初始资金/钱包",
+            "configured": configured_capital(),
+            "effective": _cfg_value(effective_config.get("dry_run_wallet")),
+            "note": "两腿共享钱包合计" if mode == "hedge" else "",
+        },
+        {
+            "label": "杠杆",
+            "configured": configured_join(lambda leg: bot_of(leg).get("leverage")),
+            "effective": _cfg_value(effective_config.get("leverage")),
+            "note": "",
+        },
+        {
+            "label": "每格金额",
+            "configured": configured_join(configured_stake),
+            "effective": _cfg_value(effective_config.get("stake_amount")),
+            "note": "合并配置取多腿顶层值" if mode == "hedge" else "",
+        },
+        {
+            "label": "最大持仓数",
+            "configured": configured_join(lambda leg: bot_of(leg).get("maxOpenTrades")),
+            "effective": _cfg_value(effective_config.get("max_open_trades")),
+            "note": "两腿合并值" if mode == "hedge" else "",
+        },
+        {
+            "label": "position_stacking",
+            "configured": "关（两腿独立）" if mode == "hedge" else "关（默认）",
+            "effective": _cfg_bool_text(effective_config.get("position_stacking", False)),
+            "note": "回测强制开启" if mode == "hedge" else "",
+        },
+        {
+            "label": "交易对模式",
+            "configured": configured_pairs(),
+            "effective": effective_pairs(),
+            "note": pairs_note,
+        },
+    ]
+
+    if mode == "hedge":
+        configured_switch = configured_join(
+            lambda leg: (leg.get("configured_grid") or {}).get("hedge_joint_switch")
+            if isinstance(leg.get("configured_grid"), dict) else None
+        )
+        rows.extend([
+            {
+                "label": "联合止盈目标 (USDT)",
+                "configured": _cfg_value(hedge.get("target_profit")),
+                "effective": _cfg_value(combo.get("target_profit", hedge.get("target_profit"))),
+                "note": "",
+            },
+            {
+                "label": "联合止盈平仓",
+                "configured": _cfg_bool_text(hedge.get("combo_close_enabled")),
+                "effective": _cfg_bool_text(combo.get("combo_close_enabled", hedge.get("combo_close_enabled"))),
+                "note": "",
+            },
+            {
+                "label": "联合止盈换币",
+                "configured": configured_switch,
+                "effective": _cfg_bool_text(combo.get("switch_enabled", hedge.get("switch_enabled"))),
+                "note": "需两腿同时开启且组合止盈目标 > 0",
+            },
+        ])
+
+    groups = [{"key": "global", "title": "全局配置", "rows": rows}]
+    effective_params = _cfg_effective_params_by_side(effective_config, mode, side)
+
+    for index, leg in enumerate(legs):
+        leg_side = str(leg.get("side") or ("long" if mode == "hedge" else side or "")).lower()
+        params_key = leg_side if mode == "hedge" else "__single__"
+        eff_params = effective_params.get(params_key)
+        if not isinstance(eff_params, dict):
+            eff_params = {}
+        eff_grid = eff_params.get("grid") if isinstance(eff_params.get("grid"), dict) else eff_params
+        configured_grid = leg.get("configured_grid")
+        if not isinstance(configured_grid, dict):
+            configured_grid = _cfg_extract_grid(bot_of(leg).get("gridConfig"))
+        configured_params = leg.get("configured_params") if isinstance(leg.get("configured_params"), dict) else {}
+
+        if _cfg_looks_like_grid(configured_grid) or _cfg_looks_like_grid(eff_grid):
+            leg_rows = _cfg_grid_rows(configured_grid, eff_grid)
+            title = "网格参数"
+        else:
+            leg_rows = _cfg_dca_rows(configured_params, eff_params)
+            title = "策略参数"
+        if mode == "hedge":
+            label = str(leg.get("label") or leg_side or "leg")
+            title = f"{_cfg_side_cn(leg_side)}腿 ({label}) {title}"
+        groups.append({
+            "key": f"leg_{leg_side}_{index}",
+            "title": title,
+            "rows": leg_rows,
+        })
+
+    return {"mode": mode, "strategy": strategy, "groups": groups}
+
+
+def _format_strategy_config_lines(strategy_config) -> list[str]:
+    if not isinstance(strategy_config, dict):
+        return []
+    groups = strategy_config.get("groups")
+    if not isinstance(groups, list) or not groups:
+        return []
+    lines = ["", "【策略配置】", "-" * 72]
+    for group in groups:
+        if not isinstance(group, dict):
+            continue
+        rows = group.get("rows")
+        if not isinstance(rows, list) or not rows:
+            continue
+        lines.append(f"[{group.get('title') or '策略配置'}]")
+        for row in rows:
+            if not isinstance(row, dict):
+                continue
+            label = row.get("label") or "-"
+            configured = row.get("configured") or "-"
+            effective = row.get("effective") or "-"
+            note = row.get("note") or ""
+            line = f"- {label}: 配置 {configured} | 实际生效 {effective}"
+            if note:
+                line += f"（{note}）"
+            lines.append(line)
+    return lines
+
+
 def _build_backtest_report_text(job) -> str:
     parsed = job.result if isinstance(job.result, dict) else {}
     if not parsed:
@@ -2236,6 +2762,10 @@ def _build_backtest_report_text(job) -> str:
                     f"({short_state.get('current_pair') or '-'}) | "
                     f"{switch_note}"
                 )
+
+    strategy_config = config.get("strategy_config")
+    if isinstance(strategy_config, dict):
+        lines.extend(_format_strategy_config_lines(strategy_config))
 
     _append_overview(lines, parsed, strategy)
     _append_group_stats(

@@ -75,6 +75,7 @@ from app.services.backtest_job import (
 )
 from app.services.backtest_report import (
     _build_backtest_report_text,
+    _build_strategy_config_summary,
     _cleanup_old_results,
     _daily_trade_ratios,
     _equity_curve_ratios,
@@ -1458,6 +1459,29 @@ def _start_hedge_backtest(bot_id: int, req: BacktestRequest, plan: dict, timeran
     )
     cleanup_paths.append(joint_config_path)
 
+    strategy_config = None
+    try:
+        summary_legs = []
+        for leg in prepared:
+            configured_grid = leg.get("configured_grid")
+            if not isinstance(configured_grid, dict):
+                configured_grid = _grid_grid_config(leg.get("bot") or {})
+            summary_legs.append({
+                "side": leg.get("side"),
+                "label": leg.get("label"),
+                "bot": leg.get("bot") or {},
+                "configured_grid": configured_grid,
+            })
+        strategy_config = _build_strategy_config_summary(
+            mode="hedge",
+            strategy="HedgeGridBacktest",
+            legs=summary_legs,
+            effective_config=ConfigService.read_json(joint_config_path),
+            hedge=hedge_meta,
+        )
+    except Exception as exc:
+        print(f"[backtest] 构建对冲策略配置摘要失败（不影响回测）: {exc}")
+
     job = create_job(bot_id)
     job.cleanup_paths.extend(cleanup_paths)
     started_at = time.time()
@@ -1496,6 +1520,7 @@ def _start_hedge_backtest(bot_id: int, req: BacktestRequest, plan: dict, timeran
                 "strategy": "HedgeGridBacktest",
                 "hedge_mode": mode_label,
                 "shared_wallet": True,
+                "strategy_config": strategy_config,
             },
         )
         combined = parse_fn(response.get("stdout") or "")
@@ -1602,6 +1627,7 @@ def _build_temp_hedge_leg(leg: dict, bot_id: int, timeframe: str, out_dir: Path)
     grid = grid_payload.get("grid") if isinstance(grid_payload.get("grid"), dict) else grid_payload
     if not isinstance(grid, dict):
         raise HTTPException(400, "对冲临时回测缺少网格配置。")
+    configured_grid = copy.deepcopy(grid)
     grid["hedge_mode"] = True
     grid["hedge_side"] = side
     grid["dynamic_whitelist"] = True
@@ -1632,6 +1658,7 @@ def _build_temp_hedge_leg(leg: dict, bot_id: int, timeframe: str, out_dir: Path)
             "strategyType": "grid",
         },
         "config_path": out_path,
+        "configured_grid": configured_grid,
         "cleanup_config": True,
         "cleanup_paths": [out_path, out_dir / f"temp_{side}.sqlite"],
         "excluded_pairs": [],
@@ -1749,6 +1776,31 @@ async def start_backtest(bot_id: int, req: BacktestRequest):
             path.unlink(missing_ok=True)
         raise HTTPException(400, f"未知策略类型: {strategy_type}/{side}")
 
+    strategy_config = None
+    try:
+        if strategy_type == "grid":
+            configured_grid = _grid_grid_config(bot)
+            configured_params = {}
+        else:
+            configured_grid = {}
+            side_cfg = bot.get(f"{side}Config") or {}
+            configured_params = side_cfg if isinstance(side_cfg, dict) else {}
+        strategy_config = _build_strategy_config_summary(
+            mode="single",
+            strategy=strategy,
+            side=side,
+            legs=[{
+                "side": side,
+                "label": side,
+                "bot": bot,
+                "configured_grid": configured_grid,
+                "configured_params": configured_params,
+            }],
+            effective_config=ConfigService.read_json(config_path),
+        )
+    except Exception as exc:
+        print(f"[backtest] 构建策略配置摘要失败（不影响回测）: {exc}")
+
     cmd = [
         FREQTRADE_EXE,
         "backtesting",
@@ -1776,6 +1828,7 @@ async def start_backtest(bot_id: int, req: BacktestRequest):
                 "timeframe": req.timeframe,
                 "timerange": timerange,
                 "strategy": strategy,
+                "strategy_config": strategy_config,
             },
         ),
     )

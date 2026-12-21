@@ -374,6 +374,29 @@
         </div>
       </div>
 
+      <div v-if="strategyConfigGroups.length" class="bt-section bt-strategy-config">
+        <div class="bt-section__title">策略配置</div>
+        <div
+          v-for="group in strategyConfigGroups"
+          :key="group.key"
+          class="bt-config-group"
+        >
+          <div class="bt-config-group__title">{{ group.title }}</div>
+          <el-table
+            :data="group.rows"
+            size="small"
+            class="bt-table"
+            max-height="320"
+            :header-cell-style="{ background: 'var(--el-fill-color-light)' }"
+          >
+            <el-table-column prop="label" label="参数" min-width="130" />
+            <el-table-column prop="configured" label="配置值" min-width="120" />
+            <el-table-column prop="effective" label="实际生效值" min-width="120" />
+            <el-table-column prop="note" label="说明" min-width="150" />
+          </el-table>
+        </div>
+      </div>
+
       <div class="bt-summary">
         <!-- ★ 新增：初始资金 -->
         <div class="bt-metric">
@@ -643,6 +666,13 @@ const equityCurvePoints = computed(() => props.jobs.equityCurvePoints)
 const hedgeLegTrades = (leg) => props.jobs.hedgeLegTrades(leg)
 const hedgeLegProfit = (leg) => props.jobs.hedgeLegProfit(leg)
 const hedgeLegProfitText = (leg) => props.jobs.hedgeLegProfitText(leg)
+const strategyConfigGroups = computed(() => {
+  const groups = backtestResult.value?.config?.strategy_config?.groups
+  if (!Array.isArray(groups)) return []
+  return groups.filter(
+    (group) => group && Array.isArray(group.rows) && group.rows.length,
+  )
+})
 const handleBacktest = () => props.jobs.handleBacktest()
 const handleCancelBacktest = () => props.jobs.handleCancelBacktest()
 const handleDownloadData = () => props.jobs.handleDownloadData()
@@ -3134,6 +3164,18 @@ const chartHeight = 160
   font-size: 12px;
   line-height: 1.5;
   color: var(--el-text-color-secondary);
+}
+
+/* 策略配置 */
+.bt-config-group {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+}
+.bt-config-group__title {
+  font-size: 13px;
+  font-weight: 600;
+  color: var(--el-text-color-primary);
 }
 
 /* ══════════════════════════════════════════════════════════════════
