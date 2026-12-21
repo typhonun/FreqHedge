@@ -44,6 +44,15 @@ def _bootstrap_core_path() -> None:
             if str(sub) not in sys.path:
                 sys.path.insert(0, str(sub))
             return
+    # 无候选命中时打印诊断（容器实测定位用）：此时 import core 必失败，
+    # 把全部候选与关键环境打出来，下次日志即可直接确诊而非再靠行号猜版本。
+    logger.warning(
+        "[core-bootstrap] 无候选命中 core 包: file=%s env=%s strategies_dir=%s tried=%s",
+        __file__,
+        _os.environ.get("FREQHEDGE_STRATEGIES_DIR"),
+        _STRATEGIES_DIR,
+        sorted(seen),
+    )
 
 
 _bootstrap_core_path()
