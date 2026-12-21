@@ -2,7 +2,7 @@
   <div class="auth-page">
     <div class="auth-card">
       <div class="brand">
-        <div class="brand-logo">D</div>
+        <div class="brand-logo">FH</div>
         <h1 class="brand-title">重置密码</h1>
         <p class="brand-sub">为你的账号设置新密码</p>
       </div>

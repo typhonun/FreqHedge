@@ -47,15 +47,15 @@ class MailService:
           <p style="color:#888;font-size:12px;">如果这不是你的操作，请忽略此邮件。</p>
         </div>
         """
-        await MailService._send(to, "重置密码 - DcaTp", html)
+        await MailService._send(to, "重置密码 - FreqHedge", html)
 
     @staticmethod
     async def send_verify_email(to: str, token: str):   # ★ async
         link = f"{FRONTEND_URL}/verify-email?token={token}"
         html = f"""
         <div style="font-family: Arial, sans-serif;">
-          <h2>欢迎注册 DcaTp</h2>
+          <h2>欢迎注册 FreqHedge</h2>
           <p>点击验证邮箱：<a href="{link}">立即验证</a></p>
         </div>
         """
-        await MailService._send(to, "验证邮箱 - DcaTp", html)
+        await MailService._send(to, "验证邮箱 - FreqHedge", html)

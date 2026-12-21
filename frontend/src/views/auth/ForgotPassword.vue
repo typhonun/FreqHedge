@@ -2,7 +2,7 @@
   <div class="auth-page">
     <div class="auth-card">
       <div class="brand">
-        <div class="brand-logo">D</div>
+        <div class="brand-logo">FH</div>
         <h1 class="brand-title">忘记密码</h1>
         <p class="brand-sub">输入邮箱，我们会发送重置链接</p>
       </div>

@@ -2,8 +2,8 @@
   <div class="auth-page">
     <div class="auth-card">
       <div class="brand">
-        <div class="brand-logo">D</div>
-        <h1 class="brand-title">注册 DcaTp</h1>
+        <div class="brand-logo">FH</div>
+        <h1 class="brand-title">注册 FreqHedge</h1>
         <p class="brand-sub">开启你的量化之旅</p>
       </div>
 
