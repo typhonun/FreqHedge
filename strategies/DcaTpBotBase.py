@@ -11,24 +11,42 @@ import numpy as np
 USER_DATA_DIR = Path(__file__).resolve().parents[1]
 if str(USER_DATA_DIR) not in sys.path:
     sys.path.insert(0, str(USER_DATA_DIR))
-# `from core...` 的可导入前提：core 子包所在目录在 sys.path 里。
-# 策略文件位置有两种布局：
-#  1) 仓库根 strategies/（后端进程内/本地开发）：core/ 是同级子目录 → strategies 目录即包根；
-#  2) freqtrade user_data/strategies/（容器子进程）：已同步时同上；若同步只拷了顶层文件，
-#     core/ 缺失（实测）→ 向上找含 core/config_manager.py 的祖先目录（/app、仓库根等）再兜底插。
-# 两种都尝试：先插 strategies 目录，再插每个祖先中首个命中 core 包的目录。
+# `from core...` 引导：按候选顺序逐一尝试插入 sys.path，首个含 core 包的目录胜出。
+# 候选来源：环境变量 FREQHEDGE_STRATEGIES_DIR（容器内置 /app/strategies）、
+# 策略文件同级目录、文件祖先链、固定根 /app。此顺序避免只查祖先在映射布局下落空
+# （容器实测：策略在 /opt/freqtrade-src/user_data/strategies，core 真正位于 /app/strategies，
+# 祖先链根本不经过 /app；无此兜底必报 ModuleNotFoundError("No module named 'core'")）。
+import os as _os
+
 _STRATEGIES_DIR = Path(__file__).resolve().parent
-if str(_STRATEGIES_DIR) not in sys.path:
-    sys.path.insert(0, str(_STRATEGIES_DIR))
-if (_STRATEGIES_DIR / "core" / "config_manager.py").exists():
-    pass  # 布局 1/2 主路径已命中，无需再找
-else:
-    for _anc in _STRATEGIES_DIR.parents:
-        if (_anc / "core" / "config_manager.py").exists() or (_anc / "strategies" / "core" / "config_manager.py").exists():
-            for _cand in (_anc, _anc / "strategies"):
-                if str(_cand) not in sys.path:
-                    sys.path.insert(0, str(_cand))
-            break
+
+
+def _bootstrap_core_path() -> None:
+    cands: list[Path] = []
+    env_dir = _os.environ.get("FREQHEDGE_STRATEGIES_DIR")
+    if env_dir:
+        cands.append(Path(env_dir))
+    cands.append(_STRATEGIES_DIR)
+    cands.extend(_STRATEGIES_DIR.parents)
+    cands.append(Path("/app/strategies"))
+    cands.append(Path("/app"))
+    seen: set[str] = set()
+    for cand in cands:
+        key = str(cand)
+        if key in seen:
+            continue
+        seen.add(key)
+        if (cand / "core" / "config_manager.py").exists() and key not in sys.path:
+            sys.path.insert(0, key)
+            return
+        if (cand / "strategies" / "core" / "config_manager.py").exists():
+            sub = cand / "strategies"
+            if str(sub) not in sys.path:
+                sys.path.insert(0, str(sub))
+            return
+
+
+_bootstrap_core_path()
 
 from freqtrade.strategy.interface import IStrategy
 from freqtrade.strategy import merge_informative_pair
