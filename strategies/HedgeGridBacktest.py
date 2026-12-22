@@ -70,6 +70,87 @@ def _schedule_same_bar_signals(long_want, short_want):
     return out_long, out_short
 
 
+class _HedgeLegWallets:
+    """对冲回测腿引擎的钱包视图（按腿隔离口径）。
+
+    实盘每条腿是独立 freqtrade 进程：dry-run 各自维护一份模拟钱包，
+    实盘共享交易所账户。回测腿引擎共用父级模拟钱包会让
+    _available_stake / _collateral_total 失真（可用余额保护失效、
+    保证金上限不随本腿净值亏损收紧）。本视图按腿模拟单 bot 口径：
+
+      - get_total：腿 dry_run_wallet + 本腿已实现盈亏（grid_realized_profit
+        分格口径），对齐 freqtrade Wallets.get_total 只含已实现、不含浮动；
+        trade 按 is_short 过滤，避免共享 Trade 表把对腿持仓计入本腿；
+      - get_free ：min(父钱包可用余额, 腿钱包总额 - 本腿保证金占用)，
+        父钱包不可用时退化为腿口径自由余额。
+    """
+
+    def __init__(self, engine, parent_wallets=None):
+        self._engine = engine
+        self.parent = parent_wallets
+
+    def _own_trades(self, open_only=False):
+        engine = self._engine
+        want_short = bool(getattr(engine, "_is_short", False))
+        try:
+            trades = list(Trade.get_trades_proxy())
+        except Exception:
+            return []
+        result = []
+        for t in trades or []:
+            if bool(getattr(t, "is_short", False)) != want_short:
+                continue
+            if open_only and not bool(getattr(t, "is_open", True)):
+                continue
+            result.append(t)
+        return result
+
+    def _leg_wallet_total(self) -> float:
+        """腿钱包总额 = dry_run_wallet + 本腿已实现盈亏（分格口径）。"""
+        engine = self._engine
+        try:
+            total = float((engine.config or {}).get("dry_run_wallet", 0) or 0)
+        except (TypeError, ValueError):
+            total = 0.0
+        pnl = 0.0
+        for t in self._own_trades():
+            try:
+                pnl += engine._get_float(t, "grid_realized_profit", 0.0)
+            except Exception:
+                pass
+        return total + pnl
+
+    def _leg_used_margin(self) -> float:
+        engine = self._engine
+        used = 0.0
+        for t in self._own_trades(open_only=True):
+            try:
+                used += engine._trade_margin_usdt(t)
+            except Exception:
+                pass
+        return used
+
+    def get_total(self, currency="USDT"):
+        if str(currency).upper() != "USDT":
+            return 0.0
+        return self._leg_wallet_total()
+
+    def get_free(self, currency="USDT"):
+        if str(currency).upper() != "USDT":
+            return 0.0
+        leg_free = self._leg_wallet_total() - self._leg_used_margin()
+        parent = self.parent
+        if parent is None:
+            return max(0.0, leg_free)
+        try:
+            parent_free = parent.get_free(currency)
+            if parent_free is None:
+                return max(0.0, leg_free)
+            return max(0.0, min(float(parent_free), leg_free))
+        except Exception:
+            return max(0.0, leg_free)
+
+
 class HedgeGridBacktest(GridBotBase):
     can_short = True
 
@@ -117,9 +198,13 @@ class HedgeGridBacktest(GridBotBase):
     def _ensure_legs(self):
         if self._hedge_legs_ready:
             dp = getattr(self, "dp", None)
+            wallets = getattr(self, "wallets", None)
             for engine in self._hedge_legs.values():
                 if getattr(engine, "dp", None) is not dp:
                     engine.dp = dp
+                leg_wallets = getattr(engine, "wallets", None)
+                if isinstance(leg_wallets, _HedgeLegWallets):
+                    leg_wallets.parent = wallets
             return
         custom = (self.config or {}).get("custom_params", {}) or {}
         legs_cfg = custom.get("hedge_legs") or []
@@ -149,6 +234,7 @@ class HedgeGridBacktest(GridBotBase):
                 leg_config["max_open_trades"] = 1
             engine = cls(config=leg_config)
             engine.dp = getattr(self, "dp", None)
+            engine.wallets = _HedgeLegWallets(engine, getattr(self, "wallets", None))
             engine._historical_active_pair = getattr(self, "_combo_active_pair", None)
             self._hedge_legs[side] = engine
         if "long" not in self._hedge_legs:
