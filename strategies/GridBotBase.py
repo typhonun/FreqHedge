@@ -1828,17 +1828,33 @@ class GridBotBase(DcaTpBotBase):
                 return -1
         return int(time.time() // 900)
 
+    def _trend_4h_metrics_cache(self, pair, bucket) -> dict:
+        """4h 指标共享缓存的桶校验：桶不一致时返回空 dict。
+
+        mode/atr/ret_6b/ret_6b_zscore/wrets 共用 _trend_filter_4h_cache[pair]，
+        各写入方用 {**existing_cache} 保留其它键；若读侧只按顶层 "bucket"
+        命中，新桶内第一个写入方会刷新 bucket 却把旧桶的指标键原样带过来，
+        导致其余指标被永久按旧值命中（实测 ret_6b/wrets 冻结在首个桶的值，
+        多窗口逆向波动对单方向恒成立 → 该方向永远无法开仓）。
+        桶不一致时读写两侧都以空缓存为准，保证同桶内才复用指标。
+        """
+        cache = self._trend_filter_4h_cache.get(pair)
+        if not isinstance(cache, dict):
+            return {}
+        if bucket >= 0 and cache.get("bucket") != bucket:
+            return {}
+        return cache
+
     def _auto_select_trend_mode(self, pair, current_time=None) -> str:
         """自动选择趋势判断模式（基于币种波动特性）"""
         bucket = self._trend_cache_bucket(current_time)
-        cache = self._trend_filter_4h_cache.get(pair, {})
+        cache = self._trend_4h_metrics_cache(pair, bucket)
         if bucket >= 0 and cache.get("bucket") == bucket and "mode" in cache:
             return cache.get("mode", "fixed")
         mode = self._compute_trend_mode(pair, current_time)
         if bucket >= 0:
-            existing_cache = self._trend_filter_4h_cache.get(pair, {})
             self._trend_filter_4h_cache[pair] = {
-                **existing_cache,
+                **cache,
                 "bucket": bucket,
                 "mode": mode,
             }
@@ -1882,7 +1898,7 @@ class GridBotBase(DcaTpBotBase):
     def _get_4h_atr(self, pair, current_time=None) -> float:
         """获取 4h 周期 ATR（平均真实波幅），实盘缓存 15 分钟 / 回测按 4h K 线缓存"""
         bucket = self._trend_cache_bucket(current_time)
-        cache = self._trend_filter_4h_cache.get(pair, {})
+        cache = self._trend_4h_metrics_cache(pair, bucket)
 
         # 同桶且该指标已算过才命中；缺键时继续计算并合并写回，避免互相覆盖
         if bucket >= 0 and cache.get("bucket") == bucket and "atr" in cache:
@@ -1910,9 +1926,8 @@ class GridBotBase(DcaTpBotBase):
             # ATR 转换为百分比
             atr_pct = (float(atr) / last_close * 100.0) if last_close > 0 else 0.0
 
-            existing_cache = self._trend_filter_4h_cache.get(pair, {})
             self._trend_filter_4h_cache[pair] = {
-                **existing_cache,
+                **cache,
                 "bucket": bucket,
                 "atr": atr_pct
             }
@@ -1923,7 +1938,7 @@ class GridBotBase(DcaTpBotBase):
     def _get_4h_ret_6b(self, pair, current_time=None) -> float:
         """获取 4h 周期近 6 根（24h）涨跌幅，实盘缓存 15 分钟 / 回测按 4h K 线缓存"""
         bucket = self._trend_cache_bucket(current_time)
-        cache = self._trend_filter_4h_cache.get(pair, {})
+        cache = self._trend_4h_metrics_cache(pair, bucket)
 
         if bucket >= 0 and cache.get("bucket") == bucket and "ret_6b" in cache:
             return cache.get("ret_6b", 0.0)
@@ -1937,9 +1952,8 @@ class GridBotBase(DcaTpBotBase):
             ret_6b = (float(closes[-1]) / float(closes[-7]) - 1.0) * 100.0
 
             # 同时更新缓存（与 ATR 共享缓存桶）
-            existing_cache = self._trend_filter_4h_cache.get(pair, {})
             self._trend_filter_4h_cache[pair] = {
-                **existing_cache,
+                **cache,
                 "bucket": bucket,
                 "ret_6b": ret_6b,
             }
@@ -1950,7 +1964,7 @@ class GridBotBase(DcaTpBotBase):
     def _get_4h_ret_6b_zscore(self, pair, current_time=None) -> float:
         """获取 4h 涨跌幅的 Z-Score（标准化值），实盘缓存 15 分钟 / 回测按 4h K 线缓存"""
         bucket = self._trend_cache_bucket(current_time)
-        cache = self._trend_filter_4h_cache.get(pair, {})
+        cache = self._trend_4h_metrics_cache(pair, bucket)
 
         if bucket >= 0 and cache.get("bucket") == bucket and "ret_6b_zscore" in cache:
             return cache.get("ret_6b_zscore", 0.0)
@@ -1983,9 +1997,8 @@ class GridBotBase(DcaTpBotBase):
             zscore = (current_ret - mean_ret) / std_ret if std_ret > 0 else 0.0
 
             # 更新缓存
-            existing_cache = self._trend_filter_4h_cache.get(pair, {})
             self._trend_filter_4h_cache[pair] = {
-                **existing_cache,
+                **cache,
                 "bucket": bucket,
                 "ret_6b_zscore": zscore,
             }
@@ -2000,7 +2013,7 @@ class GridBotBase(DcaTpBotBase):
         数据不足的窗口直接缺省（调用方按未命中处理）。
         """
         bucket = self._trend_cache_bucket(current_time)
-        cache = self._trend_filter_4h_cache.get(pair, {})
+        cache = self._trend_4h_metrics_cache(pair, bucket)
 
         if bucket >= 0 and cache.get("bucket") == bucket and "wrets" in cache:
             return cache.get("wrets", {})
@@ -2016,9 +2029,8 @@ class GridBotBase(DcaTpBotBase):
                 if len(closes) > bars and float(closes[-bars - 1]) > 0:
                     wrets[bars] = (float(closes[-1]) / float(closes[-bars - 1]) - 1.0) * 100.0
 
-            existing_cache = self._trend_filter_4h_cache.get(pair, {})
             self._trend_filter_4h_cache[pair] = {
-                **existing_cache,
+                **cache,
                 "bucket": bucket,
                 "wrets": wrets,
             }
