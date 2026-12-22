@@ -15,6 +15,9 @@
 <script setup>
 import { computed } from 'vue'
 import VChart from 'vue-echarts'
+import { useChartTheme } from '@/composables/useChartTheme'
+
+const { palette, tooltipBase } = useChartTheme()
 
 const props = defineProps({
   summary: {
@@ -96,11 +99,13 @@ const option = computed(() => ({
   ],
 
   tooltip: {
-    trigger: 'item'
+    trigger: 'item',
+    ...tooltipBase.value
   },
 
   legend: {
-    bottom: 0
+    bottom: 0,
+    textStyle: { color: palette.value.axisText }
   },
 
   series: [
@@ -109,6 +114,7 @@ const option = computed(() => ({
       radius: ['50%', '75%'],
 
       label: {
+        color: palette.value.nameText,
         formatter: '{b}\n{d}%'
       },
 

@@ -107,15 +107,15 @@ const { isExpanded, toggleGroup } = useGroupExpansion(
   border: 1px solid var(--el-border-color-lighter);
   border-radius: 10px;
   overflow: hidden;
-  background: #fff;
+  background: var(--bg-card);
 }
 .group-header {
   display: flex; align-items: center; gap: 10px;
   padding: 12px 16px; cursor: pointer;
-  background: #fafafa; user-select: none;
+  background: var(--bg-dark); user-select: none;
   transition: background .2s;
 }
-.group-header:hover { background: #f2f3f5; }
+.group-header:hover { background: var(--border-color); }
 .group-header.expanded { border-bottom: 1px solid var(--el-border-color-lighter); }
 .arrow { font-size: 14px; color: var(--el-text-color-secondary); }
 .group-name { font-weight: 600; }

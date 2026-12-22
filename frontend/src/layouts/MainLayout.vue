@@ -10,8 +10,8 @@
         :default-active="$route.path"
         class="side-menu"
         background-color="transparent"
-        text-color="#848E9C"
-        active-text-color="#FFFFFF"
+        text-color="var(--text-muted)"
+        active-text-color="var(--text-main)"
       >
         <el-menu-item index="/dashboard">
           <el-icon :size="30"><Odometer /></el-icon>
@@ -142,7 +142,7 @@ const pageTitle = computed(() => route.meta?.title || '仪表盘')
 
 /* hover */
 .side-menu .el-menu-item:hover {
-  background-color: rgba(255, 255, 255, 0.06);
+  background-color: var(--el-fill-color-light);
   color: var(--text-main);
 }
 

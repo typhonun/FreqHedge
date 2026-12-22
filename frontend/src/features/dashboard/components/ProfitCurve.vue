@@ -48,6 +48,7 @@
 <script setup>
 import { computed, ref, watch, onMounted } from "vue"
 import VChart from "vue-echarts"
+import { useChartTheme } from '@/composables/useChartTheme'
 
 const props = defineProps({
   data: { type: Array, default: () => [] },
@@ -70,6 +71,7 @@ watch(() => props.modelValue, (v) => {
 const chartRef = ref(null)
 const zoomStart = ref(0)
 const zoomEnd = ref(100)
+const { palette, axisBase, tooltipBase } = useChartTheme()
 
 const handleChange = (val) => {
   emit('update:modelValue', val)
@@ -179,6 +181,7 @@ const option = computed(() => {
   return {
     tooltip: {
       trigger: "axis",
+      ...tooltipBase.value,
       formatter(params) {
         if (!params.length) return ""
         const item = processedData.value[params[0].dataIndex]
@@ -191,7 +194,9 @@ const option = computed(() => {
       type: "category",
       boundaryGap: false,
       data: processedData.value.map(i => i.displayTime),
+      ...axisBase.value,
       axisLabel: {
+        ...axisBase.value.axisLabel,
         hideOverlap: true,      // 只留这一行，interval 删掉
         rotate: 0,
         margin: 10
@@ -203,8 +208,13 @@ const option = computed(() => {
       name: "USDT",
       nameLocation: "end",
       nameGap: 12,
-      nameTextStyle: { align: "right", verticalAlign: "bottom", padding: [0, 0, 6, 0] },
+      nameTextStyle: {
+        align: "right", verticalAlign: "bottom", padding: [0, 0, 6, 0],
+        color: palette.value.nameText
+      },
+      ...axisBase.value,
       axisLabel: {
+        ...axisBase.value.axisLabel,
         formatter: (v) => {
           const n = Number(v)
           if (!Number.isFinite(n)) return ""

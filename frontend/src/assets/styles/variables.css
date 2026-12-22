@@ -1,4 +1,27 @@
+/* =========================================================
+ * 主题变量：默认浅色，:root[data-theme="dark"] 深色，
+ * data-theme="auto" 时跟随 prefers-color-scheme
+ * ========================================================= */
 :root {
+  /* 浅色（默认 / data-theme="light"） */
+  --bg-dark: #f5f7fa;        /* 主背景 */
+  --bg-card: #ffffff;        /* 卡片背景色 */
+  --bg-sidebar: #ffffff;     /* 侧边栏背景色 */
+  --primary-color: #2BBDF6;  /* 主题色 */
+  --primary-hover: #1CAEE7;  /* 主题色悬浮态 */
+  --text-main: #1f2329;      /* 主文字 */
+  --text-muted: #8b95a5;     /* 次要文字 */
+  --border-color: #e4e7ed;   /* 边框色 */
+
+  /* 图表专用 */
+  --chart-bg: #ffffff;
+  --chart-grid: #f0f0f0;
+  --chart-text: #333333;
+  --chart-border: #dddddd;
+}
+
+:root[data-theme="dark"] {
+  /* 深色 */
   --bg-dark: #131722;        /* 主背景深色 */
   --bg-card: #1E232F;        /* 卡片背景色 */
   --bg-sidebar: #181C25;     /* 侧边栏背景色 */
@@ -7,4 +30,28 @@
   --text-main: #FFFFFF;      /* 主文字白色 */
   --text-muted: #848E9C;     /* 次要文字灰色 */
   --border-color: #2B3139;   /* 边框色 */
+
+  /* 图表专用 */
+  --chart-bg: #131722;
+  --chart-grid: #2a2e39;
+  --chart-text: #d1d4dc;
+  --chart-border: #2B3139;
+}
+
+@media (prefers-color-scheme: dark) {
+  :root[data-theme="auto"] {
+    --bg-dark: #131722;
+    --bg-card: #1E232F;
+    --bg-sidebar: #181C25;
+    --primary-color: #2BBDF6;
+    --primary-hover: #1CAEE7;
+    --text-main: #FFFFFF;
+    --text-muted: #848E9C;
+    --border-color: #2B3139;
+
+    --chart-bg: #131722;
+    --chart-grid: #2a2e39;
+    --chart-text: #d1d4dc;
+    --chart-border: #2B3139;
+  }
 }

@@ -105,12 +105,14 @@ import PositionActions from '@features/dashboard/components/PositionActions.vue'
 import PositionTableCommon from '@features/dashboard/components/PositionTableCommon.vue'
 import { useBotStore } from '@/stores/botStore.js'
 import { useModeStore } from '@/stores/modeStore'
+import { usePrefStore, isDarkTheme } from '@/stores/prefStore'
 
 const API = ""
 const route = useRoute()
 
 const botStore = useBotStore()
 const modeStore = useModeStore()
+const prefStore = usePrefStore()
 const botList = computed(() => botStore.state.bots)
 
 const chartRef = ref(null)
@@ -916,6 +918,36 @@ function buildMarkerConfig(e) {
 // 生命周期
 // =========================================================
 
+// =========================================================
+// 图表主题（跟随全局浅色/深色/系统主题）
+// =========================================================
+const cssVar = (name, fallback) => {
+    const v = getComputedStyle(document.documentElement).getPropertyValue(name).trim()
+    return v || fallback
+}
+
+const chartThemeOptions = () => {
+    const dark = isDarkTheme(prefStore.prefs.theme)
+    return {
+        layout: {
+            background: { color: cssVar("--chart-bg", dark ? "#131722" : "#ffffff") },
+            textColor: cssVar("--chart-text", dark ? "#d1d4dc" : "#333333")
+        },
+        grid: {
+            vertLines: { color: cssVar("--chart-grid", "#f0f0f0") },
+            horzLines: { color: cssVar("--chart-grid", "#f0f0f0") }
+        }
+    }
+}
+
+// 主题切换时实时刷新图表配色（蜡烛涨跌色为语义色，两主题通用）
+watch(
+    () => prefStore.themeTick,
+    () => {
+        if (chart) chart.applyOptions(chartThemeOptions())
+    }
+)
+
 onMounted(async () => {
     chart = createChart(chartRef.value, {
         localization: {
@@ -923,8 +955,7 @@ onMounted(async () => {
         },
         width: chartRef.value.clientWidth,
         height: 700,
-        layout: { background: { color: "#ffffff" }, textColor: "#333" },
-        grid: { vertLines: { color: "#f0f0f0" }, horzLines: { color: "#f0f0f0" } },
+        ...chartThemeOptions(),
         timeScale: {
             timeVisible: true,
             secondsVisible: false,
@@ -988,7 +1019,8 @@ watch(
 
     height: 700px;
 
-    border: 1px solid #ddd;
+    border: 1px solid var(--chart-border);
+    border-radius: 8px;
 }
 
 .position-card{

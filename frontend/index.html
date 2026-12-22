@@ -5,6 +5,17 @@
     <link rel="icon" type="image/svg+xml" href="/favicon.svg" />
     <meta name="viewport" content="width=device-width, initial-scale=1.0" />
     <title>FreqHedge</title>
+    <script>
+      // 首屏前应用主题，避免浅色闪烁（与 prefStore.applyTheme 逻辑一致）
+      try {
+        var p = JSON.parse(localStorage.getItem('user_preferences_v1') || '{}')
+        var t = p.theme || 'auto'
+        var dark = t === 'dark' || (t !== 'light' && matchMedia('(prefers-color-scheme: dark)').matches)
+        document.documentElement.dataset.theme = t
+        document.documentElement.classList.toggle('dark', dark)
+        if (p.primaryColor) document.documentElement.style.setProperty('--primary-color', p.primaryColor)
+      } catch (e) {}
+    </script>
   </head>
   <body>
     <div id="app"></div>

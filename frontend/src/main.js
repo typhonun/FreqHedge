@@ -3,6 +3,7 @@ import { createPinia } from "pinia"   // ★ 加这行
 
 import ElementPlus from "element-plus"
 import "element-plus/dist/index.css"
+import "element-plus/theme-chalk/dark/css-vars.css"   // Element Plus 暗色变量（html.dark 驱动）
 import "./assets/styles/variables.css"   // 设计变量（--bg-card/--primary-color 等），重构时丢失的 import
 
 import App from "./App.vue"

@@ -24,6 +24,7 @@
 <script setup>
 import { computed, ref, onMounted } from "vue"
 import VChart from "vue-echarts"
+import { useChartTheme } from '@/composables/useChartTheme'
 
 const props = defineProps({
   data: {
@@ -43,6 +44,7 @@ const zoomEnd = ref(100)
 const period = ref(props.modelPeriod)
 
 const chartRef = ref(null)
+const { palette, axisBase, tooltipBase } = useChartTheme()
 
 const handlePeriodChange = (p) => {
   if (period.value === p) return
@@ -127,6 +129,7 @@ const option = computed(() => {
   return {
     tooltip: {
       trigger: "axis",
+      ...tooltipBase.value,
       formatter(params) {
         if (!params.length) return ""
         const item = processedData.value[params[0].dataIndex]
@@ -155,7 +158,9 @@ const option = computed(() => {
       type: "category",
       boundaryGap: false,
       data: processedData.value.map(item => item.displayTime),
+      ...axisBase.value,
       axisLabel: {
+        ...axisBase.value.axisLabel,
         hideOverlap: true,
         interval: interval,
         rotate: 0,
@@ -174,10 +179,13 @@ const option = computed(() => {
       nameTextStyle: {
         align: "right",
         verticalAlign: "bottom",
-        padding: [0, 0, 6, 0]
+        padding: [0, 0, 6, 0],
+        color: palette.value.nameText
       },
+      ...axisBase.value,
       // 移除 min 和 max，让 ECharts 自动根据当前渲染的数据计算
       axisLabel: {
+        ...axisBase.value.axisLabel,
         formatter: (value) => {
           const n = Number(value)
           if (!Number.isFinite(n)) return ""

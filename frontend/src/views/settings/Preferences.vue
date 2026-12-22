@@ -25,9 +25,13 @@
       <div class="setting-row">
         <div class="setting-label">
           <div class="setting-title">界面主题</div>
-          <div class="setting-desc">当前仅支持深色主题</div>
+          <div class="setting-desc">深色适合长时间盯盘，浅色适合明亮环境；跟随系统会随操作系统外观自动切换</div>
         </div>
-        <el-tag type="info" effect="plain">深色</el-tag>
+        <el-radio-group :model-value="prefs.theme" @change="onThemeChange">
+          <el-radio-button value="light">浅色</el-radio-button>
+          <el-radio-button value="dark">深色</el-radio-button>
+          <el-radio-button value="auto">跟随系统</el-radio-button>
+        </el-radio-group>
       </div>
     </div>
 
@@ -191,6 +195,12 @@ const presetColors = [
 ]
 
 const saving = ref(false)
+
+// 主题模式即时生效（不等保存按钮），其余偏好仍需保存
+const onThemeChange = (theme) => {
+  prefs.theme = theme
+  prefStore.applyTheme()
+}
 
 const handleSave = async () => {
   saving.value = true

@@ -95,9 +95,9 @@ const onLogout = () => {
 <!-- 下拉面板全局样式 -->
 <style>
 .user-menu-popper {
-  background: #ffffff !important;
-  border: 1px solid #ebeef5 !important;
-  box-shadow: 0 4px 16px rgba(0, 0, 0, 0.08) !important;
+  background: var(--el-bg-color-overlay) !important;
+  border: 1px solid var(--el-border-color-lighter) !important;
+  box-shadow: var(--el-box-shadow-light) !important;
   padding: 4px !important;
   min-width: 300px !important;
   width: 300px !important;
@@ -116,7 +116,7 @@ const onLogout = () => {
   align-items: center;
   justify-content: flex-start;
   gap: 12px;
-  color: #303133;
+  color: var(--el-text-color-regular);
   border-radius: 6px;
   font-size: 15px;
   line-height: 44px;
@@ -124,12 +124,12 @@ const onLogout = () => {
 }
 
 .user-menu-popper .el-dropdown-menu__item:not(.is-disabled):hover {
-  background: #f5f7fa;
+  background: var(--el-fill-color-light);
   color: var(--primary-color);
 }
 
 .user-menu-popper .el-dropdown-menu__item--divided {
-  border-top: 1px solid #ebeef5;
+  border-top: 1px solid var(--el-border-color-lighter);
   margin-top: 6px;
 }
 
