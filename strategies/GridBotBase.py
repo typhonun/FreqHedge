@@ -3126,6 +3126,16 @@ class GridBotBase(DcaTpBotBase):
             pass
         return 0.0
 
+    def _own_side_trades(self, trades):
+        """过滤出本方向交易：对冲联合回测中两腿共享 freqtrade Trade 表，
+        实盘各 bot 独立进程/DB 只含本方向持仓，按 is_short 对齐实盘口径。
+        单方向 bot 中该过滤为恒等操作。"""
+        want_short = bool(self._is_short)
+        return [
+            t for t in (trades or [])
+            if bool(getattr(t, "is_short", False)) == want_short
+        ]
+
     def _grid_margin_usage(self, trade=None, price=0.0):
         """返回 (pair_margin, total_margin)：本交易对与本进程全部持仓的保证金占用（USDT）。"""
         pair_margin = 0.0
@@ -3134,6 +3144,9 @@ class GridBotBase(DcaTpBotBase):
             open_trades = list(Trade.get_trades_proxy(is_open=True))
         except Exception:
             open_trades = []
+        # 对冲回测两腿共享 Trade 表：total_margin 只统计本方向持仓，
+        # 对齐实盘「本进程全部持仓」口径（对腿保证金由对侧引擎自行计量）。
+        open_trades = self._own_side_trades(open_trades)
         seen = False
         for t in open_trades:
             is_target = trade is not None and getattr(t, "id", None) == getattr(trade, "id", None)
@@ -3622,7 +3635,10 @@ class GridBotBase(DcaTpBotBase):
             return
 
         try:
-            if list(Trade.get_trades_proxy(pair=pair, is_open=True)):
+            open_trades = self._own_side_trades(
+                Trade.get_trades_proxy(pair=pair, is_open=True)
+            )
+            if open_trades:
                 return
         except Exception:
             logger.exception(f"{GRID_TAG} [{pair}] 检查空仓状态失败，跳过空仓网格追踪")
@@ -5707,7 +5723,10 @@ class GridBotBase(DcaTpBotBase):
             return 0.0
         total_pnl = 0.0
         try:
-            trades = list(Trade.get_trades_proxy())
+            # 对冲回测两腿共享 Trade 表：只统计本方向交易，
+            # 对齐实盘「本进程 trades（单方向）」口径；同时保证
+            # _grid_unrealized_usdt 使用的 self._is_short 与持仓方向一致。
+            trades = self._own_side_trades(Trade.get_trades_proxy())
         except Exception:
             return initial
         for t in trades or []:
