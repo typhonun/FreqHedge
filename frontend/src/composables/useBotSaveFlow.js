@@ -118,7 +118,6 @@ export function useBotSaveFlow(deps) {
 
   const buildPayload = () => {
     const dir = botBaseInfo.value.direction
-    const acct = getExchangeAccount(botBaseInfo.value.exchangeAccountId)
     const dryRun = isDryRun.value
 
     // ★ scanner 模式统一守护：scannerTargets ref 在「未经扫描器确认」或「详情
@@ -259,12 +258,8 @@ export function useBotSaveFlow(deps) {
       enableShort: dir === 'short' || dir === 'both',
       hedgeMode: botBaseInfo.value.hedgeMode ?? true,
       exchangeAccountId: botBaseInfo.value.exchangeAccountId || null,
-      exchangeAccount: acct ? {
-        exchange: acct.exchange,
-        apiKey: dryRun ? '' : acct.apiKey,
-        apiSecret: dryRun ? '' : acct.apiSecret,
-        passphrase: dryRun ? '' : (acct.passphrase || ''),
-      } : null,
+      // 密钥不再经前端传输：后端按 exchangeAccountId 从账户地址簿解析快照
+      exchangeAccount: null,
       tradingMode: botBaseInfo.value.tradingMode,
       marginMode: botBaseInfo.value.marginMode,
       strategyType: strategyType.value,

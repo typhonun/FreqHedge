@@ -74,6 +74,7 @@ export const useTradeStore = defineStore("trade", {
         try {
           const config = modeStore.getRequestConfig()
           const accountStore = useExchangeAccounts()
+          await accountStore.ensureLoaded()   // 账户已迁移至后端，首次需等待拉取
           const liveBalanceRequest = botId == null && !dryRun
             ? accountStore.refreshLiveBalances(accountId)
             : null
@@ -166,6 +167,7 @@ export const useTradeStore = defineStore("trade", {
             this.profit = profit.data
             this.positions = positions.data
             const accountStore = useExchangeAccounts()
+            await accountStore.ensureLoaded()
             if (botId == null) {
               if (!dryRun) await accountStore.refreshLiveBalances()
               if (!modeStore.isCurrent(modeKey, version)) return

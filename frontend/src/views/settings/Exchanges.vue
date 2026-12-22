@@ -187,6 +187,12 @@
           />
         </el-form-item>
 
+        <el-form-item v-if="editing && !isSimulation">
+          <span class="form-tip">
+            密钥已脱敏显示，保持不变即沿用原密钥；如需更换请填写完整新密钥。
+          </span>
+        </el-form-item>
+
         <el-form-item>
           <el-checkbox v-model="form.isDefault">设为默认账户</el-checkbox>
         </el-form-item>
@@ -275,11 +281,23 @@ const rules = computed(() => ({
   alias: [{ required: true, message: '请输入账户别名', trigger: 'blur' }],
   apiKey: isSimulation.value ? [] : [
     { required: true, message: '请输入 API Key', trigger: 'blur' },
-    { min: 8, message: 'API Key 长度不正确', trigger: 'blur' },
+    {
+      validator: (_r, v, cb) =>
+        !v || String(v).startsWith('****') || String(v).length >= 8
+          ? cb()
+          : cb(new Error('API Key 长度不正确')),
+      trigger: 'blur',
+    },
   ],
   apiSecret: isSimulation.value ? [] : [
     { required: true, message: '请输入 API Secret', trigger: 'blur' },
-    { min: 8, message: 'API Secret 长度不正确', trigger: 'blur' },
+    {
+      validator: (_r, v, cb) =>
+        v === '***' || (v && String(v).length >= 8)
+          ? cb()
+          : cb(new Error('API Secret 长度不正确')),
+      trigger: 'blur',
+    },
   ],
   passphrase: needPassphrase(form.exchange)
     ? [{ required: true, message: '请输入 Passphrase', trigger: 'blur' }]
@@ -289,10 +307,7 @@ const rules = computed(() => ({
 /* ══════════════════════════════════════════════════════════════════
  * 持久化
  * ══════════════════════════════════════════════════════════════════ */
-const { accounts,
-        reload,
-        save: saveAccounts,
-} = useExchangeAccounts()
+const { accounts, reload } = useExchangeAccounts()
 const visibleAccounts = computed(() =>
   accounts.value.filter(acc => Boolean(acc.isSimulation) === isSimulation.value)
 )
@@ -305,6 +320,7 @@ const isProtectedSimulationForm = computed(() =>
  * ══════════════════════════════════════════════════════════════════ */
 const maskKey = (k) => {
   if (!k) return '—'
+  if (k.includes('****')) return k        // 后端已脱敏（****后4位），直接展示
   if (k.length <= 10) return k
   return `${k.slice(0, 6)}****${k.slice(-4)}`
 }
@@ -354,71 +370,69 @@ const handleSave = async () => {
   saving.value = true
   try {
     const isEditing = editing.value
+    // 仅当表单里是全新明文密钥时才能预检/拉钱包；编辑回显的 "***"/"****" 占位值
+    // 后端会保留旧值，此时无法在前端实测，保存后由 /accounts/{id}/refresh 兜底。
+    const hasRealSecret = !isSimulation.value
+      && form.apiSecret && form.apiSecret !== '***'
+      && String(form.apiSecret).length >= 8
 
-    if (!isSimulation.value) {
-      const request = {
+    if (hasRealSecret) {
+      await axios.post(`${API}/exchange/test-connection`, {
         exchange: form.exchange,
         apiKey: form.apiKey,
         apiSecret: form.apiSecret,
         passphrase: form.passphrase || '',
-      }
-      await axios.post(`${API}/exchange/test-connection`, request)
-      const { data } = await axios.post(`${API}/exchange/wallets`, request)
+      })
+      const { data } = await axios.post(`${API}/exchange/wallets`, {
+        exchange: form.exchange,
+        apiKey: form.apiKey,
+        apiSecret: form.apiSecret,
+        passphrase: form.passphrase || '',
+      })
       form.totalCapital = Object.values(data)
         .reduce((sum, wallet) => sum + Number(wallet.total || 0), 0)
     }
 
     const payload = {
-      ...form,
-      id: isEditing ? form.id : uid(),
+      exchange: form.exchange,
+      alias: form.alias,
+      permissions: form.permissions,
+      isDefault: form.isDefault,
+      totalCapital: Number(form.totalCapital) || 0,
       isSimulation: isSimulation.value,
       isProtected: isSimulation.value ? Boolean(form.isProtected) : false,
-      apiKey: isSimulation.value ? '' : form.apiKey,
-      apiSecret: isSimulation.value ? '' : form.apiSecret,
-      passphrase: isSimulation.value ? '' : form.passphrase,
       status: 'ok',
       lastChecked: formatNow(),
     }
-
-    // 若设为默认，先清掉其他默认
-    if (payload.isDefault) {
-      visibleAccounts.value.forEach((a) => { a.isDefault = false })
+    // 密钥字段：模拟账户清空；编辑时脱敏占位值原样回传，后端识别后保留旧值
+    if (!isSimulation.value) {
+      payload.apiKey = form.apiKey
+      payload.apiSecret = form.apiSecret
+      payload.passphrase = form.passphrase || ''
     }
 
+    let savedAccount
     if (isEditing) {
-      const idx = accounts.value.findIndex((a) => a.id === payload.id)
-      if (idx >= 0) {
-        accounts.value[idx] = payload
-      } else {
-        accounts.value.push(payload)
-      }
+      const { data } = await axios.put(
+        `${API}/exchange/accounts/${encodeURIComponent(form.id)}`, payload)
+      savedAccount = data.account
     } else {
-      if (visibleAccounts.value.length === 0) payload.isDefault = true
-      accounts.value.push(payload)
+      const { data } = await axios.post(`${API}/exchange/accounts`, {
+        id: uid(),
+        ...payload,
+      })
+      savedAccount = data.account
     }
-    saveAccounts()
 
-    // 编辑时，同步密钥到所有引用该账户的机器人
-    if (isEditing) {
+    // 实盘账户保存后顺手刷新余额（失败不阻塞）
+    if (!isSimulation.value && savedAccount?.id) {
       try {
-        await axios.post(`${API}/exchange/sync-to-bots`, {
-          accountId: payload.id,
-          account: {
-            exchange: payload.exchange,
-            apiKey: payload.apiKey,
-            apiSecret: payload.apiSecret,
-            passphrase: payload.passphrase || '',
-          },
-        })
-        ElMessage.success('已保存修改')
-      } catch (e) {
-        console.warn('[exchanges] sync to bots failed', e)
-        ElMessage.warning('已保存，但同步到机器人失败（请手动重保存机器人）')
-      }
-    } else {
-      ElMessage.success('已添加交易所')
+        await axios.post(`${API}/exchange/accounts/${encodeURIComponent(savedAccount.id)}/refresh`)
+      } catch { /* 忽略，状态页会显示 error */ }
     }
 
+    await reload()
+    ElMessage.success(isEditing ? '已保存修改' : '已添加交易所')
     dialogVisible.value = false
   } catch (e) {
     console.error(e)
@@ -433,9 +447,13 @@ const handleDelete = async (acc) => {
     ElMessage.warning('默认模拟账户不能删除，可直接编辑')
     return
   }
+  const usedBy = Number(acc.usedByBots || 0)
+  const extra = usedBy > 0
+    ? `\n注意：该账户被 ${usedBy} 个机器人引用，机器人已保存密钥快照不受影响，但后续编辑机器人时需重新选择账户。`
+    : ''
   try {
     await ElMessageBox.confirm(
-      `确认删除「${exchangeLabel(acc.exchange)} · ${acc.alias || '未命名'}」的 API 配置？`,
+      `确认删除「${exchangeLabel(acc.exchange)} · ${acc.alias || '未命名'}」的 API 配置？${extra}`,
       '删除确认',
       { type: 'warning', confirmButtonText: '删除', cancelButtonText: '取消' }
     )
@@ -443,42 +461,42 @@ const handleDelete = async (acc) => {
     return
   }
 
-  accounts.value = accounts.value.filter((a) => a.id !== acc.id)
-  if (acc.isDefault && visibleAccounts.value.length > 0) {
-    visibleAccounts.value[0].isDefault = true
+  try {
+    await axios.delete(`${API}/exchange/accounts/${encodeURIComponent(acc.id)}`)
+    await reload()
+    ElMessage.success('已删除')
+  } catch (e) {
+    ElMessage.error(e?.response?.data?.detail || '删除失败')
   }
-  saveAccounts()
-  ElMessage.success('已删除')
 }
 
-const handleSetDefault = (acc) => {
-  accounts.value.forEach((a) => { a.isDefault = a.id === acc.id })
-  saveAccounts()
-  ElMessage.success('已设为默认账户')
+const handleSetDefault = async (acc) => {
+  try {
+    await axios.put(`${API}/exchange/accounts/${encodeURIComponent(acc.id)}`, {
+      isDefault: true,
+    })
+    await reload()
+    ElMessage.success('已设为默认账户')
+  } catch (e) {
+    ElMessage.error(e?.response?.data?.detail || '设置失败')
+  }
 }
 
 const handleTest = async (acc) => {
   testingId.value = acc.id
   try {
-    if (isSimulation.value) {
+    if (isSimulation.value || !acc.apiKey) {
       acc.status = 'ok'
     } else {
-      await axios.post(`${API}/exchange/test-connection`, {
-        exchange: acc.exchange,
-        apiKey: acc.apiKey,
-        apiSecret: acc.apiSecret,
-        passphrase: acc.passphrase || '',
-      })
+      await axios.post(`${API}/exchange/accounts/${encodeURIComponent(acc.id)}/test`)
       acc.status = 'ok'
     }
     acc.lastChecked = formatNow()
-    saveAccounts()
     ElMessage.success('连接正常')
   } catch (e) {
     acc.status = 'error'
     acc.lastChecked = formatNow()
-    saveAccounts()
-    ElMessage.error('连接失败：' + (e?.message || '未知错误'))
+    ElMessage.error('连接失败：' + (e?.response?.data?.detail || e?.message || '未知错误'))
   } finally {
     testingId.value = null
   }
@@ -486,21 +504,11 @@ const handleTest = async (acc) => {
 
 const refreshRealAccountStatuses = async () => {
   if (isSimulation.value) return
-  await Promise.all(visibleAccounts.value.map(async (acc) => {
-    try {
-      await axios.post(`${API}/exchange/test-connection`, {
-        exchange: acc.exchange,
-        apiKey: acc.apiKey,
-        apiSecret: acc.apiSecret,
-        passphrase: acc.passphrase || '',
-      })
-      acc.status = 'ok'
-    } catch {
-      acc.status = 'error'
-    }
-    acc.lastChecked = formatNow()
-  }))
-  saveAccounts()
+  // 后端批量刷新余额并回写 status/totalCapital/lastChecked
+  try {
+    await axios.post(`${API}/exchange/accounts/refresh-all`)
+  } catch { /* 静默失败，列表仍展示上次状态 */ }
+  await reload()
 }
 
 onMounted(async () => {

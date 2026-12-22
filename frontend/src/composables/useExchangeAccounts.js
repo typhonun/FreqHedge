@@ -1,12 +1,16 @@
 // src/composables/useExchangeAccounts.js
+// 交易所账户地址簿：数据持久化在后端 exchange_accounts 表（密钥服务端加密），
+// 前端只拿到脱敏副本（apiSecret="***"，apiKey="****后4位"）。
+// localStorage 仅保留一次性迁移标记，不再存储账户数据。
 import { ref, computed } from 'vue'
+import axios from 'axios'
 
-import axios from "axios"
-
-const STORAGE_KEY = 'exchange_api_accounts_v1'
+const STORAGE_KEY = 'exchange_api_accounts_v1'   // 旧版 localStorage key，仅用于一次性迁移
+const MIGRATED_KEY = 'exchange_accounts_migrated_v1'
 const DEFAULT_SIM_ACCOUNT_ID = '__sim_binance_default__'
 
 const accounts = ref([])
+let loadPromise = null
 
 const createDefaultSimulationAccount = () => ({
   id: DEFAULT_SIM_ACCOUNT_ID,
@@ -24,72 +28,75 @@ const createDefaultSimulationAccount = () => ({
   lastChecked: '',
 })
 
-const ensureDefaultSimulationAccount = () => {
-  const simulationAccounts = accounts.value.filter((account) => account.isSimulation)
-  if (!simulationAccounts.length) {
-    accounts.value.push(createDefaultSimulationAccount())
-    return true
+const ensureDefaultSimulationAccount = async () => {
+  if (accounts.value.some((a) => a.isSimulation)) return
+  try {
+    await axios.post('/exchange/accounts', createDefaultSimulationAccount())
+  } catch (e) {
+    console.warn('[useExchangeAccounts] create default sim account failed', e)
   }
-  const protectedAccount = simulationAccounts.find(
-    (account) => account.id === DEFAULT_SIM_ACCOUNT_ID || account.isProtected
-  )
-  if (!protectedAccount) {
-    accounts.value.push(createDefaultSimulationAccount())
-    return true
-  }
-  let changed = false
-  if (protectedAccount.id !== DEFAULT_SIM_ACCOUNT_ID) {
-    protectedAccount.id = DEFAULT_SIM_ACCOUNT_ID
-    changed = true
-  }
-  if (protectedAccount.exchange !== 'binance') {
-    protectedAccount.exchange = 'binance'
-    changed = true
-  }
-  if (!protectedAccount.isSimulation) {
-    protectedAccount.isSimulation = true
-    changed = true
-  }
-  if (!protectedAccount.isProtected) {
-    protectedAccount.isProtected = true
-    changed = true
-  }
-  const capital = Number(protectedAccount.totalCapital || 10000)
-  if (protectedAccount.totalCapital !== capital) {
-    protectedAccount.totalCapital = capital
-    changed = true
-  }
-  return changed
 }
 
-const load = () => {
+/** 一次性迁移：把旧版 localStorage 里的账户导入后端地址簿 */
+const migrateFromLocalStorage = async () => {
+  if (localStorage.getItem(MIGRATED_KEY)) return
+  let legacy = []
   try {
-    const raw = localStorage.getItem(STORAGE_KEY)
-    accounts.value = (raw ? JSON.parse(raw) : []).map((account) => ({
-      ...account,
-      totalCapital: account.totalCapital == null ? 0 : Number(account.totalCapital),
-    }))
-    if (ensureDefaultSimulationAccount()) {
-      save()
+    legacy = JSON.parse(localStorage.getItem(STORAGE_KEY) || '[]')
+  } catch {
+    legacy = []
+  }
+  if (!Array.isArray(legacy) || !legacy.length) {
+    localStorage.setItem(MIGRATED_KEY, '1')
+    return
+  }
+  const existingIds = new Set(accounts.value.map((a) => a.id))
+  for (const acc of legacy) {
+    if (!acc?.id || existingIds.has(acc.id)) continue
+    try {
+      // 旧数据是明文，直接导入；后端 upsert 会加密落库
+      await axios.post('/exchange/accounts', acc)
+      existingIds.add(acc.id)
+    } catch (e) {
+      console.warn('[useExchangeAccounts] migrate account failed', acc?.id, e)
     }
-  } catch (e) {
-    console.warn('[useExchangeAccounts] load failed', e)
-    accounts.value = []
-    ensureDefaultSimulationAccount()
-    save()
   }
+  localStorage.setItem(MIGRATED_KEY, '1')
+  localStorage.removeItem(STORAGE_KEY)
 }
 
-const save = () => {
-  try {
-    ensureDefaultSimulationAccount()
-    localStorage.setItem(STORAGE_KEY, JSON.stringify(accounts.value))
-  } catch (e) {
-    console.warn('[useExchangeAccounts] save failed', e)
-  }
+const load = async () => {
+  const { data } = await axios.get('/exchange/accounts')
+  accounts.value = (data?.accounts || []).map((a) => ({
+    ...a,
+    totalCapital: a.totalCapital == null ? 0 : Number(a.totalCapital),
+  }))
+  await ensureDefaultSimulationAccount()
+  await migrateFromLocalStorage()
+  // 迁移/补默认账户后重新拉一次，保证 accounts 与后端一致
+  const { data: fresh } = await axios.get('/exchange/accounts')
+  accounts.value = (fresh?.accounts || []).map((a) => ({
+    ...a,
+    totalCapital: a.totalCapital == null ? 0 : Number(a.totalCapital),
+  }))
 }
 
-const reload = () => load()
+/** 幂等加载：多组件并发调用只发一次请求 */
+const ensureLoaded = () => {
+  if (!loadPromise) {
+    loadPromise = load().catch((e) => {
+      console.warn('[useExchangeAccounts] load failed', e)
+      accounts.value = []
+    }).finally(() => { loadPromise = null })
+  }
+  return loadPromise
+}
+
+const reload = async () => {
+  await ensureLoaded()
+  await load()
+}
+
 const defaultAccount = computed(() => accounts.value.find((a) => a.isDefault) || null)
 const getById = (id) => accounts.value.find((a) => a.id === id) || null
 const totalCapital = (isSimulation, accountId = null) => {
@@ -99,27 +106,42 @@ const totalCapital = (isSimulation, accountId = null) => {
     .reduce((sum, account) => sum + Math.max(0, Number(account.totalCapital) || 0), 0)
   return total
 }
+
+/**
+ * 刷新实盘账户余额：后端逐个拉钱包并回写 totalCapital/status。
+ * accountId 传 null/undefined 刷新全部实盘账户。
+ */
 const refreshLiveBalances = async (accountId = null) => {
-  await Promise.allSettled(accounts.value
-    .filter((account) => !account.isSimulation
-      && (accountId == null || account.id === accountId)
-      && account.apiKey && account.apiSecret)
-    .map(async (account) => {
-      const { data } = await axios.post('/exchange/wallets', {
-        exchange: account.exchange,
-        apiKey: account.apiKey,
-        apiSecret: account.apiSecret,
-        passphrase: account.passphrase || '',
-      })
-      account.totalCapital = Object.values(data)
-        .reduce((sum, wallet) => sum + Number(wallet.total || 0), 0)
-    }))
-  save()
+  if (accountId != null) {
+    const acc = getById(accountId)
+    if (!acc || acc.isSimulation || !acc.apiKey) return
+    try {
+      const { data } = await axios.post(`/exchange/accounts/${encodeURIComponent(accountId)}/refresh`)
+      if (data?.account) {
+        const idx = accounts.value.findIndex((a) => a.id === accountId)
+        if (idx >= 0) accounts.value[idx] = { ...accounts.value[idx], ...data.account }
+      }
+    } catch (e) {
+      console.warn('[useExchangeAccounts] refresh balance failed', accountId, e)
+    }
+    return
+  }
+  try {
+    const { data } = await axios.post('/exchange/accounts/refresh-all')
+    if (data?.accounts) {
+      accounts.value = data.accounts.map((a) => ({
+        ...a,
+        totalCapital: a.totalCapital == null ? 0 : Number(a.totalCapital),
+      }))
+    }
+  } catch (e) {
+    console.warn('[useExchangeAccounts] refresh all balances failed', e)
+  }
 }
 
-load()
-
 export function useExchangeAccounts() {
+  // 首次使用时触发拉取（调用方均在登录守卫之后，不会在未登录页发请求）
+  ensureLoaded()
   return {
     accounts,
     defaultAccount,
@@ -127,6 +149,8 @@ export function useExchangeAccounts() {
     refreshLiveBalances,
     getById,
     reload,
-    save,
+    ensureLoaded,
+    // 兼容旧调用：账户已由后端持久化，save 不再需要
+    save: () => {},
   }
 }

@@ -30,6 +30,8 @@ Freqtrade + strategy classes (DcaTpLong/Short, GridBotLong/Short, HedgeGridBackt
 
 Key runtime settings come from environment variables loaded in `backend/config/settings.py` (process env > `backend/.env` > defaults). `FREQHEDGE_SECRET_KEY` is mandatory at import time; `FREQHEDGE_RPC_JWT_SECRET`, `FREQHEDGE_RPC_WS_TOKEN`, and `FREQHEDGE_SERVICE_TOKEN` fall back to random values when unset (fine for local dev, must be fixed in production so restarts keep instance configs valid). `FREQHEDGE_FREQTRADE_DIR`, `FREQHEDGE_DATA_DIR`, and `FREQHEDGE_STRATEGIES_DIR` control filesystem layout and are overridden to container paths in `docker-compose.yml`.
 
+Exchange API accounts live in the `exchange_accounts` table (dcatp.db) via `ExchangeAccountService`; `apiSecret`/`passphrase` are Fernet-encrypted at rest (`app/core/crypto.py`, key = `FREQHEDGE_ENCRYPTION_KEY`). The frontend only ever receives masked values (`apiSecret="***"`, `apiKey="****last4"`); credential-needing operations (`test`, `balance`, `refresh`, bot save) resolve secrets server-side by `exchangeAccountId`. Saving a bot makes `BotManager._resolve_exchange_account` snapshot the account into `bots.exchangeAccountJson`, so deleting an account does not break existing bots. Legacy localStorage accounts (`exchange_api_accounts_v1`) are migrated once on first load.
+
 ---
 
 ## 1. Strategy type routing (`strategyType` is the only branching field)

@@ -148,6 +148,35 @@ def _migrate():
 _ensure_table()
 _migrate()
 
+
+def _resolve_exchange_account(base: dict) -> dict:
+    """确定写入 bots.exchangeAccountJson 的账户快照。
+
+    优先使用 payload 显式携带的明文 exchangeAccount（如 sync-to-bots 推送）；
+    否则按 exchangeAccountId 从 exchange_accounts 地址簿解析（前端已不回传密钥）。
+    """
+    acct = base.get("exchangeAccount")
+    if isinstance(acct, dict) and acct.get("apiKey") \
+            and acct.get("apiSecret") not in (None, "", "***"):
+        return acct
+    account_id = base.get("exchangeAccountId")
+    if account_id:
+        try:
+            from app.services.exchange_account_service import ExchangeAccountService
+            from app.database import SessionLocal
+            db = SessionLocal()
+            try:
+                creds = ExchangeAccountService.get_credentials(db, str(account_id))
+            finally:
+                db.close()
+            # 账户存在即采用（模拟账户 apiKey 为空也要带上 exchange 名，
+            # 否则 config 生成会回退 binance，导致非币安模拟盘行情源错误）
+            if creds:
+                return creds
+        except Exception as e:
+            print(f"[bot] resolve exchange account {account_id} failed: {e}")
+    return acct if isinstance(acct, dict) else {}
+
 _alloc_lock = threading.Lock()
 
 
@@ -434,7 +463,7 @@ class BotManager:
                     extra_config_json,          # ★ 新增
                     strategy_type,
                     base.get("exchangeAccountId"),
-                    json.dumps(encrypt_account(base.get("exchangeAccount") or {})),
+                    json.dumps(encrypt_account(_resolve_exchange_account(base))),
 
                     base.get("tradingMode", BOT_DEFAULTS["tradingMode"]),
                     base.get("marginMode", BOT_DEFAULTS["marginMode"]),
@@ -514,7 +543,7 @@ class BotManager:
                     extra_config_json,          # ★ 新增
                     strategy_type,
                     base.get("exchangeAccountId"),
-                    json.dumps(encrypt_account(base.get("exchangeAccount") or {})),
+                    json.dumps(encrypt_account(_resolve_exchange_account(base))),
                     base.get("tradingMode", BOT_DEFAULTS["tradingMode"]),
                     base.get("marginMode", BOT_DEFAULTS["marginMode"]),
                     int(base.get("hedgeMode", False)),

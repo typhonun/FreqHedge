@@ -9,6 +9,7 @@ import threading
 from contextlib import asynccontextmanager
 from config.settings import CORS_ORIGINS
 from app.models import user as _user_model  # noqa 确保建表
+from app.models import exchange_account as _exchange_account_model  # noqa 确保建表
 from app.api import auth
 from app.api.auth import get_current_user, require_auth_or_service_callback
 from app.api.chart import cache_refresh_loop

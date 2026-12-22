@@ -554,17 +554,15 @@ const loadLiveBalance = async () => {
 
   botBaseInfo.value.capital = null
   const account = getExchangeAccount(botBaseInfo.value.exchangeAccountId)
-  if (!account?.apiKey || !account?.apiSecret) return
+  // 密钥已收归后端地址簿，前端拿不到明文；余额由后端用库存密钥查询
+  if (!account || account.isSimulation || !account.apiKey) return
 
   liveBalanceLoading.value = true
   try {
-    const { data } = await axios.post(`${API}/exchange/balance`, {
-      exchange: account.exchange,
-      apiKey: account.apiKey,
-      apiSecret: account.apiSecret,
-      passphrase: account.passphrase || '',
-      tradingMode: botBaseInfo.value.tradingMode,
-    })
+    const { data } = await axios.post(
+      `${API}/exchange/accounts/${encodeURIComponent(account.id)}/balance`,
+      { tradingMode: botBaseInfo.value.tradingMode },
+    )
     liveAvailableBalance.value = Number(data.free || 0)
 
     // ★ 优化：如果是新建草稿，拉到余额后自动填满最大资金
@@ -1143,7 +1141,7 @@ watch(botId, (newId, oldId) => {
 })
 
 onMounted(async () => {
-  reloadExchangeAccounts()
+  await reloadExchangeAccounts()
   try { await fetchBots({ force: true }) } catch (e) { /* 占用信息仅用于灰化，后端仍兜底校验 */ }
   if (!isEdit.value && !isCopy.value) {
     const account = exchangeAccounts.value.find(item => item.isDefault)
