@@ -3254,12 +3254,15 @@ class GridBotBase(DcaTpBotBase):
             days = self._smart_range_days()
             if daily is not None and not daily.empty:
                 daily = daily[["date", "low", "high"]].copy()
+                # shift(1)：日线 rolling 含当日 K 线，merge_informative_pair
+                # 会把当日值 ffill 到当日全部分钟K → 无 shift 存在未来函数；
+                # 与下方 _historical_grid_bounds 兜底分支的 shift(1) 口径一致。
                 daily["grid_lower"] = daily["low"].rolling(
                     window=days, min_periods=days
-                ).min() * 0.99
+                ).min().shift(1) * 0.99
                 daily["grid_upper"] = daily["high"].rolling(
                     window=days, min_periods=days
-                ).max() * 1.01
+                ).max().shift(1) * 1.01
                 dataframe = merge_informative_pair(
                     dataframe,
                     daily[["date", "grid_lower", "grid_upper"]],
