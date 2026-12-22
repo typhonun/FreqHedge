@@ -343,6 +343,7 @@ class GridBotBase(DcaTpBotBase):
         self._last_candle_str = {}
         self._last_flat_trailing_candle = {}
         self._pending_reduce = {}  # {trade_id: set([idx1, idx2])}
+        self._reduce_stale_count = {}  # {trade_id: int} 减仓单连续无订单回调的K线数
         self._pending_add = {}  # {trade_id: {"idx": list, "timestamp": float}}
         self._full_reduce_retry_after = {}  # {trade_id: unix timestamp}
         self._margin_limit_active = {}  # {pair: set(['pair','total'])} 保证金占用限制命中状态（用于限频日志）
@@ -4173,8 +4174,11 @@ class GridBotBase(DcaTpBotBase):
             # There is then no cancellation callback to clear this in-memory/
             # persisted marker, so recover it on the next adjustment cycle.
             if pending_reduce_set:
+                stale_cnt = self._reduce_stale_count.get(trade.id, 0) + 1
+                self._reduce_stale_count[trade.id] = stale_cnt
                 logger.warning(
-                    f"{GRID_TAG} 清理无订单的遗留减仓状态 | pending={sorted(pending_reduce_set)}"
+                    f"{GRID_TAG} 清理无订单的遗留减仓状态 | pending={sorted(pending_reduce_set)} | "
+                    f"连续无订单={stale_cnt}"
                 )
                 deferred_reduce = self._get(trade, "grid_deferred_reduce", [])
                 if isinstance(deferred_reduce, str):
@@ -4280,6 +4284,7 @@ class GridBotBase(DcaTpBotBase):
                 if not to_close:
                     # 已无可减仓格位（价格已回撤到各自止盈线之外），清空旧批次。
                     self._set(trade, "grid_deferred_reduce", [])
+                    self._reduce_stale_count.pop(trade.id, None)
                     return None
 
                 try:
@@ -4347,6 +4352,32 @@ class GridBotBase(DcaTpBotBase):
                 batch_idxs = {int(item[0]) for item in to_close}
                 position_idxs = {int(k) for k in positions.keys()}
                 covers_all_slots = bool(position_idxs) and batch_idxs == position_idxs
+
+                # ★ 兜底：减仓单连续多根 K 线"返回了 stake 但无任何订单回调"
+                #   （freqtrade 精度/最小剩余额护栏会静默丢弃负调整，不下单
+                #   也不触发 cancelled/rejected），deferred 机制无法自愈，
+                #   超过阈值直接升级整笔平仓，避免仓位永久死锁。
+                stale_after = self._cfg_int(g, "reduce_stale_escalate_candles", 3)
+                if (
+                        stale_after > 0
+                        and self._reduce_stale_count.get(trade.id, 0) >= stale_after
+                        and actual_amount > 0
+                        and trade_stake > 0
+                ):
+                    logger.warning(
+                        f"{GRID_TAG} 减仓单连续 {self._reduce_stale_count[trade.id]} 根K线"
+                        f"未生成订单，升级为整笔平仓 | Pair={trade.pair} | "
+                        f"批次数量={requested_qty:.6f} | 实际持仓={actual_amount:.6f} | "
+                        f"格位数={len(positions)}"
+                    )
+                    self._pending_reduce.pop(trade.id, None)
+                    self._set(trade, "grid_pending_reduce", [])
+                    self._set(trade, "grid_deferred_reduce", [])
+                    self._set(trade, "grid_cleanup_pending", True)
+                    return self._request_full_exit(
+                        trade, "grid_reduce_full_stale", current_time,
+                        executable_price, trade_stake, kwargs,
+                    )
 
                 # 真·账本虚增护栏：仅当"单个格位"的账本数量就覆盖全部实际持仓、
                 # 且账本里还残留其它格位时才跳过（说明账本数量不可信）。
@@ -4430,6 +4461,7 @@ class GridBotBase(DcaTpBotBase):
                             and (
                                     exec_info["would_leave_unexitable_remainder"]
                                     or exec_info["would_leave_precision_remainder"]
+                                    or exec_info["freqtrade_would_reject"]
                             )
                     )
                     if len(positions) == 1 and leaves_untradeable_tail and trade_stake > 0:
@@ -4445,6 +4477,27 @@ class GridBotBase(DcaTpBotBase):
                         )
                         return self._request_full_exit(
                             trade, "grid_reduce_tail_cleanup", current_time,
+                            executable_price, trade_stake, kwargs,
+                        )
+
+                    # 批次已覆盖全部格位却仍不可成交：deferred 无法再合并新格位，
+                    # 只会把同一批格位无限重试，直接升级整笔平仓。
+                    if covers_all_slots and trade_stake > 0:
+                        self._pending_reduce.pop(trade.id, None)
+                        self._set(trade, "grid_pending_reduce", [])
+                        self._set(trade, "grid_deferred_reduce", [])
+                        self._set(trade, "grid_cleanup_pending", True)
+                        logger.warning(
+                            f"{GRID_TAG} 减仓批次覆盖全部格位但无法形成可成交数量，"
+                            f"按整笔平仓处理 | Pair={trade.pair} | "
+                            f"可成交数量={exec_info['executable_qty']:.6f} | "
+                            f"最小数量={exec_info['min_qty']:.6f} | "
+                            f"剩余名义价值={exec_info['remaining_qty'] * executable_price:.6f} | "
+                            f"freqtrade静默拒绝={exec_info['freqtrade_would_reject']} | "
+                            f"格位数={len(positions)}"
+                        )
+                        return self._request_full_exit(
+                            trade, "grid_reduce_full", current_time,
                             executable_price, trade_stake, kwargs,
                         )
 
@@ -4690,6 +4743,7 @@ class GridBotBase(DcaTpBotBase):
             # 清理挂起的减仓状态（避免下一根 K 线进入 pending 死循环）
             if trade.id in self._pending_reduce:
                 self._pending_reduce.pop(trade.id, None)
+            self._reduce_stale_count.pop(trade.id, None)
             self._set(trade, "grid_pending_reduce", [])
             # 清理挂起的加仓状态
             if trade.id in self._pending_add:
@@ -4717,6 +4771,7 @@ class GridBotBase(DcaTpBotBase):
                     or ""
             )
             reason = str(raw_reason).strip().lower()
+            self._reduce_stale_count.pop(trade.id, None)
             entry_price = float(getattr(order, "average", None) or trade.open_rate or 0.0)
             qty = self._order_filled_quantity(order)
 
@@ -5474,6 +5529,7 @@ class GridBotBase(DcaTpBotBase):
             super().order_cancelled(pair, trade, order, current_time, **kwargs)
         except Exception:
             pass
+        self._reduce_stale_count.pop(trade.id, None)
         if trade.id in self._pending_reduce:
             self._pending_reduce.pop(trade.id, None)
             self._set(trade, "grid_pending_reduce", [])
@@ -5493,6 +5549,7 @@ class GridBotBase(DcaTpBotBase):
             super().order_rejected(pair, trade, order, current_time, **kwargs)
         except Exception:
             pass
+        self._reduce_stale_count.pop(trade.id, None)
         if trade.id in self._pending_reduce:
             self._pending_reduce.pop(trade.id, None)
             self._set(trade, "grid_pending_reduce", [])
@@ -5896,6 +5953,29 @@ class GridBotBase(DcaTpBotBase):
         )
         order_cost = executable_qty * close_price
         below_min_cost = min_cost > 0 and order_cost + 1e-12 < min_cost
+
+        # ★ freqtrade 对负仓位调整有一道静默护栏（实盘 freqtradebot.py /
+        #   回测 backtesting.py 同逻辑）：减仓后剩余名义价值低于交易对
+        #   最小 stake 时直接 return trade，不下单也无任何回调。
+        #   回测不向 adjust_trade_position 透传 min_exit_stake，这里按
+        #   freqtrade 同款参数自行推导，避免策略判定可成交而 freqtrade
+        #   静默丢弃，造成"每根K线重复触发却永不成交"的死锁。
+        freqtrade_min_stake = min_exit_stake
+        if freqtrade_min_stake <= 0:
+            try:
+                if exchange is not None and hasattr(exchange, "get_min_pair_stake_amount"):
+                    freqtrade_min_stake = float(
+                        exchange.get_min_pair_stake_amount(trade.pair, close_price, -0.1) or 0.0
+                    )
+            except Exception:
+                freqtrade_min_stake = 0.0
+        remaining_notional = remaining_qty * close_price
+        freqtrade_would_reject = (
+                freqtrade_min_stake > 0
+                and remaining_notional != 0
+                and remaining_notional < freqtrade_min_stake
+        )
+
         ok = not (
                 requested_qty < min_qty
                 or executable_qty < min_qty
@@ -5903,9 +5983,11 @@ class GridBotBase(DcaTpBotBase):
                 or below_min_cost
                 or would_leave_unexitable_remainder
                 or would_leave_precision_remainder
+                or freqtrade_would_reject
         )
         return {
             "ok": ok,
+            "freqtrade_would_reject": freqtrade_would_reject,
             "requested_qty": requested_qty,
             "min_qty": min_qty,
             "min_cost": min_cost,
