@@ -7,18 +7,6 @@
 
       <div class="setting-row">
         <div class="setting-label">
-          <div class="setting-title">主题模式</div>
-          <div class="setting-desc">选择界面配色，跟随系统会自动根据操作系统切换</div>
-        </div>
-        <el-radio-group v-model="prefs.theme" size="default">
-          <el-radio-button value="dark">深色</el-radio-button>
-          <el-radio-button value="light">浅色</el-radio-button>
-          <el-radio-button value="auto">跟随系统</el-radio-button>
-        </el-radio-group>
-      </div>
-
-      <div class="setting-row">
-        <div class="setting-label">
           <div class="setting-title">主题色</div>
           <div class="setting-desc">用于按钮、链接、选中状态等</div>
         </div>
@@ -36,24 +24,10 @@
 
       <div class="setting-row">
         <div class="setting-label">
-          <div class="setting-title">界面密度</div>
-          <div class="setting-desc">紧凑模式会减少间距，一屏显示更多内容</div>
+          <div class="setting-title">界面主题</div>
+          <div class="setting-desc">当前仅支持深色主题</div>
         </div>
-        <el-radio-group v-model="prefs.density" size="default">
-          <el-radio-button value="comfortable">舒适</el-radio-button>
-          <el-radio-button value="compact">紧凑</el-radio-button>
-        </el-radio-group>
-      </div>
-
-      <div class="setting-row">
-        <div class="setting-label">
-          <div class="setting-title">语言</div>
-          <div class="setting-desc">界面显示语言</div>
-        </div>
-        <el-select v-model="prefs.language" style="width: 180px">
-          <el-option label="简体中文" value="zh-CN" />
-          <el-option label="English" value="en-US" />
-        </el-select>
+        <el-tag type="info" effect="plain">深色</el-tag>
       </div>
     </div>
 
@@ -78,7 +52,7 @@
       <div class="setting-row">
         <div class="setting-label">
           <div class="setting-title">默认投入资金 (USDT)</div>
-          <div class="setting-desc">新建机器人时的默认资金</div>
+          <div class="setting-desc">新建模拟盘机器人时的默认资金</div>
         </div>
         <el-input-number
           v-model="prefs.defaultCapital"
@@ -91,7 +65,7 @@
       <div class="setting-row">
         <div class="setting-label">
           <div class="setting-title">默认开仓金额 (USDT)</div>
-          <div class="setting-desc">每笔交易的开仓金额</div>
+          <div class="setting-desc">新建机器人时的默认单笔开仓金额</div>
         </div>
         <el-input-number
           v-model="prefs.defaultStakeAmount"
@@ -99,22 +73,6 @@
           :step="10"
           style="width: 180px"
         />
-      </div>
-
-      <div class="setting-row">
-        <div class="setting-label">
-          <div class="setting-title">默认 Dry Run 模式</div>
-          <div class="setting-desc">新建机器人时默认使用模拟盘</div>
-        </div>
-        <el-switch v-model="prefs.defaultDryRun" />
-      </div>
-
-      <div class="setting-row">
-        <div class="setting-label">
-          <div class="setting-title">下单前二次确认</div>
-          <div class="setting-desc">手动下单或平仓时弹出确认对话框</div>
-        </div>
-        <el-switch v-model="prefs.confirmBeforeOrder" />
       </div>
     </div>
 
@@ -125,7 +83,7 @@
       <div class="setting-row">
         <div class="setting-label">
           <div class="setting-title">默认回测区间</div>
-          <div class="setting-desc">进入机器人配置页时默认选择的历史区间</div>
+          <div class="setting-desc">新建机器人且无历史记录时，回测默认选择的天数</div>
         </div>
         <el-select v-model="prefs.defaultBacktestRange" style="width: 180px">
           <el-option label="7 天" value="7" />
@@ -140,7 +98,7 @@
       <div class="setting-row">
         <div class="setting-label">
           <div class="setting-title">收益展示周期</div>
-          <div class="setting-desc">机器人列表和详情页的默认统计周期</div>
+          <div class="setting-desc">仪表盘收益曲线的默认统计周期</div>
         </div>
         <el-select v-model="prefs.profitPeriod" style="width: 180px">
           <el-option label="今日" value="today" />
@@ -152,19 +110,8 @@
 
       <div class="setting-row">
         <div class="setting-label">
-          <div class="setting-title">K 线主图类型</div>
-          <div class="setting-desc">图表默认显示方式</div>
-        </div>
-        <el-radio-group v-model="prefs.chartType" size="default">
-          <el-radio-button value="candle">蜡烛图</el-radio-button>
-          <el-radio-button value="line">分时线</el-radio-button>
-        </el-radio-group>
-      </div>
-
-      <div class="setting-row">
-        <div class="setting-label">
           <div class="setting-title">列表自动刷新</div>
-          <div class="setting-desc">机器人列表页面自动刷新间隔</div>
+          <div class="setting-desc">机器人列表与仪表盘的数据自动刷新间隔，关闭则仅手动刷新</div>
         </div>
         <el-select v-model="prefs.autoRefresh" style="width: 180px">
           <el-option label="关闭" :value="0" />
@@ -176,16 +123,20 @@
       </div>
     </div>
 
-    <!-- 通知偏好 -->
+    <!-- 通知偏好（待开发） -->
     <div class="card">
-      <h2 class="card-title">通知偏好</h2>
+      <h2 class="card-title">
+        通知偏好
+        <el-tag type="warning" size="small" effect="plain" style="margin-left: 8px">待开发</el-tag>
+      </h2>
+      <p class="card-desc">通知通道（邮件 / Telegram / Webhook）尚未接入，以下开关暂不生效。</p>
 
       <div class="setting-row">
         <div class="setting-label">
           <div class="setting-title">止盈止损提醒</div>
           <div class="setting-desc">触发止盈/止损时发送通知</div>
         </div>
-        <el-switch v-model="prefs.notifyRiskTrigger" />
+        <el-switch v-model="prefs.notifyRiskTrigger" disabled />
       </div>
 
       <div class="setting-row">
@@ -193,7 +144,7 @@
           <div class="setting-title">开平仓提醒</div>
           <div class="setting-desc">每次开仓/平仓时发送通知</div>
         </div>
-        <el-switch v-model="prefs.notifyOrder" />
+        <el-switch v-model="prefs.notifyOrder" disabled />
       </div>
 
       <div class="setting-row">
@@ -201,7 +152,15 @@
           <div class="setting-title">机器人异常提醒</div>
           <div class="setting-desc">机器人停止、报错时发送通知</div>
         </div>
-        <el-switch v-model="prefs.notifyBotError" />
+        <el-switch v-model="prefs.notifyBotError" disabled />
+      </div>
+
+      <div class="setting-row">
+        <div class="setting-label">
+          <div class="setting-title">每日收益报告</div>
+          <div class="setting-desc">每天定时推送账户收益汇总</div>
+        </div>
+        <el-switch v-model="prefs.notifyDailyReport" disabled />
       </div>
     </div>
 
@@ -216,10 +175,12 @@
 </template>
 
 <script setup>
-import { reactive, ref, onMounted } from 'vue'
+import { ref, onMounted } from 'vue'
 import { ElMessage, ElMessageBox } from 'element-plus'
+import { usePrefStore } from '@/stores/prefStore'
 
-const STORAGE_KEY = 'user_preferences_v1'
+const prefStore = usePrefStore()
+const prefs = prefStore.prefs   // 直接编辑 store 中的响应式对象
 
 const presetColors = [
   { label: '默认蓝', value: '#2bbdf6' },
@@ -229,59 +190,13 @@ const presetColors = [
   { label: '玫红',   value: '#ec4899' },
 ]
 
-const defaultPrefs = {
-  // 外观
-  theme: 'dark',
-  primaryColor: '#2bbdf6',
-  density: 'comfortable',
-  language: 'zh-CN',
-
-  // 交易偏好
-  defaultLeverage: 10,
-  defaultCapital: 100,
-  defaultStakeAmount: 10,
-  defaultDryRun: true,
-  confirmBeforeOrder: true,
-
-  // 数据与展示
-  defaultBacktestRange: '60',
-  profitPeriod: 'all',
-  chartType: 'candle',
-  autoRefresh: 10,
-
-  // 通知
-  notifyRiskTrigger: true,
-  notifyOrder: false,
-  notifyBotError: true,
-  notifyDailyReport: false,
-}
-
-const prefs = reactive({ ...defaultPrefs })
 const saving = ref(false)
-
-const loadPrefs = () => {
-  try {
-    const raw = localStorage.getItem(STORAGE_KEY)
-    if (!raw) return
-    const obj = JSON.parse(raw)
-    Object.assign(prefs, defaultPrefs, obj)
-  } catch (e) {
-    console.warn('[preferences] load failed', e)
-  }
-}
-
-const applyTheme = () => {
-  // 简单示例：只处理 primary color，dark/light 由你的全局 theme 系统处理
-  document.documentElement.style.setProperty('--primary-color', prefs.primaryColor)
-}
 
 const handleSave = async () => {
   saving.value = true
   try {
-    // 模拟保存延迟
-    await new Promise((r) => setTimeout(r, 300))
-    localStorage.setItem(STORAGE_KEY, JSON.stringify(prefs))
-    applyTheme()
+    await new Promise((r) => setTimeout(r, 200))
+    prefStore.save()
     ElMessage.success('偏好已保存')
   } catch (e) {
     console.error(e)
@@ -301,15 +216,12 @@ const handleReset = async () => {
   } catch {
     return
   }
-  Object.assign(prefs, defaultPrefs)
-  localStorage.removeItem(STORAGE_KEY)
-  applyTheme()
+  prefStore.reset()
   ElMessage.success('已恢复默认')
 }
 
 onMounted(() => {
-  loadPrefs()
-  applyTheme()
+  if (!prefStore.loaded) prefStore.load()
 })
 </script>
 
@@ -328,10 +240,16 @@ onMounted(() => {
 }
 
 .card-title {
-  margin: 0 0 20px;
+  margin: 0 0 8px;
   font-size: 16px;
   font-weight: 600;
   color: var(--text-main);
+}
+
+.card-desc {
+  margin: 0 0 8px;
+  font-size: 12px;
+  color: var(--text-muted);
 }
 
 /* 每行设置项 */
@@ -348,7 +266,7 @@ onMounted(() => {
   padding-bottom: 0;
 }
 .setting-row:first-of-type {
-  padding-top: 0;
+  padding-top: 8px;
 }
 
 .setting-label {

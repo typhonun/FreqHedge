@@ -22,6 +22,7 @@ import {
   startDownload,
 } from '@/api/backtest.js'
 import { logger } from '@/utils/logger'
+import { usePrefStore } from '@/stores/prefStore'
 
 const STORAGE_KEY = 'backtest_range_v1'
 const STORAGE_KEY_NEW = 'backtest_range_new_v1'
@@ -33,10 +34,11 @@ function fmtYMD(d) {
   return `${y}${m}${day}`
 }
 
-function defaultRange() {
+function defaultRange(days = 60) {
+  const span = Number(days) > 0 ? Number(days) : 60
   const end = new Date()
   const start = new Date()
-  start.setDate(end.getDate() - 60)
+  start.setDate(end.getDate() - span)
   return [fmtYMD(start), fmtYMD(end)]
 }
 
@@ -108,9 +110,16 @@ export function useBacktestJobs(deps) {
   } = deps
 
   // ── 回测区间状态 ──
-  const rangePreset = ref('60')
+  // 「偏好-默认回测区间」仅在无该 bot 历史记录时生效；rangePreset 初始值与之一致
+  const prefDays = computed(() => {
+    const d = Number(usePrefStore().prefs.defaultBacktestRange)
+    return [7, 30, 60, 90, 180, 365].includes(d) ? d : 60
+  })
+  const rangePreset = ref(String(prefDays.value))
   const currentBotIdForStorage = computed(() => botId.value || null)
-  const backtestRange = ref(loadSavedRange(currentBotIdForStorage.value) || defaultRange())
+  const backtestRange = ref(
+    loadSavedRange(currentBotIdForStorage.value) || defaultRange(prefDays.value)
+  )
   const customStart = ref('')
   const customEnd = ref('')
 
@@ -143,7 +152,7 @@ export function useBacktestJobs(deps) {
   )
 
   const onBacktestRangeChange = (val) => {
-    const next = val || defaultRange()
+    const next = val || defaultRange(prefDays.value)
     backtestRange.value = next
     saveRange(currentBotIdForStorage.value, next)
   }
@@ -204,7 +213,7 @@ export function useBacktestJobs(deps) {
   const inferPresetFromRange = () => {
     const r = backtestRange.value
     if (!Array.isArray(r) || r.length !== 2) {
-      rangePreset.value = '60'
+      rangePreset.value = String(prefDays.value)
       return
     }
     const [startStr, endStr] = r
@@ -922,7 +931,7 @@ export function useBacktestJobs(deps) {
     }
 
     if (!backtestRange.value || backtestRange.value.length !== 2) {
-      backtestRange.value = defaultRange()
+      backtestRange.value = defaultRange(prefDays.value)
     }
 
     const synced = getSyncConfig ? await getSyncConfig({ silent: false }) : true
@@ -1136,7 +1145,7 @@ export function useBacktestJobs(deps) {
       return
     }
     if (!backtestRange.value || backtestRange.value.length !== 2) {
-      backtestRange.value = defaultRange()
+      backtestRange.value = defaultRange(prefDays.value)
     }
     if (!botId.value) {
       ElMessage.warning('请先保存机器人')

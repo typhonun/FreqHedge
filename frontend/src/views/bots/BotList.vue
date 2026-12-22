@@ -300,6 +300,7 @@ import {
 import { ElMessage, ElMessageBox } from 'element-plus'
 import { useBotStore } from '@/stores/botStore.js'
 import { useModeStore } from '@/stores/modeStore'
+import { usePrefStore } from '@/stores/prefStore'
 import StrategySelectDialog from '@/components/common/StrategySelectDialog.vue'
 import axios from 'axios'
 const API = ''
@@ -628,11 +629,19 @@ const removeComboGroup = (index) => {
 // ==========================================
 let refreshTimer = null
 
+// 「偏好-列表自动刷新」：0=关闭，仅手动刷新；变更即时生效
+const prefStore = usePrefStore()
+const pollMs = computed(() => {
+  const sec = Number(prefStore.prefs.autoRefresh) || 0
+  return sec > 0 ? sec * 1000 : 0
+})
+
 const startTimer = () => {
   stopTimer()
+  if (pollMs.value <= 0) return
   refreshTimer = setInterval(() => {
     fetchBots({ force: true })
-  }, 10000)
+  }, pollMs.value)
 }
 
 const stopTimer = () => {
@@ -648,6 +657,8 @@ onMounted(async () => {
 })
 
 onUnmounted(stopTimer)
+
+watch(pollMs, () => { stopTimer(); startTimer() })
 
 watch(modeStore.mode, async () => {
   filterStatus.value = 'all'

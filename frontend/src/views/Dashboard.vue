@@ -67,12 +67,14 @@ import { useTradeStore } from '@/stores/tradeStore'
 import { useModeStore } from '@/stores/modeStore'
 import { useBotStore } from '@/stores/botStore'
 import { useExchangeAccounts } from '@/composables/useExchangeAccounts'
+import { usePrefStore } from '@/stores/prefStore'
 
 const router = useRouter()
 const store = useTradeStore()
 const modeStore = useModeStore()
 const botStore = useBotStore()
 const exchangeStore = useExchangeAccounts()
+const prefStore = usePrefStore()
 
 // 两个独立的下拉框
 const accountSelected = ref('__total__')
@@ -80,7 +82,14 @@ const profitSelected = ref('__total__')
 
 // 新增：记录当前曲线选择的周期
 const currentPeriod = ref('1D')
-const profitPeriod = ref('ALL')
+// 「偏好-收益展示周期」→ 后端 period 值（today→1D, 7d→7D, 30d→30D, all→ALL）
+const PROFIT_PERIOD_MAP = { today: '1D', '7d': '7D', '30d': '30D', all: 'ALL' }
+const profitPeriod = ref(PROFIT_PERIOD_MAP[prefStore.prefs.profitPeriod] || 'ALL')
+// 「偏好-列表自动刷新」：0=关闭轮询，仅手动刷新
+const pollMs = computed(() => {
+  const sec = Number(prefStore.prefs.autoRefresh) || 0
+  return sec > 0 ? sec * 1000 : 0
+})
 
 const botList = computed(() => [
   ...botStore.state.bots.map(b => ({ id: b.id, name: b.name })),
@@ -158,14 +167,16 @@ const onProfitPeriodChange = async (p) => {
 const startTimers = () => {
   stopTimers()
 
-  // 定时器里只刷新 1D 的曲线；ALL 不参与轮询
-  timer = setInterval(async () => {
-    await refreshAccountAll()
-    // 仅当用户停留在非 ALL 档位时才轮询刷新
-    if (profitPeriod.value !== 'ALL') {
-      await refreshProfitCurve()
-    }
-  }, 15000)
+  // 主数据轮询间隔跟随「偏好-自动刷新」；0 表示关闭，仅手动刷新
+  if (pollMs.value > 0) {
+    timer = setInterval(async () => {
+      await refreshAccountAll()
+      // 仅当用户停留在非 ALL 档位时才轮询刷新
+      if (profitPeriod.value !== 'ALL') {
+        await refreshProfitCurve()
+      }
+    }, pollMs.value)
+  }
 
   // 2) 持仓数量、平仓数量：这些数据不需要高频看，改为 5 分钟刷新一次
   historyTimer = setInterval(async () => {
@@ -201,6 +212,9 @@ onMounted(async () => {
   await store.refreshHistory(null)
   startTimers()
 })
+
+// 偏好里的刷新间隔变更时即时生效
+watch(pollMs, () => startTimers())
 
 onUnmounted(stopTimers)
 onDeactivated(stopTimers)

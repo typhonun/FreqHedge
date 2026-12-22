@@ -175,6 +175,7 @@ import HedgeScannerDialog from './HedgeScannerDialog.vue'
 import { Aim } from '@element-plus/icons-vue'
 import { useBotStore } from '@/stores/botStore.js'
 import { useModeStore } from '@/stores/modeStore'
+import { usePrefStore } from '@/stores/prefStore'
 import axios from 'axios'
 import { logger } from '@/utils/logger'
 import { useBacktestJobs } from '@/composables/useBacktestJobs.js'
@@ -372,11 +373,17 @@ const minGridCapital = computed(() => {
 /* ══════════════════════════════════════════════════════════════════
  * 7. 基础业务状态
  * ══════════════════════════════════════════════════════════════════ */
+const prefStore = usePrefStore()
 const botBaseInfo = ref({
   name: '',
   pair: [],
   ...BOT_DEFAULTS,
-  capital: modeStore.isSimulation.value ? BOT_DEFAULTS.capital : null,
+  // 新建机器人应用「偏好-交易偏好」里的默认值（编辑/复制会被 loadBotDetail 覆盖）
+  leverage: prefStore.prefs.defaultLeverage || BOT_DEFAULTS.leverage,
+  stakeAmount: prefStore.prefs.defaultStakeAmount || BOT_DEFAULTS.stakeAmount,
+  capital: modeStore.isSimulation.value
+    ? (prefStore.prefs.defaultCapital || BOT_DEFAULTS.capital)
+    : null,
   direction: 'long',
   exchangeAccountId: modeStore.isSimulation.value ? DRY_RUN_VALUE : null,
 })
