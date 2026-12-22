@@ -7,6 +7,7 @@ import Login from '@/views/auth/Login.vue'
 import Register from '@/views/auth/Register.vue'
 import ForgotPassword from '@/views/auth/ForgotPassword.vue'
 import ResetPassword from '@/views/auth/ResetPassword.vue'
+import VerifyEmail from '@/views/auth/VerifyEmail.vue'
 
 // ============ 业务页面 ============
 import Dashboard from "@/views/Dashboard.vue"
@@ -28,6 +29,7 @@ const routes = [
     { path: '/register',        name: 'Register',       component: Register,       meta: { public: true } },
     { path: '/forgot-password', name: 'ForgotPassword', component: ForgotPassword, meta: { public: true } },
     { path: '/reset-password',  name: 'ResetPassword',  component: ResetPassword,  meta: { public: true } },
+    { path: '/verify-email',    name: 'VerifyEmail',    component: VerifyEmail,    meta: { public: true } },
 
     // ============ 主应用 ============
     {

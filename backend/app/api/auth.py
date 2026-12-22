@@ -73,6 +73,10 @@ class ResetIn(BaseModel):
     new_password: str = Field(min_length=8, max_length=64)
 
 
+class VerifyIn(BaseModel):
+    token: str
+
+
 class UserOut(BaseModel):
     id: int
     email: str
@@ -166,15 +170,19 @@ async def register(body: RegisterIn, db: Session = Depends(get_db)):
         raise HTTPException(400, "该邮箱已被注册")
     user = AuthService.create_user(db, body.email, body.password, body.nickname)
 
-    # ★ 开发模式或未配置 SMTP 时不发邮件（不报错，避免本地调试被卡住）
-    if MAIL_ENABLED and not DEV_MODE:
+    # ★ 开发模式或未配置 SMTP 时不发邮件（不报错，避免本地调试被卡住），
+    # 但把验证链接返回，方便本地走通验证流程
+    verify_url = f"{FRONTEND_URL}/verify-email?token={user.verify_token}"
+    if DEV_MODE or not MAIL_ENABLED:
+        print(f"[DEV] 验证链接 for {user.email}: {verify_url}")
+    else:
         try:
             await MailService.send_verify_email(user.email, user.verify_token)
         except Exception as e:
             print(f"[auth] send verify mail failed: {e}")
 
     token = AuthService.create_access_token(user.id, user.email)
-    return {
+    resp = {
         "access_token": token,
         "token_type": "bearer",
         "user": {
@@ -185,6 +193,9 @@ async def register(body: RegisterIn, db: Session = Depends(get_db)):
             "created_at": user.created_at.isoformat() if user.created_at else None,
         },
     }
+    if DEV_MODE or not MAIL_ENABLED:
+        resp["dev_verify_url"] = verify_url
+    return resp
 
 
 @router.post("/login")
@@ -301,6 +312,15 @@ def reset(body: ResetIn, db: Session = Depends(get_db)):
     return {"success": True}
 
 
+@router.post("/verify")
+def verify(body: VerifyIn, db: Session = Depends(get_db)):
+    """消费邮箱验证 token。公开接口：验证链接可能在未登录状态下打开。"""
+    ok = AuthService.consume_verify_token(db, body.token)
+    if not ok:
+        raise HTTPException(400, "验证链接无效或已过期")
+    return {"success": True, "message": "邮箱验证成功"}
+
+
 @router.post("/send-verify")
 async def send_verify(
     user=Depends(get_current_user),
@@ -313,6 +333,12 @@ async def send_verify(
     # 生成新 token（防止旧 token 泄漏）
     user.verify_token = secrets.token_urlsafe(32)
     db.commit()
+
+    verify_url = f"{FRONTEND_URL}/verify-email?token={user.verify_token}"
+    if DEV_MODE or not MAIL_ENABLED:
+        print(f"[DEV] 验证链接 for {user.email}: {verify_url}")
+        return {"success": True, "dev_verify_url": verify_url,
+                "message": "开发/未配置邮件模式：验证链接已生成"}
 
     try:
         await MailService.send_verify_email(user.email, user.verify_token)

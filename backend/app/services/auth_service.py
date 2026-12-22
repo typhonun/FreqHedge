@@ -67,6 +67,17 @@ class AuthService:
         db.refresh(user)
         return user
 
+    @staticmethod
+    def consume_verify_token(db: Session, token: str) -> bool:
+        """消费邮箱验证 token：匹配则置 is_verified 并清空 token（一次性）。"""
+        user = db.query(User).filter(User.verify_token == token).first()
+        if not user or user.is_verified:
+            return False
+        user.is_verified = True
+        user.verify_token = None
+        db.commit()
+        return True
+
     # ---------- 重置密码 token ----------
     @staticmethod
     def gen_reset_token(db: Session, user: User) -> str:

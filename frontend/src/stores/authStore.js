@@ -51,6 +51,12 @@ export const useAuthStore = defineStore('auth', {
     async sendVerifyEmail() {
       await api.post('/auth/send-verify')
     },
+    async verifyEmail(token) {
+      const { data } = await api.post('/auth/verify', { token })
+      // 若当前已登录，刷新用户信息拿到 is_verified
+      if (this.token) await this.fetchMe()
+      return data
+    },
     async forgot(email) {
       const { data } = await api.post('/auth/forgot', { email })
       return data      // ★ 把后端的响应返回出去
