@@ -613,6 +613,13 @@ def _replay_hedge_combo_triggers(
             "基于两腿已平仓 profit_abs 回放；未计入持仓浮盈，触发时点为保守下界。"
             "触发后按实盘语义重置轮次基线，但后续交易仍为原回测路径，未模拟换币。"
         ),
+        "live_semantics": [
+            "仿真口径：组合权益=已平仓已实现+持仓浮盈，触发后重置基线可反复触发；",
+            "实盘 combo_tp 为一次性触发（组启用标志触发后自动关闭，需手动重开）；",
+            "实盘利润口径为 PositionService 浮盈+已实现汇总，手续费/资金费计入方式不同；",
+            "回测强平以 custom_exit 市价单近似，实盘为真实市价单；",
+            "回测换币使用历史扫描快照排名，实盘为实时扫描+机器人重启。",
+        ],
     }
 
 
@@ -2780,6 +2787,12 @@ def _build_backtest_report_text(job) -> str:
                 f"- 联合止盈仿真: 目标 {_report_number(replay.get('target_profit'), 2)} USDT，"
                 f"触发 {_report_number(replay.get('trigger_count'), 0)} 次"
             )
+            replay_note = replay.get("note")
+            if replay_note:
+                lines.append(f"  · 说明: {replay_note}")
+            for semantic in (replay.get("live_semantics") or [])[:10]:
+                if semantic:
+                    lines.append(f"  · 仿真差异: {semantic}")
             for event in (replay.get("events") or [])[:20]:
                 if not isinstance(event, dict):
                     continue

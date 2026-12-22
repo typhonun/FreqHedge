@@ -394,6 +394,13 @@ class HedgeGridBacktest(GridBotBase):
             "events": self._combo_events,
             "combo_close_enabled": self._combo_close_enabled,
             "switch_enabled": self._combo_switch_enabled,
+            "live_semantics": [
+                "仿真口径：组合权益=已平仓已实现+持仓浮盈，触发后重置基线可反复触发；",
+                "实盘 combo_tp 为一次性触发（组启用标志触发后自动关闭，需手动重开）；",
+                "实盘利润口径为 PositionService 浮盈+已实现汇总，手续费/资金费计入方式不同；",
+                "回测强平以 custom_exit 市价单近似，实盘为真实市价单；",
+                "回测换币使用历史扫描快照排名，实盘为实时扫描+机器人重启。",
+            ],
         }
         try:
             path = Path(self._combo_report_path)

@@ -1296,6 +1296,15 @@ def _load_hedge_combo_report(report_path) -> dict | None:
         events.append(item)
     switch_enabled = bool(data.get("switch_enabled", True))
     combo_close_enabled = bool(data.get("combo_close_enabled", True))
+    live_semantics = data.get("live_semantics")
+    if not isinstance(live_semantics, list):
+        live_semantics = [
+            "仿真口径：组合权益=已平仓已实现+持仓浮盈，触发后重置基线可反复触发；",
+            "实盘 combo_tp 为一次性触发（组启用标志触发后自动关闭，需手动重开）；",
+            "实盘利润口径为 PositionService 浮盈+已实现汇总，手续费/资金费计入方式不同；",
+            "回测强平以 custom_exit 市价单近似，实盘为真实市价单；",
+            "回测换币使用历史扫描快照排名，实盘为实时扫描+机器人重启。",
+        ]
     if switch_enabled:
         note = (
             "策略内联合止盈仿真：组合权益（两腿浮盈+已实现）触达目标时 combo_tp 强平，"
@@ -1317,6 +1326,7 @@ def _load_hedge_combo_report(report_path) -> dict | None:
         "events": events,
         "simulated": True,
         "note": note,
+        "live_semantics": live_semantics,
     }
 
 
