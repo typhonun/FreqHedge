@@ -519,7 +519,7 @@
           <el-form-item label="动态白名单" class="form-item-half">
             <div class="input-with-icon">
               <el-switch v-model="config.grid.dynamic_whitelist" />
-              <el-tooltip placement="top" effect="dark" content="平仓后或按设定间隔自动重新扫描，选择最优交易对替换白名单">
+              <el-tooltip placement="top" effect="dark" content="平仓后或按设定间隔自动重新扫描；白名单按目标筛选数量（最优模式每轮 1 个达标最高分）逐步累积到最大持仓数，已持仓币钉住，未持仓币可被更优候选替换">
                 <el-icon class="section-label__info"><InfoFilled /></el-icon>
               </el-tooltip>
             </div>
@@ -533,7 +533,7 @@
                 controls-position="right" class="num-input"
                 :disabled="!config.grid.dynamic_whitelist"
               />
-              <el-tooltip placement="top" effect="dark" content="定时重新扫描换币的间隔（小时），默认 2h；设为 0 则仅在平仓时触发">
+              <el-tooltip placement="top" effect="dark" content="定时重新扫描换币的间隔（小时），默认 2h；设为 0 则仅在平仓时触发。需要定时逐步累积白名单时请设为大于 0">
                 <el-icon class="section-label__info"><InfoFilled /></el-icon>
               </el-tooltip>
             </div>

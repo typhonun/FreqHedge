@@ -133,6 +133,7 @@
       :initial-volume-top-n="scannerFilters.volumeTopN"
       :initial-mcap-top-n="scannerFilters.mcapTopN"
       :initial-accumulate="scannerAccumulate"
+      :initial-optimal-min-score="scannerFilters.optimalMinScore"
       @confirm="handleScannerConfirm"
     />
 
@@ -234,6 +235,7 @@ const scannerFilters = computed(() => {
   return {
     volumeTopN: Math.min(2000, Math.max(0, Number(config.scanner_volume_top_n ?? 200))),
     mcapTopN: Math.min(2000, Math.max(0, Number(config.scanner_mcap_top_n ?? 200))),
+    optimalMinScore: Math.min(100, Math.max(0, Number(config.scanner_optimal_min_score ?? 55))),
   }
 })
 

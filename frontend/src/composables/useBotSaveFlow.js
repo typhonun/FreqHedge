@@ -708,6 +708,10 @@ export function useBotSaveFlow(deps) {
     scannerTargets.value = { long: tLong, short: tShort }
     const volumeTopN = Math.min(2000, Math.max(0, Number(filters.volumeTopN ?? scannerFilters.value.volumeTopN)))
     const mcapTopN = Math.min(2000, Math.max(0, Number(filters.mcapTopN ?? scannerFilters.value.mcapTopN)))
+    const optimalMinScore = Math.min(
+      100,
+      Math.max(0, Number(filters.optimalMinScore ?? scannerFilters.value.optimalMinScore ?? 55))
+    )
     if (strategyType.value === 'grid') {
       if (strategyConfig.grid) {
         strategyConfig.grid.scanner_target_long = tLong
@@ -715,6 +719,7 @@ export function useBotSaveFlow(deps) {
         strategyConfig.grid.scanner_volume_top_n = volumeTopN
         strategyConfig.grid.scanner_mcap_top_n = mcapTopN
         strategyConfig.grid.scanner_accumulate = tAccumulate
+        strategyConfig.grid.scanner_optimal_min_score = optimalMinScore
       }
     } else {
       if (!strategyConfig.pair_switch || typeof strategyConfig.pair_switch !== 'object') {
@@ -725,6 +730,7 @@ export function useBotSaveFlow(deps) {
       strategyConfig.pair_switch.scanner_volume_top_n = volumeTopN
       strategyConfig.pair_switch.scanner_mcap_top_n = mcapTopN
       strategyConfig.pair_switch.scanner_accumulate = tAccumulate
+      strategyConfig.pair_switch.scanner_optimal_min_score = optimalMinScore
     }
     if (pairSelectMode.value !== 'scanner') {
       if (Array.isArray(botBaseInfo.value.pair)) {

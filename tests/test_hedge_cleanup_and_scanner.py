@@ -147,3 +147,64 @@ def test_historical_selection_takes_top_n_without_score_floor(monkeypatch):
     assert hs.historical_direction_scores(
         {}, None, volume_top_n=0, direction="LONG",
     ) == {"A": 20.0, "B": 5.0, "C": -1.0}
+
+
+def test_evolve_whitelist_normal_gradual_and_replacement():
+    pytest.importorskip("ccxt")
+    from app.services.grid_scanner import evolve_whitelist
+
+    scores = {
+        "A": 80.0, "B": 60.0, "C": 40.0, "D": 20.0, "E": -5.0,
+    }
+    wl, added = evolve_whitelist([], scores, set(), cap=5, mode="normal", target_count=1)
+    assert wl == ["A"] and added == ["A"]
+
+    wl, added = evolve_whitelist(wl, scores, {"A"}, cap=5, mode="normal", target_count=1)
+    assert wl == ["A", "B"] and added == ["B"]
+
+    wl, added = evolve_whitelist(wl, scores, set(), cap=5, mode="normal", target_count=1)
+    assert wl == ["A", "B", "C"] and added == ["C"]
+
+    # 满容量后：已持仓 A 钉住，最差未持仓 E 被更高分 F 替换
+    full = ["A", "B", "C", "D", "E"]
+    scores_with_f = {**scores, "F": 90.0}
+    wl, added = evolve_whitelist(
+        full, scores_with_f, {"A"}, cap=5, mode="normal", target_count=1,
+    )
+    assert wl == ["A", "B", "C", "D", "F"] and added == ["F"]
+
+
+def test_evolve_whitelist_optimal_threshold_and_slow_accumulation():
+    pytest.importorskip("ccxt")
+    from app.services.grid_scanner import evolve_whitelist
+
+    scores = {"A": 80.0, "B": 70.0, "C": 50.0}
+    wl, added = evolve_whitelist(
+        [], scores, set(), cap=5, mode="accumulate", optimal_min_score=55.0,
+    )
+    assert wl == ["A"] and added == ["A"]
+
+    wl, added = evolve_whitelist(
+        wl, scores, set(), cap=5, mode="accumulate", optimal_min_score=55.0,
+    )
+    assert wl == ["A", "B"] and added == ["B"]
+
+    # C=50 低于最优门槛 55，不降级补位
+    wl, added = evolve_whitelist(
+        wl, scores, set(), cap=5, mode="accumulate", optimal_min_score=55.0,
+    )
+    assert wl == ["A", "B"] and added == []
+
+
+def test_evolve_whitelist_closed_pair_removed_and_live_backtest_parity():
+    pytest.importorskip("ccxt")
+    from app.services.grid_scanner import evolve_whitelist
+    from strategies.HistoricalScanner import evolve_whitelist as hist_evolve
+
+    scores = {"A": 90.0, "C": 50.0}
+    for fn in (evolve_whitelist, hist_evolve):
+        wl, added = fn(
+            ["A", "B"], scores, {"A"},
+            cap=5, mode="normal", target_count=1, closed_pairs={"B"},
+        )
+        assert wl == ["A", "C"] and added == ["C"]

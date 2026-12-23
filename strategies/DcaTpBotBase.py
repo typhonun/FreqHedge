@@ -70,7 +70,9 @@ import talib.abstract as ta
 from datetime import datetime
 from event_logger import record_event
 from HistoricalScanner import (
+    OPTIMAL_MIN_SCORE,
     append_snapshot,
+    evolve_whitelist,
     historical_direction_scores,
     historical_funding_rates,
     load_snapshot_cache,
@@ -249,6 +251,7 @@ class DcaTpBotBase(IStrategy):
         self._historical_universe_scores = None
         self._historical_universe_last_scan = None
         self._historical_universe_pending_at = None
+        self._historical_universe_pending_closed = set()
         self._historical_snapshot_cache = {}
         self._historical_snapshot_cache_path = None
         self._bt_custom_cache = {}
@@ -601,14 +604,40 @@ class DcaTpBotBase(IStrategy):
         return max(1, target or int((self.config or {}).get("max_open_trades", 1) or 1))
 
     def _historical_accumulate_enabled(self) -> bool:
-        """「累积最优」模式：每次刷新按全池分数统一排名，持仓币钉住，
-        cap = max_open_trades。与实盘 bots.py dynamic_whitelist_scan 同口径。"""
+        """「最优筛选」模式：每轮全池分数表取最高且达标的 1 个逐步累积，
+        持仓币钉住，白名单容量 = maxOpenTrades。与实盘 bots.py 同口径。"""
         if not self._is_backtesting() or not self._historical_scanner_enabled():
             return False
         config = self._historical_scanner_config()
         return bool(
             config.get("scanner_accumulate") and not config.get("hedge_mode")
         )
+
+    def _historical_optimal_min_score(self) -> float:
+        config = self._historical_scanner_config()
+        try:
+            value = float(config.get("scanner_optimal_min_score", OPTIMAL_MIN_SCORE))
+            return value if pd.notna(value) else OPTIMAL_MIN_SCORE
+        except (TypeError, ValueError):
+            return OPTIMAL_MIN_SCORE
+
+    def _historical_whitelist_cap(self) -> int:
+        """白名单容量统一为最大持仓数（对冲固定 1，弹性仓位取基础最大持仓数）。"""
+        config = self._historical_scanner_config()
+        if bool(config.get("hedge_mode")):
+            return 1
+        elastic = config.get("elastic_slots")
+        if isinstance(elastic, dict) and bool(elastic.get("enable")):
+            try:
+                base = int(float(elastic.get("base_max_open", 0) or 0))
+                if base > 0:
+                    return base
+            except (TypeError, ValueError):
+                pass
+        try:
+            return max(1, int((self.config or {}).get("max_open_trades", 1) or 1))
+        except (TypeError, ValueError):
+            return 1
 
     def _max_open_cap_effective(self, current_time=None) -> int:
         """有效最大持仓数：默认等于配置的 max_open_trades。
@@ -618,16 +647,14 @@ class DcaTpBotBase(IStrategy):
         except Exception:
             return 1
 
-    def _accumulate_whitelist(self, scores: dict, current_time=None) -> list:
-        """累积最优组装（与实盘 bots.py 同口径逐字一致）：
-        held = 基线白名单 ∩ 当前持仓（钉住）；其余候选按 (-score, symbol) 排序
-        取前 cap-held 名（不再用 35 分软门槛截断）；
-        cap = 有效最大持仓数（弹性槽位启用时含僵尸派生扩张）。"""
-        try:
-            cap = max(1, int(self._max_open_cap_effective(current_time) or 1))
-        except Exception:
-            cap = 1
-        baseline = self._historical_universe_whitelist or set()
+    def _evolve_historical_whitelist(self, score_map: dict, current_time=None,
+                                    closed_pairs=None) -> list:
+        """与实盘 evolve_whitelist 同口径逐步演化历史白名单：
+        - 持仓币钉住；未持仓成员可被更优候选替换；
+        - 普通模式每轮最多新增 target_count 个；
+        - 最优筛选模式每轮最多新增 1 个且需 >= 最优门槛；
+        - 容量 = maxOpenTrades（对冲固定 1）。"""
+        baseline = list(self._historical_universe_whitelist or [])
         try:
             open_pairs = {
                 str(t.pair)
@@ -636,21 +663,21 @@ class DcaTpBotBase(IStrategy):
             }
         except Exception:
             open_pairs = set()
-        held = sorted(p for p in baseline if p in open_pairs)
-        eligible = sorted(
-            (
-                (float(score), sym)
-                for sym, score in (scores or {}).items()
-                if sym not in open_pairs
-                and isinstance(score, (int, float))
-                and not isinstance(score, bool)
-            ),
-            key=lambda item: (-item[0], item[1]),
+        whitelist, _added = evolve_whitelist(
+            baseline,
+            score_map or {},
+            open_pairs,
+            cap=self._historical_whitelist_cap(),
+            mode="accumulate" if self._historical_accumulate_enabled() else "normal",
+            target_count=self._historical_target_count(),
+            closed_pairs=closed_pairs or set(),
+            optimal_min_score=self._historical_optimal_min_score(),
         )
-        if len(held) >= cap:
-            return held[:cap]
-        fill = cap - len(held)
-        return held + [sym for _, sym in eligible[:fill]]
+        return whitelist
+
+    def _accumulate_whitelist(self, scores: dict, current_time=None) -> list:
+        """兼容旧调用：委托统一的白名单演化逻辑。"""
+        return self._evolve_historical_whitelist(scores, current_time)
 
     def _historical_frames(self) -> dict:
         if self._historical_universe_frames is None:
@@ -737,7 +764,7 @@ class DcaTpBotBase(IStrategy):
             scanner_settings.pop("hedge_side", None)
             scanner_settings.pop("hedge_peer_id", None)
         cache_settings = {
-            "version": 1,
+            "version": 2,
             "bot_id": None if hedge else bot_id,
             "hedge_group": scanner_settings.get("hedge_group") if hedge else None,
             "side": side_key,
@@ -829,44 +856,56 @@ class DcaTpBotBase(IStrategy):
         snapshot_time = now.floor("4h") if has_precomputed else now
         snapshot_timestamp = snapshot_time.isoformat()
         accumulate = self._historical_accumulate_enabled()
+        use_scores = not hedge
         cached = self._historical_snapshot_cache.get(snapshot_timestamp)
-        # 累积模式缓存为 scores dict，常规模式为 pairs list；类型不匹配视为未命中
+        # 非对冲（普通/最优）缓存为全池 scores dict；对冲固定单币，缓存为 pairs list
         if cached is not None and (
-            (accumulate and isinstance(cached, dict))
-            or (not accumulate and isinstance(cached, list))
+            (use_scores and isinstance(cached, dict))
+            or (hedge and isinstance(cached, list))
         ):
-            if accumulate:
-                self._historical_universe_scores = cached
+            if use_scores:
+                score_map = {
+                    str(sym): float(score)
+                    for sym, score in cached.items()
+                    if isinstance(score, (int, float)) and not isinstance(score, bool)
+                }
+                closed_pairs = set(self._historical_universe_pending_closed or set())
+                self._historical_universe_scores = score_map
                 self._historical_universe_whitelist = set(
-                    self._accumulate_whitelist(cached, now)
+                    self._evolve_historical_whitelist(score_map, now, closed_pairs)
                 )
-                self._historical_universe_ranked = list(cached)
+                self._historical_universe_ranked = list(score_map)
             else:
                 self._historical_universe_scores = None
                 self._historical_universe_whitelist = set(cached)
                 self._historical_universe_ranked = list(cached)
             self._historical_universe_last_scan = now
             self._historical_universe_pending_at = None
+            self._historical_universe_pending_closed = set()
             return
 
         frames = self._historical_frames()
-        if accumulate:
-            direction = "SHORT" if self._is_short else "LONG"
-            funding_frames, funding_seconds = self._historical_funding()
+        direction = "SHORT" if self._is_short else "LONG"
+        funding_frames, funding_seconds = self._historical_funding()
+        rates = historical_funding_rates(funding_frames, now, funding_seconds)
+        if use_scores:
+            # 非对冲：普通/最优筛选都保存全池分数表，白名单由策略侧按
+            # 实盘同口径逐轮逐步累积演化（持仓钉住、每轮限量新增/替换）
+            keep = max(8, self._historical_whitelist_cap() * 2)
             scores = historical_direction_scores(
                 frames,
                 now,
                 volume_top_n=volume_top_n,
                 direction=direction,
-                funding_rates=historical_funding_rates(
-                    funding_frames, now, funding_seconds
-                ),
+                funding_rates=rates,
                 mcap_top_n=mcap_top_n,
                 mcap_supplies=mcap_supplies or None,
+                keep=keep,
             )
             self._historical_universe_scores = scores
+            closed_pairs = set(self._historical_universe_pending_closed or set())
             self._historical_universe_whitelist = set(
-                self._accumulate_whitelist(scores, now)
+                self._evolve_historical_whitelist(scores, now, closed_pairs)
             )
             self._historical_universe_ranked = list(scores)
             self._historical_snapshot_cache[snapshot_timestamp] = scores
@@ -881,14 +920,14 @@ class DcaTpBotBase(IStrategy):
                     logger.warning(f"[HistoricalScanner] 快照缓存写入失败: {exc}")
             self._historical_universe_last_scan = now
             self._historical_universe_pending_at = None
+            self._historical_universe_pending_closed = set()
             logger.info(
-                f"[HistoricalScanner] accumulate snapshot={now.isoformat()} "
+                f"[HistoricalScanner] {'accumulate' if accumulate else 'normal'} "
+                f"snapshot={now.isoformat()} "
                 f"whitelist={len(self._historical_universe_whitelist)}"
             )
             return
         target = self._historical_target_count()
-        direction = "SHORT" if self._is_short else "LONG"
-        funding_frames, funding_seconds = self._historical_funding()
         selected = select_historical_candidates(
             frames,
             now,
@@ -896,9 +935,7 @@ class DcaTpBotBase(IStrategy):
             target_count=target,
             direction=direction,
             hedge=hedge,
-            funding_rates=historical_funding_rates(
-                funding_frames, now, funding_seconds
-            ),
+            funding_rates=rates,
             mcap_top_n=mcap_top_n,
             mcap_supplies=mcap_supplies or None,
         )
@@ -917,12 +954,13 @@ class DcaTpBotBase(IStrategy):
                 logger.warning(f"[HistoricalScanner] 快照缓存写入失败: {exc}")
         self._historical_universe_last_scan = now
         self._historical_universe_pending_at = None
+        self._historical_universe_pending_closed = set()
         logger.info(
             f"[HistoricalScanner] snapshot={now.isoformat()} "
             f"selected={len(self._historical_universe_whitelist)}"
         )
 
-    def _schedule_historical_whitelist_refresh(self, current_time) -> None:
+    def _schedule_historical_whitelist_refresh(self, current_time, closed_pair: str = "") -> None:
         if not self._historical_scanner_enabled() or current_time is None:
             return
         timestamp = pd.Timestamp(current_time)
@@ -930,6 +968,8 @@ class DcaTpBotBase(IStrategy):
         self._historical_universe_pending_at = timestamp + pd.Timedelta(
             seconds=self._timeframe_seconds()
         )
+        if closed_pair:
+            self._historical_universe_pending_closed.add(str(closed_pair))
 
     def _timeframe_seconds(self) -> int:
         try:
@@ -1323,7 +1363,10 @@ class DcaTpBotBase(IStrategy):
         """
         try:
             if self._is_backtesting():
-                self._schedule_historical_whitelist_refresh(current_time)
+                self._schedule_historical_whitelist_refresh(
+                    current_time,
+                    closed_pair=getattr(trade, "pair", "") or "",
+                )
                 return
             if self._hedge_group():
                 logger.info(

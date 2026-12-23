@@ -168,9 +168,11 @@ Strategy processes and the backend coordinate through `bot_kv` (`bots.py: dynami
 2. Backend
      verify dynamic whitelist switch (grid: gridConfig.grid.dynamic_whitelist;
                                       dca: longConfig/shortConfig.pair_switch.mode=='scanner')
-     GridScanner.select_best_pair(direction, exclude_pairs)   # multi-factor scoring
+     GridScanner.scan() → scores dict (hard-filtered, ranked by score)
+     evolve_whitelist: held pinned, non-held replaceable, cap=maxOpenTrades (hedge=1)
+       normal: add top min(target_count, cap-retained), no score floor
+       accumulate: add top 1 with score >= scanner_optimal_min_score (default 55)
      grid only: scanner.get_range(pair, days)                 # days ∈ {7,30,90} ← smart_range_mode
-     rebuild whitelist: drop closed_pair, append new pair, truncate to maxOpenTrades
      ConfigService.update_whitelist → regenerate config + FreqtradeClient.reload_config
      write grid_prefetch_range_{id}_{side} (grid prefetch ranges)
      clear old grid_runtime_* kv (avoid falling back to historical ranges after restart)

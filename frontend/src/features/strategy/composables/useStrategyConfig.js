@@ -438,7 +438,9 @@ const createDefaultStrategyConfig = (side = "long") => ({
         dynamic_whitelist: false,
         dynamic_whitelist_interval_hours: 2,
         scanner_volume_top_n: 200,
-        scanner_mcap_top_n: 200
+        scanner_mcap_top_n: 200,
+        scanner_accumulate: false,
+        scanner_optimal_min_score: 55
     },
     grid: {
         enable: false,
@@ -677,6 +679,12 @@ const normalizeAmountMode = (config) => {
     }
     if (config.pair_switch.scanner_mcap_top_n == null) {
         config.pair_switch.scanner_mcap_top_n = 200
+    }
+    if (config.pair_switch.scanner_accumulate == null) {
+        config.pair_switch.scanner_accumulate = false
+    }
+    if (config.pair_switch.scanner_optimal_min_score == null) {
+        config.pair_switch.scanner_optimal_min_score = 55
     }
 
     // timeframe 兜底

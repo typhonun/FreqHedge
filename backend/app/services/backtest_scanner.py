@@ -85,6 +85,7 @@ def _scanner_selection_identity(scanner) -> dict:
         "dynamic_whitelist": bool(scanner.get("dynamic_whitelist", False)),
         "dynamic_whitelist_interval_hours": _float("dynamic_whitelist_interval_hours"),
         "scanner_accumulate": bool(scanner.get("scanner_accumulate", False)),
+        "scanner_optimal_min_score": _float("scanner_optimal_min_score"),
         "scanner_target_long": _int("scanner_target_long"),
         "scanner_target_short": _int("scanner_target_short"),
         "smart_range_mode": str(scanner.get("smart_range_mode", "") or "").lower(),
@@ -127,7 +128,7 @@ def _scanner_manifest_index_identity(
     scanner = _scanner_config(bot, side) or {}
     scanner_identity = _scanner_selection_identity(scanner)
     return {
-        "version": 3,
+        "version": 4,
         "bot_id": bot_id,
         "side": "hedge" if scanner.get("hedge_mode") else side,
         "timerange": timerange,
@@ -218,7 +219,7 @@ def _scanner_manifest_context(
         ).hexdigest()
         data_signature.append([_MCAP_SUPPLY_CACHE_PATH.name, supplies_digest])
     identity = {
-        "version": 3,
+        "version": 4,
         "bot_id": bot_id,
         "side": "hedge" if scanner.get("hedge_mode") else side,
         "timerange": timerange,
@@ -345,7 +346,7 @@ def _load_selection_store(path: Path, selection_identity: dict) -> dict:
         store = json.loads(path.read_text(encoding="utf-8"))
     except (OSError, json.JSONDecodeError):
         return {}
-    if store.get("version") != 5 or store.get("identity") != selection_identity:
+    if store.get("version") != 6 or store.get("identity") != selection_identity:
         return {}
     cutoffs = store.get("cutoffs")
     if not isinstance(cutoffs, dict):
@@ -372,7 +373,7 @@ def _save_selection_store(path: Path, selection_identity: dict, cutoffs: dict) -
     temporary.write_text(
         json.dumps(
             {
-                "version": 5,
+                "version": 6,
                 "identity": selection_identity,
                 "cutoffs": cutoffs,
             },
@@ -497,7 +498,7 @@ def _scanner_worker_init(
     _SCANNER_WORKER_PARAMS = params
 
 
-def _scanner_worker_select(task: tuple[str, str]) -> tuple[str, list[str]]:
+def _scanner_worker_select(task: tuple[str, str]) -> tuple[str, object]:
     """计算单个 cutoff 的选币结果；与主进程顺序路径逐字同口径。"""
     cutoff, as_of_iso = task
     as_of = pd.Timestamp(as_of_iso)
@@ -518,9 +519,9 @@ def _scanner_worker_select(task: tuple[str, str]) -> tuple[str, list[str]]:
                 timeframe_seconds=_tf_to_seconds(FUNDING_RATE_TIMEFRAME),
             )
         )
-    if params.get("accumulate"):
-        # 累积最优：返回 {symbol: score} 分数表（按分数降序，top score_keep），
-        # 白名单组装由策略侧按持仓钉住口径逐 cutoff 演化
+    if not params.get("hedge"):
+        # 普通/最优筛选统一返回 {symbol: score} 分数表（按分数降序，top score_keep），
+        # 白名单由策略侧按实盘同口径逐 cutoff 逐步累积演化
         return cutoff, _SCANNER_WORKER_DIRECTION_SCORES(
             _SCANNER_WORKER_FRAMES,
             as_of,
@@ -538,7 +539,7 @@ def _scanner_worker_select(task: tuple[str, str]) -> tuple[str, list[str]]:
         volume_top_n=params["volume_top_n"],
         target_count=params["target_count"],
         direction=params["direction"],
-        hedge=params["hedge"],
+        hedge=True,
         funding_rates=rates,
         mcap_top_n=params["mcap_top_n"],
         mcap_supplies=params["mcap_supplies"],
@@ -634,14 +635,18 @@ def _precompute_historical_scanner(
     settings = _scanner_filter_settings(bot, side) or {}
     hedge = bool(scanner.get("hedge_mode"))
     direction = "SHORT" if side == "short" else "LONG"
-    # 「累积最优」模式：逐 cutoff 只存分数表（按分数降序，top score_keep），
-    # 白名单由策略侧按持仓钉住口径演化，与实盘 dynamic_whitelist_scan 同口径
+    # 非对冲（普通/最优）逐 cutoff 统一存分数表（按分数降序，top score_keep），
+    # 白名单由策略侧按实盘同口径逐步累积演化；容量统一为 maxOpenTrades
     accumulate = bool(scanner.get("scanner_accumulate")) and not hedge
     try:
-        accumulate_cap = max(1, int(bot.get("maxOpenTrades") or 1))
+        whitelist_cap = 1 if hedge else max(1, int(bot.get("maxOpenTrades") or 1))
     except (TypeError, ValueError):
-        accumulate_cap = 1
-    score_keep = max(8, accumulate_cap * 2) if accumulate else 0
+        whitelist_cap = 1
+    score_keep = max(8, whitelist_cap * 2) if not hedge else 0
+    try:
+        optimal_min_score = float(scanner.get("scanner_optimal_min_score", 55.0))
+    except (TypeError, ValueError):
+        optimal_min_score = 55.0
     target_key = "scanner_target_short" if side == "short" else "scanner_target_long"
     try:
         if hedge:
@@ -669,7 +674,7 @@ def _precompute_historical_scanner(
         mcap_supplies = _pair_mcap_supplies(pairs, supplies)
 
     selection_identity = {
-        "version": 5,
+        "version": 6,
         "side": identity["side"],
         "trading_mode": identity["trading_mode"],
         "scanner": identity["scanner"],
@@ -683,7 +688,8 @@ def _precompute_historical_scanner(
         "hedge": hedge,
         "target_count": target_count,
         "accumulate": accumulate,
-        "accumulate_cap": accumulate_cap if accumulate else 0,
+        "whitelist_cap": whitelist_cap,
+        "optimal_min_score": optimal_min_score,
         "score_keep": score_keep,
         "volume_top_n": settings.get("volume_top_n", 200),
         "mcap_top_n": mcap_top_n,
@@ -731,7 +737,7 @@ def _precompute_historical_scanner(
                     timeframe_seconds=_tf_to_seconds(FUNDING_RATE_TIMEFRAME),
                 )
             )
-        if accumulate:
+        if not hedge:
             return historical_direction_scores(
                 frames,
                 as_of,
@@ -749,7 +755,7 @@ def _precompute_historical_scanner(
             volume_top_n=settings.get("volume_top_n", 200),
             target_count=target_count,
             direction=direction,
-            hedge=hedge,
+            hedge=True,
             funding_rates=rates,
             mcap_top_n=mcap_top_n,
             mcap_supplies=mcap_supplies,
@@ -814,8 +820,8 @@ def _precompute_historical_scanner(
     snapshots = []
     selected_union = set()
     for as_of, cutoff in steps:
-        selected = stored_cutoffs.get(cutoff, [])
-        if accumulate:
+        selected = stored_cutoffs.get(cutoff, [] if hedge else {})
+        if not hedge:
             snapshots.append(
                 json.dumps(
                     {"timestamp": as_of.isoformat(), "scores": selected},
@@ -829,7 +835,7 @@ def _precompute_historical_scanner(
                     separators=(",", ":"),
                 )
             )
-        # 累积模式 selected 为 {symbol: score} dict，update 取键即得币种集合
+        # 非对冲 selected 为 {symbol: score} dict，update 取键即得币种集合
         selected_union.update(selected)
     if not selected_union:
         raise HTTPException(
@@ -844,7 +850,7 @@ def _precompute_historical_scanner(
     temporary_snapshots.write_text("\n".join(snapshots) + "\n", encoding="utf-8")
     os.replace(temporary_snapshots, snapshots_path)
     manifest = {
-        "version": 3,
+        "version": 4,
         "identity": identity,
         "source": "local Freqtrade feather cache (4h OHLCV; optional historical funding)",
         "candidate_pairs": pairs,

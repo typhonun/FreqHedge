@@ -13,6 +13,134 @@ SCAN_TIMEFRAME_SECONDS = 4 * 60 * 60
 # 150 根 4h ≈ 25 天：保证 EMA100 有足够预热（与实盘 grid_scanner.limit=150 一致）
 SCAN_CANDLES = 150
 VOLUME_CANDLES = 6
+OPTIMAL_MIN_SCORE = 55.0
+
+
+def evolve_whitelist(
+    baseline,
+    score_map,
+    open_pairs,
+    *,
+    cap,
+    mode="normal",
+    target_count=0,
+    closed_pairs=None,
+    optimal_min_score=OPTIMAL_MIN_SCORE,
+):
+    """按扫描模式逐步演化白名单，返回 (new_whitelist, added_pairs)。
+
+    与实盘 backend/app/services/grid_scanner.evolve_whitelist 同口径：
+    - 白名单容量 cap 统一为 maxOpenTrades（对冲固定 1）；
+    - 已持仓币钉住不动；未持仓白名单成员可被更优候选替换；
+    - 普通模式：每轮最多新增 target_count 个，不设分数下限；
+    - 最优筛选模式：每轮最多新增 1 个，且必须达到 optimal_min_score；
+    - 分数只用于排序/替换比较，硬过滤由调用方（score_map）保证。
+    """
+    try:
+        cap = max(1, int(cap or 1))
+    except (TypeError, ValueError):
+        cap = 1
+
+    baseline_list = []
+    for item in (baseline or []):
+        name = item.get("name") if isinstance(item, dict) else item
+        if isinstance(name, str) and name and name not in baseline_list:
+            baseline_list.append(name)
+
+    open_set = {str(p) for p in (open_pairs or []) if isinstance(p, str) and p}
+    closed_set = {str(p) for p in (closed_pairs or []) if isinstance(p, str) and p}
+    scores = {}
+    for sym, value in (score_map or {}).items():
+        if isinstance(value, (int, float)) and not isinstance(value, bool):
+            try:
+                scores[str(sym)] = float(value)
+            except (TypeError, ValueError):
+                continue
+
+    held = []
+    seen = set()
+    for p in baseline_list:
+        if p in open_set and p not in closed_set and p not in seen:
+            held.append(p)
+            seen.add(p)
+    for p in sorted(open_set):
+        if p not in seen and p not in closed_set:
+            held.append(p)
+            seen.add(p)
+
+    retained_non_held = []
+    for p in baseline_list:
+        if p in open_set or p in closed_set or p in seen:
+            continue
+        retained_non_held.append(p)
+        seen.add(p)
+
+    if len(held) >= cap:
+        retained_non_held = []
+    else:
+        retained_non_held = retained_non_held[:cap - len(held)]
+    current = held + retained_non_held
+
+    if str(mode or "normal").lower() == "accumulate":
+        batch = 1
+        min_score = float(optimal_min_score)
+    else:
+        batch = max(0, int(target_count or 0))
+        min_score = None
+    if batch <= 0:
+        return current, []
+
+    ranked = sorted(
+        ((sym, sc) for sym, sc in scores.items() if sym not in open_set),
+        key=lambda item: (-item[1], item[0]),
+    )
+    eligible = [
+        (sym, sc)
+        for sym, sc in ranked
+        if (min_score is None or sc >= min_score) and sym not in seen
+    ]
+
+    added = []
+    added_set = set()
+    free = max(0, cap - len(current))
+    take = min(batch, free, len(eligible))
+    for sym, _sc in eligible[:take]:
+        current.append(sym)
+        seen.add(sym)
+        added.append(sym)
+        added_set.add(sym)
+
+    remaining = batch - take
+    if remaining > 0:
+        for sym, sc in eligible:
+            if remaining <= 0:
+                break
+            if sym in seen:
+                continue
+            worst_idx = None
+            worst_score = None
+            for idx, pair in enumerate(current):
+                if pair in open_set or pair in held or pair in added_set:
+                    continue
+                pair_score = scores.get(pair)
+                if pair_score is None:
+                    pair_score = float("-inf")
+                if worst_score is None or pair_score < worst_score:
+                    worst_score = pair_score
+                    worst_idx = idx
+            if worst_idx is None:
+                break
+            if sc <= worst_score:
+                break
+            old = current[worst_idx]
+            current[worst_idx] = sym
+            seen.discard(old)
+            seen.add(sym)
+            added.append(sym)
+            added_set.add(sym)
+            remaining -= 1
+
+    return current, added
 
 # EMA 小/中/大周期排列（与实盘 grid_scanner._EMA_* 及策略侧 trend_filter.ema_* 同参数）
 EMA_FAST = 20

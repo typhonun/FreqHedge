@@ -25,8 +25,9 @@ export const GRID_DEFAULTS = Object.freeze({
   scanner_enabled: false,
   scanner_volume_top_n: 200,
   scanner_mcap_top_n: 200,
-  // ★ 累积最优：每次刷新按全池分数统一排名，持仓币钉住，白名单上限=最大持仓数
+  // ★ 最优筛选：每轮全池取最高且达标的 1 个逐步累积，白名单上限=最大持仓数
   scanner_accumulate: false,
+  scanner_optimal_min_score: 55, // 最优筛选每轮新增币的最低评分门槛
 
   // ★ 单币止盈默认值兜底
   pair_tp_enabled: false,

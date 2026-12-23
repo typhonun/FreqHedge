@@ -365,7 +365,7 @@
         <!-- ★ 动态白名单换币（仅多因子模式） -->
         <el-form-item v-if="isScanner" label="动态白名单">
           <el-switch v-model="config.pair_switch.dynamic_whitelist" />
-          <span class="field-hint-inline">仓位清零或按间隔自动扫描最优币并替换白名单</span>
+          <span class="field-hint-inline">仓位清零或按间隔自动扫描，逐步累积白名单到最大持仓数（已持仓钉住，未持仓可替换）</span>
         </el-form-item>
 
         <el-form-item v-if="isScanner && config.pair_switch.dynamic_whitelist" label="刷新间隔(h)">
@@ -374,7 +374,7 @@
             class="field-input"
             controls-position="right" :min="0" :max="24" :step="1" :precision="0"
           />
-          <span class="field-hint-inline">定时重扫间隔（小时），默认 2h；0 = 仅平仓触发</span>
+          <span class="field-hint-inline">定时重扫间隔（小时），默认 2h；0 = 仅平仓触发；需要定时逐步累积白名单时请设为大于 0</span>
         </el-form-item>
 
       </el-form>

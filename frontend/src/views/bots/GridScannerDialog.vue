@@ -49,12 +49,20 @@
           </el-checkbox>
           <span class="accumulate-hint">
             {{ accumulate
-              ? '定时刷新和平仓刷新按全池分数统一排名，只选得分最高的进入交易对白名单，受最大持仓限制，不再关联目标筛选数量'
-              : '勾选后：定时刷新和平仓刷新按全池分数统一排名，只选得分最高的进入交易对白名单，受最大持仓限制' }}
+              ? '每轮按全池分数取最高且达标的 1 个逐步加入白名单，持仓钉住，未持仓可被更优候选替换，最多累积到最大持仓数'
+              : '勾选后：每轮只新增 1 个达标的最高分币种，逐步累积到最大持仓数；未勾选按目标筛选数量每轮新增，同样逐步累积到最大持仓数' }}
           </span>
         </div>
+        <div v-if="accumulate" class="accumulate-row">
+          <span class="field-label">最优最低分</span>
+          <el-input-number
+            v-model="optimalMinScore" :min="0" :max="100"
+            size="small" controls-position="right" class="num-input short"
+          />
+          <span class="accumulate-hint">每轮只新增分数 ≥ 该值的最高分币种；没有达标的就不补位</span>
+        </div>
         <div class="filter-hint">
-          未勾选时按综合评分从高到低取前 N 个（仍保留风控硬过滤）；通过硬过滤的候选不足时实际数量会少于 N 个。
+          白名单容量统一为最大持仓数；普通模式每轮从通过硬过滤的候选中按评分取前 N 个（低分补位也允许），最优模式每轮只取 1 个且需达到最优最低分。已持仓币钉住，未持仓币可被更优候选替换；通过硬过滤的候选不足时实际数量会少于 N 个。
         </div>
       </div>
     </div>
@@ -183,6 +191,7 @@ const props = defineProps({
   initialVolumeTopN: { type: Number, default: 200 },
   initialMcapTopN: { type: Number, default: 200 },
   initialAccumulate: { type: Boolean, default: false },
+  initialOptimalMinScore: { type: Number, default: 55 },
   // 当前机器人交易方向：'long' 只筛做多、'short' 只筛做空、'both' 双向都筛
   direction: { type: String, default: 'both' },
   // 已被其他机器人同方向占用的交易对 {pair: ['long'|'short']}
@@ -209,6 +218,11 @@ const effectiveShortCount = computed(() => (showShort.value ? (Number(shortCount
 const longCount = ref(props.initialLong || 0)
 const shortCount = ref(props.initialShort || 0)
 const accumulate = ref(Boolean(props.initialAccumulate))
+const optimalMinScore = ref(
+  Number.isFinite(Number(props.initialOptimalMinScore))
+    ? Number(props.initialOptimalMinScore)
+    : 55
+)
 
 // 方向为单选时反方向目标数强制清零（界面隐藏且不下发 params；切回双向需重新填）
 const enforceDirectionCounts = () => {
@@ -231,6 +245,12 @@ watch(
   () => props.initialAccumulate,
   (v) => {
     accumulate.value = Boolean(v)
+  }
+)
+watch(
+  () => props.initialOptimalMinScore,
+  (v) => {
+    optimalMinScore.value = Number.isFinite(Number(v)) ? Number(v) : 55
   }
 )
 watch(
@@ -295,7 +315,10 @@ const confirm = () => {
     'confirm',
     selectedRows.value,
     { long: effectiveLongCount.value, short: effectiveShortCount.value, accumulate: accumulate.value },
-    { ...filters.value }
+    {
+      ...filters.value,
+      optimalMinScore: Math.min(100, Math.max(0, Number(optimalMinScore.value) || 55)),
+    }
   )
   onClose()
 }
