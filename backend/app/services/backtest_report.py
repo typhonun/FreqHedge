@@ -2168,17 +2168,17 @@ def _cfg_bool_text(value) -> str:
     if isinstance(value, str):
         low = value.strip().lower()
         if low in ("1", "true", "yes", "on"):
-            return "开"
+            return "启用"
         if low in ("0", "false", "no", "off", ""):
-            return "关"
-    return "开" if bool(value) else "关"
+            return "未启用"
+    return "启用" if bool(value) else "未启用"
 
 
 def _cfg_num(value, digits: int = 4) -> str:
     if value is _CFG_MISSING or value is None or value == "":
         return "-"
     if isinstance(value, bool):
-        return "开" if value else "关"
+        return "启用" if value else "未启用"
     try:
         number = float(value)
     except (TypeError, ValueError):
@@ -2194,7 +2194,7 @@ def _cfg_value(value) -> str:
     if value is _CFG_MISSING or value is None or value == "":
         return "-"
     if isinstance(value, bool):
-        return "开" if value else "关"
+        return "启用" if value else "未启用"
     if isinstance(value, (int, float)):
         return _cfg_num(value)
     if isinstance(value, (list, tuple)):
@@ -2670,6 +2670,7 @@ def _build_strategy_config_summary(
 
 
 def _format_strategy_config_lines(strategy_config) -> list[str]:
+    """策略配置节：只显示实际生效的具体值（配置值已在回测结果/前端展示）。"""
     if not isinstance(strategy_config, dict):
         return []
     groups = strategy_config.get("groups")
@@ -2687,10 +2688,9 @@ def _format_strategy_config_lines(strategy_config) -> list[str]:
             if not isinstance(row, dict):
                 continue
             label = row.get("label") or "-"
-            configured = row.get("configured") or "-"
             effective = row.get("effective") or "-"
             note = row.get("note") or ""
-            line = f"- {label}: 配置 {configured} | 实际生效 {effective}"
+            line = f"- {label}: {effective}"
             if note:
                 line += f"（{note}）"
             lines.append(line)

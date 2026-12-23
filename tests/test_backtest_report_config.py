@@ -113,9 +113,9 @@ def test_single_grid_config_summary_shows_configured_and_effective():
     assert _row(groups, "global", "最大持仓数(全局)")["effective"] == "1"
     assert _row(groups, "leg_long_0", "网格数量")["configured"] == "30"
     assert _row(groups, "leg_long_0", "网格数量")["effective"] == "30"
-    assert _row(groups, "leg_long_0", "动态加仓步长")["configured"] == "关"
+    assert _row(groups, "leg_long_0", "动态加仓步长")["configured"] == "未启用"
     assert _row(groups, "leg_long_0", "每格止盈")["configured"] == "0.5%"
-    assert _row(groups, "leg_long_0", "单交易对占用率")["configured"] == "开 (10%)"
+    assert _row(groups, "leg_long_0", "单交易对占用率")["configured"] == "启用 (10%)"
 
 
 def test_hedge_config_summary_marks_merged_and_forced_effective_values():
@@ -217,16 +217,17 @@ def test_hedge_config_summary_marks_merged_and_forced_effective_values():
     assert _row(groups, "leg_long_0", "网格数量")["configured"] == "20"
     assert _row(groups, "leg_short_1", "网格数量")["configured"] == "12"
     pair_tp = _row(groups, "leg_long_0", "单币止盈")
-    assert pair_tp["configured"].startswith("开")
-    assert pair_tp["effective"] == "关"
-    assert _row(groups, "leg_long_0", "动态白名单")["effective"] == "关"
+    assert pair_tp["configured"].startswith("启用")
+    assert pair_tp["effective"] == "未启用"
+    assert _row(groups, "leg_long_0", "动态白名单")["effective"] == "未启用"
 
     text = "\n".join(_format_strategy_config_lines(summary))
     assert "【策略配置】" in text
     assert "[全局配置]" in text
-    assert "最大持仓数(全局): 配置 多 1 / 空 1 | 实际生效 2（单腿按各自配置）" in text
-    assert "每格金额: 配置" in text and "实际生效 多 10 / 空 20" in text
-    assert "动态加仓步长: 配置 开 (0.1) | 实际生效 开 (0.1)" in text
+    assert "最大持仓数(全局): 2（单腿按各自配置）" in text
+    assert "每格金额: 多 10 / 空 20" in text
+    assert "动态加仓步长: 启用 (0.1)" in text
+    assert "配置 " not in text and "实际生效" not in text
 
 
 def test_report_text_includes_strategy_config_section():
@@ -277,7 +278,7 @@ def test_report_text_includes_strategy_config_section():
     )
     report = _build_backtest_report_text(job)
     assert "【策略配置】" in report
-    assert "网格数量: 配置 25 | 实际生效 25" in report
+    assert "网格数量: 25" in report
 
 
 def test_schedule_same_bar_signals_delays_other_side_by_one_bar():
