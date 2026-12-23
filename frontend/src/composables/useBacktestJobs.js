@@ -244,6 +244,14 @@ export function useBacktestJobs(deps) {
   const downloadElapsed = ref(0)
   const downloadProgressCurrent = ref(0)
   const downloadProgressTotal = ref(0)
+  // 页面内常驻提示：与 ElMessage 弹窗并存，弹窗消失后回测页仍可看到下载结果
+  const downloadNotice = ref(null) // { type: 'success'|'warning'|'error'|'info', title, message }
+  const setDownloadNotice = (type, title, message) => {
+    downloadNotice.value = { type, title, message }
+  }
+  const clearDownloadNotice = () => {
+    downloadNotice.value = null
+  }
   const downloadLogsVisible = ref(false)
   const downloadLogText = ref('')
   const downloadLogCursor = ref(0)
@@ -397,8 +405,11 @@ export function useBacktestJobs(deps) {
           if (data.status === 'success') {
             downloadPercent.value = 100
             const r = data.result || {}
+            const elapsedText = formatElapsed(downloadElapsed.value)
             if (r.skipped) {
-              ElMessage.success(r.message || '数据已下载')
+              const msg = r.message || '数据已下载'
+              setDownloadNotice('success', '数据已下载（跳过重复下载）', msg)
+              ElMessage.success(msg)
             } else if (typeof r.candidate_count === 'number') {
               const coverageMessage =
                 `候选市场 ${r.candidate_count} 个，4h 数据可用 ${r.available_4h_count || 0} 个；` +
@@ -408,6 +419,11 @@ export function useBacktestJobs(deps) {
                 (r.missing_4h_count || 0) > 0 ||
                 (r.missing_funding_count || 0) > 0 ||
                 (r.trading_files_completed || 0) < (r.trading_files || 0)
+              setDownloadNotice(
+                incomplete ? 'warning' : 'success',
+                incomplete ? `数据下载完成（部分不完整，耗时 ${elapsedText}）` : `数据下载完成，耗时 ${elapsedText}`,
+                coverageMessage,
+              )
               ElMessage[incomplete ? 'warning' : 'success']({
                 message: coverageMessage,
                 duration: 8000,
@@ -415,18 +431,24 @@ export function useBacktestJobs(deps) {
               })
             } else {
               if (r.message && r.message.includes('实际可用数据区间')) {
+                setDownloadNotice('warning', `数据下载完成，耗时 ${elapsedText}`, r.message)
                 ElMessage.warning({
                   message: r.message,
                   duration: 8000,
                   showClose: true,
                 })
               } else {
-                ElMessage.success(`数据下载完成，耗时 ${formatElapsed(downloadElapsed.value)}`)
+                const msg = r.message || `数据下载完成，耗时 ${elapsedText}`
+                setDownloadNotice('success', msg, '')
+                ElMessage.success(msg)
               }
             }
           } else if (data.status === 'failed') {
-            ElMessage.error(data.error || '下载失败，请展开日志查看详细原因')
+            const msg = data.error || '下载失败，请展开日志查看详细原因'
+            setDownloadNotice('error', '数据下载失败', msg)
+            ElMessage.error(msg)
           } else if (data.status === 'cancelled') {
+            setDownloadNotice('info', '下载已取消', '')
             ElMessage.info('下载已取消')
           }
           return
@@ -440,6 +462,7 @@ export function useBacktestJobs(deps) {
           downloading.value = false
           clearJobId('download', id)
           downloadJobId.value = null
+          setDownloadNotice('warning', '下载任务已丢失', '下载任务不存在或已丢失（后端可能已重启），请重新发起下载')
           ElMessage.warning('下载任务不存在或已丢失（后端可能已重启），请重新发起下载')
           return
         }
@@ -1176,6 +1199,7 @@ export function useBacktestJobs(deps) {
     downloadLogText.value = ''
     downloadLogCursor.value = 0
     downloadExcludedPairs.value = []
+    clearDownloadNotice()
 
     try {
       const res = await startDownload(botId.value, {
@@ -1189,6 +1213,7 @@ export function useBacktestJobs(deps) {
       if (data.skipped) {
         downloading.value = false
         downloadPercent.value = 100
+        setDownloadNotice('success', '数据已下载（跳过重复下载）', data.message || '')
         ElMessage.success('数据已下载')
         return
       }
@@ -1200,7 +1225,9 @@ export function useBacktestJobs(deps) {
       downloading.value = false
       clearDownloadTimers()
       logger.error(e)
-      ElMessage.error(e?.response?.data?.detail || '下载启动失败')
+      const msg = e?.response?.data?.detail || '下载启动失败'
+      setDownloadNotice('error', '下载启动失败', msg)
+      ElMessage.error(msg)
     }
   }
 
@@ -1264,6 +1291,8 @@ export function useBacktestJobs(deps) {
     downloadLogsVisible,
     downloadLogText,
     downloadLogPanel,
+    downloadNotice,
+    clearDownloadNotice,
     downloadExcludedPairs,
     downloadExcludedSummary,
     // 回测

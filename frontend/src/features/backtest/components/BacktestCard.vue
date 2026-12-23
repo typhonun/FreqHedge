@@ -57,6 +57,17 @@
     </template>
 
     <el-alert
+      v-if="downloadNotice && !isAnyRunning"
+      class="bt-download-alert"
+      :type="downloadNotice.type"
+      :closable="true"
+      show-icon
+      :title="downloadNotice.title"
+      :description="downloadNotice.message || undefined"
+      @close="clearDownloadNotice"
+    />
+
+    <el-alert
       v-if="downloadExcludedPairs.length && !isAnyRunning"
       class="bt-preflight-alert"
       type="warning"
@@ -668,6 +679,8 @@ const backtestExcludedPairs = bridge('backtestExcludedPairs')
 const backtestExcludedSummary = computed(() => props.jobs.backtestExcludedSummary)
 const downloadExcludedPairs = bridge('downloadExcludedPairs')
 const downloadExcludedSummary = computed(() => props.jobs.downloadExcludedSummary)
+const downloadNotice = bridge('downloadNotice')
+const clearDownloadNotice = () => props.jobs.clearDownloadNotice()
 const downloading = bridge('downloading')
 const downloadJobId = bridge('downloadJobId')
 const downloadStage = bridge('downloadStage')
@@ -2964,6 +2977,7 @@ const equityMaxLabel = computed(() => (_equityMeta.value ? _fmtMoney(_equityMeta
   overflow-wrap: anywhere;
 }
 
+.bt-download-alert,
 .bt-failure-alert {
   margin-bottom: 4px;
 }
