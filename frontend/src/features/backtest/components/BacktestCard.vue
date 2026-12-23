@@ -375,29 +375,6 @@
         </div>
       </div>
 
-      <div v-if="strategyConfigGroups.length" class="bt-section bt-strategy-config">
-        <div class="bt-section__title">策略配置</div>
-        <div
-          v-for="group in strategyConfigGroups"
-          :key="group.key"
-          class="bt-config-group"
-        >
-          <div class="bt-config-group__title">{{ group.title }}</div>
-          <el-table
-            :data="group.rows"
-            size="small"
-            class="bt-table"
-            max-height="320"
-            :header-cell-style="{ background: 'var(--el-fill-color-light)' }"
-          >
-            <el-table-column prop="label" label="参数" min-width="130" />
-            <el-table-column prop="configured" label="配置值" min-width="120" />
-            <el-table-column prop="effective" label="实际生效值" min-width="120" />
-            <el-table-column prop="note" label="说明" min-width="150" />
-          </el-table>
-        </div>
-      </div>
-
       <div class="bt-summary">
         <!-- ★ 新增：初始资金 -->
         <div class="bt-metric">
@@ -501,6 +478,65 @@
         </div>
       </div>
 
+      <div v-if="equityCurve.length" class="bt-section bt-chart">
+        <div class="bt-chart__head">
+          <div class="bt-chart__title">回测资金曲线（含浮动盈亏）</div>
+          <div class="bt-chart__range">
+            <span>{{ equityStartLabel }}</span>
+            <span class="bt-chart__range-sep">→</span>
+            <span>{{ equityEndLabel }}</span>
+            <span
+              class="bt-chart__pnl"
+              :class="profitClass(backtestResult.summary.final_balance - backtestResult.summary.starting_balance)"
+            >
+              {{ equityPnlText }}
+            </span>
+          </div>
+        </div>
+        <svg
+          :viewBox="`0 0 ${chartWidth} ${chartHeight}`"
+          class="bt-chart__svg"
+          preserveAspectRatio="none"
+        >
+          <defs>
+            <linearGradient :id="equityGradientId" x1="0" y1="0" x2="0" y2="1">
+              <stop offset="0%" :stop-color="equityLineColor" stop-opacity="0.35" />
+              <stop offset="100%" :stop-color="equityLineColor" stop-opacity="0.02" />
+            </linearGradient>
+          </defs>
+          <polygon
+            v-if="equityAreaPoints"
+            :points="equityAreaPoints"
+            :fill="`url(#${equityGradientId})`"
+            stroke="none"
+          />
+          <line
+            v-if="equityZeroY !== null"
+            :x1="10" :x2="chartWidth - 10"
+            :y1="equityZeroY" :y2="equityZeroY"
+            stroke="var(--el-text-color-secondary)"
+            stroke-width="1"
+            stroke-dasharray="3 3"
+            opacity="0.5"
+          />
+          <polyline
+            :points="equityCurvePoints"
+            fill="none"
+            :stroke="equityLineColor"
+            stroke-width="2"
+            stroke-linejoin="round"
+            stroke-linecap="round"
+          />
+          <circle
+            v-if="equityLastPoint"
+            :cx="equityLastPoint.x" :cy="equityLastPoint.y" r="3"
+            :fill="equityLineColor"
+          />
+          <text :x="10" :y="chartHeight - 2" font-size="9" fill="var(--el-text-color-secondary)">{{ equityMinLabel }}</text>
+          <text :x="chartWidth - 10" :y="12" font-size="9" text-anchor="end" fill="var(--el-text-color-secondary)">{{ equityMaxLabel }}</text>
+        </svg>
+      </div>
+
       <div class="bt-section">
         <div class="bt-section__title">交易对</div>
         <el-table
@@ -569,18 +605,6 @@
             </template>
           </el-table-column>
         </el-table>
-      </div>
-
-      <div v-if="equityCurve.length" class="bt-chart">
-        <div class="bt-chart__title">资金曲线（含浮动盈亏）</div>
-        <svg :viewBox="`0 0 ${chartWidth} ${chartHeight}`" class="bt-chart__svg">
-          <polyline
-            :points="equityCurvePoints"
-            fill="none"
-            stroke="var(--el-color-primary)"
-            stroke-width="2"
-          />
-        </svg>
       </div>
 
       <div class="bt-result-footer">
@@ -667,13 +691,7 @@ const equityCurvePoints = computed(() => props.jobs.equityCurvePoints)
 const hedgeLegTrades = (leg) => props.jobs.hedgeLegTrades(leg)
 const hedgeLegProfit = (leg) => props.jobs.hedgeLegProfit(leg)
 const hedgeLegProfitText = (leg) => props.jobs.hedgeLegProfitText(leg)
-const strategyConfigGroups = computed(() => {
-  const groups = backtestResult.value?.config?.strategy_config?.groups
-  if (!Array.isArray(groups)) return []
-  return groups.filter(
-    (group) => group && Array.isArray(group.rows) && group.rows.length,
-  )
-})
+// 策略配置已包含在下载的回测报告中，结果页不再重复展示（见 BacktestCard 模板）。
 const handleBacktest = () => props.jobs.handleBacktest()
 const handleCancelBacktest = () => props.jobs.handleCancelBacktest()
 const handleDownloadData = () => props.jobs.handleDownloadData()
@@ -717,6 +735,82 @@ const exitReasonLabel = (reason) => {
 }
 const chartWidth = 400
 const chartHeight = 160
+
+// 资金曲线：与 useBacktestJobs.equityCurvePoints 共用同一坐标映射（400x160, pad 10）
+const CHART_PAD_X = 10
+const CHART_PAD_Y = 10
+const equityGradientId = 'bt-equity-gradient'
+
+const _equityMeta = computed(() => {
+  const pts = equityCurve.value
+  if (!pts || pts.length < 2) return null
+  const xs = pts.map((p) => p.x)
+  const ys = pts.map((p) => p.y)
+  const minX = Math.min(...xs)
+  const maxX = Math.max(...xs)
+  const minY = Math.min(...ys)
+  const maxY = Math.max(...ys)
+  const mapX = (x) => CHART_PAD_X + ((x - minX) / (maxX - minX || 1)) * (chartWidth - CHART_PAD_X * 2)
+  const mapY = (y) => chartHeight - CHART_PAD_Y - ((y - minY) / (maxY - minY || 1)) * (chartHeight - CHART_PAD_Y * 2)
+  return { pts, minX, maxX, minY, maxY, mapX, mapY }
+})
+const equityAreaPoints = computed(() => {
+  const meta = _equityMeta.value
+  if (!meta || !meta.pts.length) return ''
+  const line = meta.pts.map((p) => `${meta.mapX(p.x).toFixed(1)},${meta.mapY(p.y).toFixed(1)}`).join(' ')
+  const firstX = meta.mapX(meta.pts[0].x).toFixed(1)
+  const lastX = meta.mapX(meta.pts[meta.pts.length - 1].x).toFixed(1)
+  const baseY = (chartHeight - CHART_PAD_Y).toFixed(1)
+  return `${line} ${lastX},${baseY} ${firstX},${baseY}`
+})
+const equityZeroY = computed(() => {
+  const meta = _equityMeta.value
+  if (!meta) return null
+  const start = meta.pts[0].y
+  if (start < meta.minY || start > meta.maxY) return null
+  return Number(meta.mapY(start).toFixed(1))
+})
+const equityLineColor = computed(() => {
+  const meta = _equityMeta.value
+  if (!meta) return 'var(--el-color-primary)'
+  const pnl = meta.pts[meta.pts.length - 1].y - meta.pts[0].y
+  return pnl >= 0 ? 'var(--el-color-success)' : 'var(--el-color-danger)'
+})
+const equityLastPoint = computed(() => {
+  const meta = _equityMeta.value
+  if (!meta || !meta.pts.length) return null
+  const last = meta.pts[meta.pts.length - 1]
+  return { x: Number(meta.mapX(last.x).toFixed(1)), y: Number(meta.mapY(last.y).toFixed(1)) }
+})
+const _fmtMoney = (v) => (typeof v === 'number' && Number.isFinite(v) ? v.toFixed(2) : '-')
+const _fmtTime = (ts) => {
+  if (typeof ts !== 'number' || !Number.isFinite(ts)) return ''
+  // equity_curve 的 x 为毫秒时间戳；逐笔回退时 x 为序号
+  if (ts > 1e11) return new Date(ts).toLocaleDateString('zh-CN', { month: '2-digit', day: '2-digit' })
+  if (ts > 1e9) return new Date(ts * 1000).toLocaleDateString('zh-CN', { month: '2-digit', day: '2-digit' })
+  return `#${ts}`
+}
+const equityStartLabel = computed(() => {
+  const meta = _equityMeta.value
+  if (!meta) return ''
+  const t = _fmtTime(meta.pts[0].x)
+  return t ? `${t} · ${_fmtMoney(meta.pts[0].y)}` : _fmtMoney(meta.pts[0].y)
+})
+const equityEndLabel = computed(() => {
+  const meta = _equityMeta.value
+  if (!meta) return ''
+  const last = meta.pts[meta.pts.length - 1]
+  const t = _fmtTime(last.x)
+  return t ? `${t} · ${_fmtMoney(last.y)}` : _fmtMoney(last.y)
+})
+const equityPnlText = computed(() => {
+  const meta = _equityMeta.value
+  if (!meta) return ''
+  const pnl = meta.pts[meta.pts.length - 1].y - meta.pts[0].y
+  return `${pnl >= 0 ? '+' : ''}${_fmtMoney(pnl)}`
+})
+const equityMinLabel = computed(() => (_equityMeta.value ? _fmtMoney(_equityMeta.value.minY) : ''))
+const equityMaxLabel = computed(() => (_equityMeta.value ? _fmtMoney(_equityMeta.value.maxY) : ''))
 </script>
 
 <style scoped>
@@ -3050,14 +3144,37 @@ const chartHeight = 160
   border-radius: 8px;
   padding: 12px;
 }
+.bt-chart__head {
+  display: flex;
+  align-items: baseline;
+  justify-content: space-between;
+  gap: 12px;
+  flex-wrap: wrap;
+  margin-bottom: 8px;
+}
 .bt-chart__title {
   font-size: 14px;
   font-weight: 600;
-  margin-bottom: 8px;
 }
+.bt-chart__range {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  font-size: 12px;
+  color: var(--el-text-color-secondary);
+}
+.bt-chart__range-sep {
+  opacity: 0.6;
+}
+.bt-chart__pnl {
+  font-weight: 600;
+}
+.bt-chart__pnl.is-profit { color: var(--el-color-success); }
+.bt-chart__pnl.is-loss { color: var(--el-color-danger); }
 .bt-chart__svg {
   width: 100%;
-  height: 160px;
+  height: 180px;
+  display: block;
 }
 
 .bt-table {
@@ -3165,18 +3282,6 @@ const chartHeight = 160
   font-size: 12px;
   line-height: 1.5;
   color: var(--el-text-color-secondary);
-}
-
-/* 策略配置 */
-.bt-config-group {
-  display: flex;
-  flex-direction: column;
-  gap: 6px;
-}
-.bt-config-group__title {
-  font-size: 13px;
-  font-weight: 600;
-  color: var(--el-text-color-primary);
 }
 
 /* ══════════════════════════════════════════════════════════════════
