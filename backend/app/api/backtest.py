@@ -617,9 +617,14 @@ async def download_data_start(bot_id: int, req: DownloadDataRequest):
             _merge_feather_files(pair, timeframe, data_dir)
 
     if scanner_mode:
+        # manifest 身份在阶段 1 预计算时对候选池的 4h 与 1d 文件内容签名
+        # （backtest_scanner._scanner_manifest_context）。1d 必须和 4h 一样在
+        # 预计算前下载齐全：若拖到阶段 2 才下载入选对的 1d，签名会在下载
+        # 完成后立即失效，首次回测误报「筛选数据尚未准备好」，二次下载因
+        # 文件已覆盖不再重写才偶然恢复。
         screen_tasks = _make_download_tasks(
             pairs,
-            ["4h"],
+            ["4h", "1d"],
             data_dir,
             download_timerange,
         )
@@ -647,11 +652,11 @@ async def download_data_start(bot_id: int, req: DownloadDataRequest):
 
         def _scanner_pipeline(run_command):
             job.set_progress(
-                "阶段 1/2：准备全市场 4h 筛选数据",
+                "阶段 1/2：准备全市场筛选数据（4h/1d）",
                 0,
                 len(screen_tasks),
                 (0, 45),
-                _task_progress_probe(screen_tasks, data_dir, "4h 筛选数据"),
+                _task_progress_probe(screen_tasks, data_dir, "筛选数据（4h/1d）"),
             )
             screen_shards = _shard_tasks_by_pair(
                 screen_tasks, _download_concurrency()
@@ -664,7 +669,7 @@ async def download_data_start(bot_id: int, req: DownloadDataRequest):
                     "timerange": download_timerange,
                     "trading_mode": trading_mode,
                     "stage": (
-                        f"阶段 1/2：4h 筛选数据（分片 {index + 1}/{len(screen_shards)}）"
+                        f"阶段 1/2：筛选数据（4h/1d，分片 {index + 1}/{len(screen_shards)}）"
                     ),
                     "candle_types": ["futures"] if trading_mode == "futures" else None,
                 }
