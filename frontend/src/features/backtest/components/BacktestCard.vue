@@ -699,8 +699,10 @@ const backtestRange = bridge('backtestRange')
 const customStart = bridge('customStart')
 const customEnd = bridge('customEnd')
 const displayRange = computed(() => props.jobs.displayRange)
-const equityCurve = computed(() => props.jobs.equityCurve)
-const equityCurvePoints = computed(() => props.jobs.equityCurvePoints)
+// equityCurve/equityCurvePoints 在 jobs 中是 computed，必须走 bridge 解包，
+// 否则模板拿到 computed 对象本身，.length 为 undefined → 资金曲线块永不渲染。
+const equityCurve = bridge('equityCurve')
+const equityCurvePoints = bridge('equityCurvePoints')
 const hedgeLegTrades = (leg) => props.jobs.hedgeLegTrades(leg)
 const hedgeLegProfit = (leg) => props.jobs.hedgeLegProfit(leg)
 const hedgeLegProfitText = (leg) => props.jobs.hedgeLegProfitText(leg)
