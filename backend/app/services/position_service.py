@@ -867,7 +867,11 @@ class PositionService:
 
             records = q.order_by(EquityHistory.timestamp.asc()).all()
             if bot_id is None and (dry_run is not None or account_id):
-                records = PositionService._aggregate_equity_records(records)
+                account_map = {
+                    b["id"]: (str(b.get("exchangeAccountId") or b["id"]))
+                    for b in list_all_bots(dry_run=dry_run)
+                }
+                records = PositionService._aggregate_equity_records(records, account_map=account_map)
             records = PositionService._limit_curve_records(records)
             return [
                 {"time": r.timestamp, "balance": r.equity,
@@ -905,7 +909,9 @@ class PositionService:
                     db, bot_ids=ids, dry_run=dry_run
                 ))
                 records.sort(key=lambda item: (item.timestamp, item.id or 0))
-                records = PositionService._aggregate_profit_records(records)
+                records = PositionService._aggregate_profit_records(
+                    [r for r in records], archived_points=None
+                )
                 previous = [record for record in records if record.timestamp < start_time]
                 current = [record for record in records if record.timestamp >= start_time]
                 if previous:
@@ -946,12 +952,12 @@ class PositionService:
             db.close()
 
     @staticmethod
-    def _aggregate_equity_records(records):
-        return _aggregate_equity_records(records)
+    def _aggregate_equity_records(records, account_map=None):
+        return _aggregate_equity_records(records, account_map=account_map)
 
     @staticmethod
-    def _aggregate_profit_records(records):
-        return _aggregate_profit_records(records)
+    def _aggregate_profit_records(records, archived_points=None):
+        return _aggregate_profit_records(records, archived_points=archived_points)
 
     @staticmethod
     def _sampling_step(period):

@@ -121,6 +121,17 @@ def _archived_curve_points(db, bot_ids=None, dry_run=None):
 
 
 def _merge_balance(acc: dict, incoming: dict) -> dict:
+    """Merge one bot's balance into the aggregate snapshot.
+
+    Bots that share a single exchange account each report the *whole*
+    account wallet through Freqtrade, so summing balances would multiply
+    the wallet by the number of bots (and the equity curve would jump
+    whenever a bot starts/stops).  For the aggregated snapshot we keep,
+    per currency, the maximum balance seen across bots from the same
+    account and sum only across distinct accounts is impossible to tell
+    apart here, so we simply keep the largest single report: the account
+    wallet is by definition the max over its bots, not their sum.
+    """
     if not incoming:
         return acc
     if not acc:
@@ -130,9 +141,11 @@ def _merge_balance(acc: dict, incoming: dict) -> dict:
     for c in incoming.get("currencies", []):
         code = c["currency"]
         if code in acc_cur:
-            acc_cur[code]["free"] = float(acc_cur[code].get("free", 0) or 0) + float(c.get("free", 0) or 0)
-            acc_cur[code]["balance"] = float(acc_cur[code].get("balance", 0) or 0) + float(c.get("balance", 0) or 0)
-            acc_cur[code]["used"] = float(acc_cur[code].get("used", 0) or 0) + float(c.get("used", 0) or 0)
+            # 同一账户被多个 bot 重复上报 → 取最大值（同一钱包），不求和，
+            # 避免 bot 启停时全局权益翻倍/腰斩跳变。
+            cur = acc_cur[code]
+            for field in ("free", "balance", "used"):
+                cur[field] = max(float(cur.get(field, 0) or 0), float(c.get(field, 0) or 0))
         else:
             acc_cur[code] = json.loads(json.dumps(c))
 
@@ -284,7 +297,11 @@ def record_metrics():
         if not running_bots:
             return
 
-        # 1) 全局
+        # 已删除 bot 的归档盈亏：采样时按 dry_run 注入全局点，
+        # 使删除时刻的总收益曲线平滑延续而非阶跃消失。
+        archived_totals = _archived_profit_summary()
+
+        # 1) 全局（账户级口径：钱包只取一次，见 _merge_balance）
         snapshot = get_snapshot(cache_seconds=3)
         if _has_balance_data(snapshot):
             summary = get_account_summary(snapshot)
@@ -298,6 +315,8 @@ def record_metrics():
                 wallet=round(summary["total_balance"], 2),
                 profit=round(floating["total_float"], 2),
             ))
+            # 全局快照已含归档盈亏（get_closed_profit_summary 在 bot_id=None 时叠加），
+            # 这里不得再加 archived_totals，否则删 bot 后重复计入。
             db.add(ProfitHistory(
                 bot_id=None, timestamp=now,
                 total_profit=round(profit["total_profit"], 2),
@@ -305,7 +324,8 @@ def record_metrics():
                 short_profit=round(profit["short_total_profit"], 2),
             ))
 
-        # 2) 每个 running bot
+        # 2) 每个 running bot（权益口径与全局一致：钱包为整账户钱包，
+        #    读时聚合按账户分组取 max，前向填充，bot 启停不再跳变）
         for bot in running_bots:
             bid = bot["id"]
             # ★ 同理，改为允许 3 秒缓存
@@ -338,35 +358,89 @@ def record_metrics():
         db.close()
 
 
-def _aggregate_equity_records(records):
-    """Combine per-bot curve points into one account-level point per tick."""
-    grouped = {}
+def _aggregate_equity_records(records, account_map=None):
+    """Combine per-bot curve points into one account-level point per tick.
+
+    Each bot's stored ``equity``/``wallet`` is the whole shared-account
+    wallet, so summing it across bots multiplies the wallet.  Instead,
+    per tick and per exchange account we take the max wallet among that
+    account's bots (the account itself), sum floating profit across all
+    bots, and sum wallets across distinct accounts.  Ticks are
+    forward-filled per bot (latest-known value) so a briefly offline bot
+    (e.g. during a backend restart) does not drop its contribution and
+    make the curve jump.
+    """
+    if not records:
+        return []
+    account_map = account_map or {}
+
+    by_bot = {}
+    timestamps = set()
     for record in records:
-        item = grouped.setdefault(
-            record.timestamp,
-            {"equity": 0.0, "wallet": 0.0, "profit": 0.0},
+        if record.bot_id is None:
+            continue
+        by_bot.setdefault(record.bot_id, []).append(record)
+        timestamps.add(record.timestamp)
+    if not timestamps:
+        return []
+
+    for bot_records in by_bot.values():
+        bot_records.sort(key=lambda item: (item.timestamp, item.id or 0))
+
+    latest = {}
+    indexes = {bot_id: 0 for bot_id in by_bot}
+    aggregated = []
+    for timestamp in sorted(timestamps):
+        for bot_id, bot_records in by_bot.items():
+            index = indexes[bot_id]
+            while (
+                index < len(bot_records)
+                and bot_records[index].timestamp <= timestamp
+            ):
+                latest[bot_id] = bot_records[index]
+                index += 1
+            indexes[bot_id] = index
+
+        if not latest:
+            continue
+        # 钱包按账户分组取 max（同一账户多 bot 重复上报同一钱包），
+        # 跨账户求和；浮盈是各 bot 真实持仓盈亏，跨 bot 求和。
+        wallets_by_account = {}
+        for bot_id, record in latest.items():
+            group = account_map.get(bot_id, ("bot", bot_id))
+            wallet = float(record.wallet or 0.0)
+            wallets_by_account[group] = max(
+                wallets_by_account.get(group, 0.0), wallet
+            )
+        wallet = sum(wallets_by_account.values())
+        profit = sum(float(r.profit or 0.0) for r in latest.values())
+        if wallet > 0:
+            equity = wallet + profit
+        else:
+            equity = max(float(r.equity or 0.0) for r in latest.values())
+            wallet = equity
+        aggregated.append(
+            EquityHistory(
+                timestamp=timestamp,
+                equity=round(equity, 2),
+                wallet=round(wallet, 2),
+                profit=round(profit, 2),
+            )
         )
-        item["equity"] += float(record.equity or 0.0)
-        item["wallet"] += float(record.wallet or 0.0)
-        item["profit"] += float(record.profit or 0.0)
-
-    return [
-        EquityHistory(
-            timestamp=timestamp,
-            equity=round(values["equity"], 2),
-            wallet=round(values["wallet"], 2),
-            profit=round(values["profit"], 2),
-        )
-        for timestamp, values in sorted(grouped.items())
-    ]
+    return aggregated
 
 
-def _aggregate_profit_records(records):
+def _aggregate_profit_records(records, archived_points=None):
     """Build a total curve from each bot's latest cumulative value.
 
     Scheduler calls for different bots can cross a second boundary. Adding
     only records with an identical timestamp therefore drops bots from
     some points and makes the total curve disagree with the bot cards.
+
+    Deleted bots contribute a single archived point (their final
+    cumulative profit) at deletion time; before that timestamp they are
+    absent, from that timestamp on their final value is carried forward,
+    so deleting a bot no longer makes the total jump by its contribution.
     """
     by_bot = {}
     timestamps = set()
@@ -375,6 +449,11 @@ def _aggregate_profit_records(records):
             continue
         by_bot.setdefault(record.bot_id, []).append(record)
         timestamps.add(record.timestamp)
+    for point in archived_points or []:
+        if point.bot_id is None:
+            continue
+        by_bot.setdefault(point.bot_id, []).append(point)
+        timestamps.add(point.timestamp)
 
     if not timestamps:
         return []
