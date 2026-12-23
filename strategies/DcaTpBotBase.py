@@ -620,8 +620,9 @@ class DcaTpBotBase(IStrategy):
 
     def _accumulate_whitelist(self, scores: dict, current_time=None) -> list:
         """累积最优组装（与实盘 bots.py 同口径逐字一致）：
-        held = 基线白名单 ∩ 当前持仓（钉住）；其余候选 score>=35 按
-        (-score, symbol) 排序取前 cap-held 名；cap = 有效最大持仓数（弹性槽位启用时含僵尸派生扩张）。"""
+        held = 基线白名单 ∩ 当前持仓（钉住）；其余候选按 (-score, symbol) 排序
+        取前 cap-held 名（不再用 35 分软门槛截断）；
+        cap = 有效最大持仓数（弹性槽位启用时含僵尸派生扩张）。"""
         try:
             cap = max(1, int(self._max_open_cap_effective(current_time) or 1))
         except Exception:
@@ -643,7 +644,6 @@ class DcaTpBotBase(IStrategy):
                 if sym not in open_pairs
                 and isinstance(score, (int, float))
                 and not isinstance(score, bool)
-                and float(score) >= 35.0
             ),
             key=lambda item: (-item[0], item[1]),
         )

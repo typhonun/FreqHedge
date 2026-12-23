@@ -345,7 +345,7 @@ def _load_selection_store(path: Path, selection_identity: dict) -> dict:
         store = json.loads(path.read_text(encoding="utf-8"))
     except (OSError, json.JSONDecodeError):
         return {}
-    if store.get("version") != 4 or store.get("identity") != selection_identity:
+    if store.get("version") != 5 or store.get("identity") != selection_identity:
         return {}
     cutoffs = store.get("cutoffs")
     if not isinstance(cutoffs, dict):
@@ -372,7 +372,7 @@ def _save_selection_store(path: Path, selection_identity: dict, cutoffs: dict) -
     temporary.write_text(
         json.dumps(
             {
-                "version": 4,
+                "version": 5,
                 "identity": selection_identity,
                 "cutoffs": cutoffs,
             },
@@ -519,7 +519,7 @@ def _scanner_worker_select(task: tuple[str, str]) -> tuple[str, list[str]]:
             )
         )
     if params.get("accumulate"):
-        # 累积最优：返回 {symbol: score} 分数表（top score_keep，>=35），
+        # 累积最优：返回 {symbol: score} 分数表（按分数降序，top score_keep），
         # 白名单组装由策略侧按持仓钉住口径逐 cutoff 演化
         return cutoff, _SCANNER_WORKER_DIRECTION_SCORES(
             _SCANNER_WORKER_FRAMES,
@@ -530,7 +530,6 @@ def _scanner_worker_select(task: tuple[str, str]) -> tuple[str, list[str]]:
             mcap_top_n=params["mcap_top_n"],
             mcap_supplies=params["mcap_supplies"],
             prepared=_SCANNER_WORKER_VIEWS,
-            min_score=35.0,
             keep=params.get("score_keep"),
         )
     selected = _SCANNER_WORKER_SELECT(
@@ -635,7 +634,7 @@ def _precompute_historical_scanner(
     settings = _scanner_filter_settings(bot, side) or {}
     hedge = bool(scanner.get("hedge_mode"))
     direction = "SHORT" if side == "short" else "LONG"
-    # 「累积最优」模式：逐 cutoff 只存分数表（top score_keep，>=35），
+    # 「累积最优」模式：逐 cutoff 只存分数表（按分数降序，top score_keep），
     # 白名单由策略侧按持仓钉住口径演化，与实盘 dynamic_whitelist_scan 同口径
     accumulate = bool(scanner.get("scanner_accumulate")) and not hedge
     try:
@@ -670,7 +669,7 @@ def _precompute_historical_scanner(
         mcap_supplies = _pair_mcap_supplies(pairs, supplies)
 
     selection_identity = {
-        "version": 4,
+        "version": 5,
         "side": identity["side"],
         "trading_mode": identity["trading_mode"],
         "scanner": identity["scanner"],
@@ -742,7 +741,6 @@ def _precompute_historical_scanner(
                 mcap_top_n=mcap_top_n,
                 mcap_supplies=mcap_supplies,
                 prepared=scan_views,
-                min_score=35.0,
                 keep=score_keep,
             )
         return select_historical_candidates(

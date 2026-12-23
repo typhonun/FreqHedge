@@ -617,7 +617,7 @@ async def dynamic_whitelist_scan(bot_id: int, payload: DynamicWhitelistRequest):
             )
 
         # 「累积最优」模式：每次刷新把全池分数表与白名单成员同场排名，
-        # 持仓币钉住不动，其余按当期 score>=MIN_SCORE 取前 (cap-held) 名；
+        # 持仓币钉住不动，其余按当期 score 从高到低取前 (cap-held) 名；
         # cap = maxOpenTrades（与回测 HistoricalScanner 累积口径逐字一致）
         accumulate = (
             not is_hedge_grid
@@ -662,7 +662,6 @@ async def dynamic_whitelist_scan(bot_id: int, payload: DynamicWhitelistRequest):
             )
             exclude_set = set(payload.exclude_pairs or [])
             held_pairs = [p for p in baseline if p in exclude_set]
-            min_score = float(GridScanner._SCORE_MIN)
             eligible = sorted(
                 (
                     (float(score), sym)
@@ -670,7 +669,6 @@ async def dynamic_whitelist_scan(bot_id: int, payload: DynamicWhitelistRequest):
                     if sym not in exclude_set
                     and isinstance(score, (int, float))
                     and not isinstance(score, bool)
-                    and float(score) >= min_score
                 ),
                 key=lambda item: (-item[0], item[1]),
             )

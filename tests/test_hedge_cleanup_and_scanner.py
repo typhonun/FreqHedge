@@ -98,3 +98,52 @@ def test_scanner_exchange_sets_connect_timeout(monkeypatch):
     monkeypatch.setenv("GRID_SCANNER_TIMEOUT_MS", "12345")
     scanner = grid_scanner.GridScanner()
     assert scanner.exchange.timeout == 12345
+
+
+def test_scanner_takes_top_n_without_score_floor(monkeypatch):
+    pytest.importorskip("ccxt")
+    from app.services import grid_scanner
+
+    scanner = grid_scanner.GridScanner()
+    monkeypatch.setattr(scanner, "_candidate_symbols", lambda *a, **k: ["A", "B", "C", "D"])
+    monkeypatch.setattr(scanner, "_fetch_funding_rates", lambda: {})
+    monkeypatch.setattr(scanner, "_analyze_symbol", lambda sym, fm: {"symbol": sym})
+    scored = [
+        {"symbol": "A/USDT:USDT", "score": 28.0, "price": 1.0, "z_score": 0.0, "rsi": 50.0},
+        {"symbol": "B/USDT:USDT", "score": 12.0, "price": 1.0, "z_score": 0.0, "rsi": 50.0},
+        {"symbol": "C/USDT:USDT", "score": -5.0, "price": 1.0, "z_score": 0.0, "rsi": 50.0},
+        {"symbol": "D/USDT:USDT", "score": -10.0, "price": 1.0, "z_score": 0.0, "rsi": 50.0},
+    ]
+    monkeypatch.setattr(
+        scanner,
+        "_score_direction",
+        lambda pool, direction: list(scored) if direction == "LONG" else [],
+    )
+
+    result = scanner.scan(target_long=3, target_short=0, top_n=0, mcap_max_rank=0)
+
+    assert [c["symbol"] for c in result["longs"]] == [
+        "A/USDT:USDT", "B/USDT:USDT", "C/USDT:USDT",
+    ]
+    assert all(c["is_low_score"] for c in result["longs"])
+    assert all(c["is_fallback"] for c in result["longs"])
+    assert set(result["scores"]["LONG"]) == {
+        "A/USDT:USDT", "B/USDT:USDT", "C/USDT:USDT", "D/USDT:USDT",
+    }
+
+
+def test_historical_selection_takes_top_n_without_score_floor(monkeypatch):
+    from strategies import HistoricalScanner as hs
+
+    monkeypatch.setattr(hs, "_build_candidate_pool", lambda *a, **k: [])
+    monkeypatch.setattr(
+        hs,
+        "_factor_ranked",
+        lambda pool, direction: [("A", 20.0), ("B", 5.0), ("C", -1.0)],
+    )
+
+    assert hs._select_factor_candidates([], 3, "LONG") == ["A", "B", "C"]
+    assert hs._select_factor_candidates([], 2, "LONG") == ["A", "B"]
+    assert hs.historical_direction_scores(
+        {}, None, volume_top_n=0, direction="LONG",
+    ) == {"A": 20.0, "B": 5.0, "C": -1.0}

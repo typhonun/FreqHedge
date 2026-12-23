@@ -296,7 +296,8 @@ class GridScanner:
     _FUNDING_VETO = 0.001    # 0.1% / 8h
     _FUNDING_WARN = 0.0002   # 0.02% / 8h
 
-    # 分数门槛：低于 MIN_SCORE 一律不选（宁缺毋滥）；>= STRICT_SCORE 为优选
+    # 评分分层（仅用于展示/标识，不再作为剔除门槛）：
+    # >= STRICT_SCORE 为优选，>= SCORE_MIN 为补位，低于 SCORE_MIN 为低分补位
     _SCORE_STRICT = 55.0
     _SCORE_MIN = 35.0
 
@@ -484,9 +485,9 @@ class GridScanner:
 
     def _score_direction(self, pool, direction):
         """对全候选池按方向打分，返回按 score 降序的候选列表（含 score/direction 字段）。
-        过滤+打分口径与原 _select_candidates 逐字一致；供 scan() 的分档挑选
+        过滤+打分口径与原 _select_candidates 逐字一致；供 scan() 按评分取前 N
         与「累积最优」模式的全池比分共用（scores 覆盖所有已打分候选，
-        含 <MIN_SCORE 的低分项，供白名单成员挤出比较）。"""
+        含低分项，供白名单成员挤出比较）。"""
         allowed_regimes = self._DIRECTION_REGIMES.get(direction, ('range',))
         scored = []
         for c in pool:
@@ -673,33 +674,17 @@ class GridScanner:
             if target_count <= 0:
                 return []
             selected = []
-            used_symbols = set()
-
-            def _take(item, is_fallback):
-                cp = item.copy()
-                cp['is_fallback'] = is_fallback
+            # scored 已完成硬过滤并按 score 降序；直接取前 target_count 个。
+            # 分数只用于排序与展示分层，不再用 35 分软门槛强制截断。
+            for c in scored[:target_count]:
+                cp = c.copy()
+                cp['is_fallback'] = c['score'] < self._SCORE_STRICT
+                cp['is_low_score'] = c['score'] < self._SCORE_MIN
                 selected.append(cp)
-                used_symbols.add(item['symbol'])
-
-            # 第一档：严格优选（不重复币种）
-            for c in scored:
-                if len(selected) >= target_count:
-                    break
-                if c['score'] >= self._SCORE_STRICT and c['symbol'] not in used_symbols:
-                    _take(c, False)
-
-            # 第二档：宽松补位（仍受 MIN_SCORE 质量下限约束，低于下限不选）
-            if len(selected) < target_count:
-                for c in scored:
-                    if len(selected) >= target_count:
-                        break
-                    if self._SCORE_MIN <= c['score'] < self._SCORE_STRICT and c['symbol'] not in used_symbols:
-                        _take(c, True)
-
             return selected
 
         # 全池分数表：供「累积最优」模式对候选/白名单成员统一比分
-        # （与 _tier_select 同源，覆盖所有已打分候选，含低于 MIN_SCORE 的项）
+        # （与 _tier_select 同源，覆盖所有已打分候选）
         scores = {
             'LONG': {c['symbol']: c['score'] for c in long_scored},
             'SHORT': {c['symbol']: c['score'] for c in short_scored},

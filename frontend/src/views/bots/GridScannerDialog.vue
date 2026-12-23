@@ -53,6 +53,9 @@
               : '勾选后：定时刷新和平仓刷新按全池分数统一排名，只选得分最高的进入交易对白名单，受最大持仓限制' }}
           </span>
         </div>
+        <div class="filter-hint">
+          未勾选时按综合评分从高到低取前 N 个（仍保留风控硬过滤）；通过硬过滤的候选不足时实际数量会少于 N 个。
+        </div>
       </div>
     </div>
 
@@ -82,7 +85,8 @@
       
       <el-table-column label="状态" width="90" align="center">
         <template #default="{ row }">
-          <el-tag v-if="row.is_fallback" type="warning" size="small">补位</el-tag>
+          <el-tag v-if="row.is_low_score" type="danger" size="small">低分补位</el-tag>
+          <el-tag v-else-if="row.is_fallback" type="warning" size="small">补位</el-tag>
           <el-tag v-else type="success" size="small">极佳</el-tag>
         </template>
       </el-table-column>
@@ -120,7 +124,7 @@
     </el-table>
     <el-empty
       v-else
-      description="可先扫描；若暂无候选，仍可保存目标数量启动，动态白名单会按设定周期继续扫描。"
+      description="当前没有通过风控硬过滤的币种；可保存目标数量启动，动态白名单会按设定周期继续扫描。"
       :image-size="80"
     />
 

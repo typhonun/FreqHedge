@@ -618,8 +618,7 @@ def _factor_ranked(pool: list[dict], direction: str) -> list[tuple[str, float]]:
 def _select_factor_candidates(pool: list[dict], count: int, direction: str) -> list[str]:
     return [
         symbol
-        for symbol, score in _factor_ranked(pool, direction)
-        if score >= 35
+        for symbol, _score in _factor_ranked(pool, direction)
     ][:max(0, count)]
 
 
@@ -730,10 +729,10 @@ def historical_direction_scores(
     mcap_top_n: int = 0,
     mcap_supplies: dict[str, float] | None = None,
     prepared: dict[str, dict] | None = None,
-    min_score: float = 35.0,
+    min_score: float | None = None,
     keep: int | None = None,
 ) -> dict[str, float]:
-    """「累积最优」模式用：返回 {symbol: score} 分数表（score >= min_score，
+    """「累积最优」模式用：返回 {symbol: score} 分数表（默认不设分数下限，
     按分数降序；keep>0 时截断前 keep 名）。与实盘 GridScanner.scan 的
     scores 输出同口径（硬过滤/veto 的币不在表内）。"""
     pool = _build_candidate_pool(
@@ -744,7 +743,7 @@ def historical_direction_scores(
     scores = {
         symbol: score
         for symbol, score in ranked
-        if score >= min_score
+        if min_score is None or score >= min_score
     }
     if keep is not None and keep > 0:
         scores = dict(list(scores.items())[:keep])
