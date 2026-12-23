@@ -64,6 +64,8 @@ __all__ = [
     "_merge_wallet_equity_curves",
     "_parse_summary",
     "_report_number",
+    "_report_signed_number",
+    "_report_fee_number",
     "_report_optional_number",
     "_report_percent_value",
     "_report_ratio_as_percent",
@@ -1589,6 +1591,38 @@ def _report_optional_number(value, digits: int = 4) -> str:
     return _report_number(value, digits)
 
 
+def _report_signed_number(value, digits: int = 6) -> str:
+    """带符号金额：正数加 ``+``（如资金费收取），负数保留 ``-``（如资金费支付）。"""
+    if value is None or value == "":
+        return "-"
+    if isinstance(value, bool):
+        return _report_number(value, digits)
+    try:
+        number = float(value)
+    except (TypeError, ValueError):
+        return str(value)
+    if number != number or number in (float("inf"), float("-inf")):
+        return "N/A"
+    if number == 0:
+        number = 0.0
+    return f"{number:+,.{digits}f}"
+
+
+def _report_fee_number(value, digits: int = 6) -> str:
+    """手续费金额：统一以负数（``-``）显示成本。"""
+    if value is None or value == "":
+        return "-"
+    if isinstance(value, bool):
+        return _report_number(value, digits)
+    try:
+        number = float(value)
+    except (TypeError, ValueError):
+        return str(value)
+    if number != number or number in (float("inf"), float("-inf")):
+        return "N/A"
+    return f"-{abs(number):,.{digits}f}"
+
+
 def _report_percent_value(value, digits: int = 2) -> str:
     """Format a value that is already expressed in percent."""
     if value is None or value == "":
@@ -1877,8 +1911,8 @@ def _append_overview(lines: list[str], parsed: dict, strategy: dict) -> None:
     lines.extend(["", "【扩展指标（Freqtrade 原始结果）】", "-" * 72])
     extended_items = [
         ("总成交量", f"{_report_number(strategy.get('total_volume'), 2)} USDT"),
-        ("累计手续费", f"{_report_number(total_fees, 4)} USDT"),
-        ("累计资金费", f"{_report_number(total_funding, 6)} USDT"),
+        ("累计手续费", f"{_report_fee_number(total_fees, 4)} USDT"),
+        ("累计资金费", f"{_report_signed_number(total_funding, 6)} USDT"),
         ("多头交易数", _report_number(strategy.get("trade_count_long"), 0)),
         ("空头交易数", _report_number(strategy.get("trade_count_short"), 0)),
         ("平均每笔收益率", _report_ratio_as_percent(strategy.get("profit_mean"))),
@@ -2080,8 +2114,8 @@ def _append_trade_details(lines: list[str], trades: list) -> None:
             f"最大保证金: {_report_number(peak_margin if peak_margin is not None else trade.get('max_stake_amount'), 4)} USDT",
             f"开仓手续费率: {_report_ratio_as_percent(trade.get('fee_open'), 4)}",
             f"平仓手续费率: {_report_ratio_as_percent(trade.get('fee_close'), 4)}",
-            f"手续费合计: {_report_number(_trade_orders_fee_usdt(trade), 6)} USDT",
-            f"资金费: {_report_number(trade.get('funding_fees'), 6)} USDT",
+            f"手续费合计: {_report_fee_number(_trade_orders_fee_usdt(trade), 6)} USDT",
+            f"资金费: {_report_signed_number(trade.get('funding_fees'), 6)} USDT",
             f"收益率: {_report_ratio_as_percent(trade.get('profit_ratio'), 4)}",
             f"绝对收益: {_report_number(trade.get('profit_abs'), 4)} USDT",
             f"初始止损(绝对值/比例): {_report_number(trade.get('initial_stop_loss_abs'), 6)} / {_report_number(trade.get('initial_stop_loss_ratio'), 4)}",
