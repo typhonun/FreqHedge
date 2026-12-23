@@ -219,7 +219,7 @@
     <el-empty
       v-else-if="!backtestResult && !backtestError"
       :image-size="72"
-      description="选择时间区间后，点击下方「回测」按钮查看结果"
+      :description="downloadNotice ? '数据已更新，点击下方「回测」用新数据重新回测' : '选择时间区间后，点击下方「回测」按钮查看结果'"
     />
 
     <div v-else-if="backtestResult" class="backtest-result">

@@ -1190,6 +1190,12 @@ export function useBacktestJobs(deps) {
     saveRange(botId.value, backtestRange.value)
 
     downloading.value = true
+    // 下载新数据后旧回测结果作废：清空避免下载结束跳回旧结果造成误解，
+    // 下载完成只显示下载成功提示，需重新点「回测」才再出结果。
+    backtestResult.value = null
+    backtestError.value = ''
+    backtestErrorStage.value = ''
+    backtestExcludedPairs.value = []
     downloadPercent.value = 0
     downloadElapsed.value = 0
     downloadStage.value = '提交任务'
