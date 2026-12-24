@@ -524,15 +524,23 @@ class GridBotBase(DcaTpBotBase):
     # ============================================================
 
     def get_runtime_config(self):
+        # 阶段3：回测配置不变，缓存解析结果（实盘/hyperopt 动态读取不缓存）
+        if self._bt_cache_enabled() and type(self)._bt_cfg_cache is not None:
+            return type(self)._bt_cfg_cache
         custom = (self.config or {}).get("custom_params", {}) or {}
-        if custom.get("config"): return custom["config"]
-        if custom.get("gridConfig"): return custom["gridConfig"]
-        if custom.get("grid"): return custom["grid"]
-        try:
-            from core.config_manager import ConfigManager
-            return ConfigManager.get("grid") or {}
-        except Exception:
-            return {}
+        result = None
+        if custom.get("config"): result = custom["config"]
+        elif custom.get("gridConfig"): result = custom["gridConfig"]
+        elif custom.get("grid"): result = custom["grid"]
+        if result is None:
+            try:
+                from core.config_manager import ConfigManager
+                result = ConfigManager.get("grid") or {}
+            except Exception:
+                result = {}
+        if self._bt_cache_enabled():
+            type(self)._bt_cfg_cache = result
+        return result
 
     def _grid_cfg(self):
         cfg = self.get_runtime_config() or {}
@@ -543,6 +551,58 @@ class GridBotBase(DcaTpBotBase):
     def _is_backtesting(self) -> bool:
         runmode = (self.config or {}).get("runmode")
         return getattr(runmode, "value", runmode) in ("backtest", "hyperopt")
+
+    # ── 阶段3：回测配置缓存与 analyzed dataframe numpy 视图 ──────
+    # 配置在回测期间不变，解析一次缓存；实盘保持动态读取（热更新）。
+    # numpy 视图把 date 转 int64 ns、列转 float 数组，按 (pair, tf) 缓存，
+    # 回调只做 searchsorted + 数组取值，不再逐根做 dtype 判断与 iloc。
+    _bt_cfg_cache = None
+    _bt_view_cache: dict = {}
+
+    @classmethod
+    def _invalidate_bt_caches(cls):
+        cls._bt_cfg_cache = None
+        cls._bt_view_cache = {}
+
+    def _bt_cache_enabled(self) -> bool:
+        # 仅普通 backtest 启用缓存；hyperopt 同进程多轮参数会使类缓存过期，故禁用
+        runmode = (self.config or {}).get("runmode")
+        return getattr(runmode, "value", runmode) == "backtest"
+
+    def _bt_pair_view(self, pair, columns):
+        """回测专用：(int64_ns dates, {col: float ndarray}) 或 None。
+        列缺失返回该列 None 占位，由调用方决定回退路径（口径与原代码一致）。"""
+        if not self._bt_cache_enabled():
+            return None
+        key = (pair, self.timeframe, tuple(columns))
+        cache = type(self)._bt_view_cache
+        if key in cache:
+            return cache[key]
+        view = None
+        try:
+            df, _ = self.dp.get_analyzed_dataframe(pair, self.timeframe)
+            if df is not None and not df.empty and "date" in df:
+                dates = pd.to_datetime(df["date"], utc=True, errors="coerce")
+                arrs = {}
+                for col in columns:
+                    if col in df:
+                        arrs[col] = pd.to_numeric(df[col], errors="coerce").to_numpy(dtype=float)
+                    else:
+                        arrs[col] = None
+                view = (dates.to_numpy(dtype="datetime64[ns]").astype("int64"), arrs)
+        except Exception:
+            view = None
+        if len(cache) > 64:
+            cache.clear()
+        cache[key] = view
+        return view
+
+    @staticmethod
+    def _bt_lookup_index(dates_ns: np.ndarray, current_time) -> int:
+        ts = pd.Timestamp(current_time)
+        ts = ts.tz_localize("UTC") if ts.tzinfo is None else ts.tz_convert("UTC")
+        ns = int(ts.value)
+        return int(np.searchsorted(dates_ns, ns, side="right")) - 1
 
     def _grid_mode(self) -> str:
         """网格成交模式：
@@ -769,9 +829,16 @@ class GridBotBase(DcaTpBotBase):
                 sm[int(b)] = sv
                 prev = sv
 
-            smap = pd.Series(sm, dtype=float)
-            out = bucket.map(smap).astype(float)
-            out.index = dataframe.index
+            # 阶段3：桶映射用 searchsorted 替代 Series.map（数值逐值一致）
+            out = pd.Series(np.nan, index=dataframe.index, dtype=float)
+            if sm:
+                keys = np.array(sorted(sm.keys()), dtype=np.int64)
+                vals = np.array([sm[int(k)] for k in keys], dtype=float)
+                bvals = bucket.to_numpy()
+                pos = np.searchsorted(keys, bvals)
+                hit = (pos < len(keys)) & (keys[np.minimum(pos, len(keys) - 1)] == bvals)
+                mapped = np.where(hit, vals[np.minimum(pos, len(keys) - 1)], np.nan)
+                out = pd.Series(mapped, index=dataframe.index, dtype=float)
             return out.fillna(1.0)
         except Exception as e:
             logger.warning(f"{GRID_TAG} 波动率步长系数(回测)计算失败 | pair={pair} | error={e}")
@@ -830,6 +897,18 @@ class GridBotBase(DcaTpBotBase):
         """按 current_time 取波动率步长系数：回测读预计算列，实盘走桶缓存。"""
         try:
             if self._is_backtesting():
+                # 阶段3：优先 numpy 视图；视图不可用时回退原 pandas 路径（口径一致）
+                view = self._bt_pair_view(pair, ("grid_vol_step_factor",))
+                if view is not None:
+                    dates_ns, arrs = view
+                    col = arrs.get("grid_vol_step_factor")
+                    if col is None:
+                        return 1.0
+                    idx = self._bt_lookup_index(dates_ns, current_time)
+                    if idx < 0:
+                        return 1.0
+                    v = float(col[idx])
+                    return v if np.isfinite(v) and v > 0 else 1.0
                 df, _ = self.dp.get_analyzed_dataframe(pair, self.timeframe)
                 if (
                         df is None or df.empty
@@ -907,6 +986,31 @@ class GridBotBase(DcaTpBotBase):
         adaptive = self._is_adaptive_range_enabled()
         if not (self._smart_range_days() or adaptive):
             return None
+        # 阶段3：优先 numpy 视图（列优先级与下方 pandas 路径完全一致）
+        _cols = ("grid_lower_bound", "grid_upper_bound", "grid_lower_1d", "grid_upper_1d")
+        view = self._bt_pair_view(pair, _cols)
+        if view is not None:
+            dates_ns, arrs = view
+            if adaptive:
+                lc, uc = "grid_lower_bound", "grid_upper_bound"
+            elif arrs.get("grid_lower_1d") is not None and arrs.get("grid_upper_1d") is not None:
+                lc, uc = "grid_lower_1d", "grid_upper_1d"
+            else:
+                lc, uc = "grid_lower_bound", "grid_upper_bound"
+            lo_col, hi_col = arrs.get(lc), arrs.get(uc)
+            if lo_col is not None and hi_col is not None:
+                try:
+                    index = self._bt_lookup_index(dates_ns, current_time)
+                    if index < 0:
+                        return None
+                    lower_value, upper_value = float(lo_col[index]), float(hi_col[index])
+                    if (np.isfinite(lower_value) and np.isfinite(upper_value)
+                            and lower_value > 0 and upper_value > lower_value):
+                        return lower_value, upper_value
+                    return None
+                except (TypeError, ValueError, IndexError):
+                    return None
+            # 列缺失时落回下方 pandas 重算路径（_historical_grid_bounds）
         dataframe, _ = self.dp.get_analyzed_dataframe(pair, self.timeframe)
         if dataframe is None or dataframe.empty:
             return None
