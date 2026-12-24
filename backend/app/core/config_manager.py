@@ -8,7 +8,28 @@ class ConfigManager:
     _cache = {}
     _last_load = {}
     _bot_kv_cache = {}
+    _bot_kv_cache_time = {}
     CACHE_SECONDS = 3
+    # bot_kv 进程内缓存短 TTL：跨进程/重启写入后最多 2 秒可见；
+    # 跨进程协调类键（锁/白名单状态/挂起标记/运行态/轮次状态）完全绕过缓存。
+    BOT_KV_CACHE_SECONDS = 2.0
+    _BOT_KV_SKIP_CACHE_PREFIXES = (
+        "grid_prefetch_range_",
+        "combo_exit_reason_",
+        "grid_whitelist_scan_lock_",
+        "grid_whitelist_state_",
+        "grid_whitelist_pending_",
+        "hedge_pending_switch_",
+        "grid_runtime_state_",
+        "grid_runtime_lower_",
+        "grid_runtime_upper_",
+        "grid_runtime_signature_",
+        "risk_round_",
+    )
+
+    @classmethod
+    def _skip_bot_kv_cache(cls, key) -> bool:
+        return isinstance(key, str) and key.startswith(cls._BOT_KV_SKIP_CACHE_PREFIXES)
 
     @classmethod
     def get(cls, side):
@@ -51,6 +72,7 @@ class ConfigManager:
             cls._cache.clear()
             cls._last_load.clear()
         cls._bot_kv_cache.clear()
+        cls._bot_kv_cache_time.clear()
 
     # ============================================================
     # ★ 新增：bot 级 KV 持久化（用于网格状态）
@@ -71,9 +93,13 @@ class ConfigManager:
 
     @classmethod
     def get_bot_kv(cls, key, default=None):
-        # 内存缓存
-        if key in cls._bot_kv_cache:
-            return cls._bot_kv_cache[key]
+        skip_cache = cls._skip_bot_kv_cache(key)
+        if not skip_cache and key in cls._bot_kv_cache:
+            cached_at = cls._bot_kv_cache_time.get(key, 0)
+            if time.time() - cached_at < cls.BOT_KV_CACHE_SECONDS:
+                return cls._bot_kv_cache[key]
+            cls._bot_kv_cache.pop(key, None)
+            cls._bot_kv_cache_time.pop(key, None)
 
         cls._ensure_kv_table()
         conn = get_conn()
@@ -85,12 +111,16 @@ class ConfigManager:
             conn.close()
 
         if row is None:
+            cls._bot_kv_cache.pop(key, None)
+            cls._bot_kv_cache_time.pop(key, None)
             return default
         try:
             val = json.loads(row["value"])
         except Exception:
             val = row["value"]
-        cls._bot_kv_cache[key] = val
+        if not skip_cache:
+            cls._bot_kv_cache[key] = val
+            cls._bot_kv_cache_time[key] = time.time()
         return val
 
     @classmethod
@@ -106,7 +136,12 @@ class ConfigManager:
             conn.commit()
         finally:
             conn.close()
-        cls._bot_kv_cache[key] = value
+        if cls._skip_bot_kv_cache(key):
+            cls._bot_kv_cache.pop(key, None)
+            cls._bot_kv_cache_time.pop(key, None)
+        else:
+            cls._bot_kv_cache[key] = value
+            cls._bot_kv_cache_time[key] = time.time()
 
     @classmethod
     def delete_bot_kv_like(cls, pattern: str) -> int:
@@ -127,6 +162,7 @@ class ConfigManager:
                 conn.commit()
             for row in rows:
                 cls._bot_kv_cache.pop(row["key"], None)
+                cls._bot_kv_cache_time.pop(row["key"], None)
             return deleted
         finally:
             conn.close()

@@ -318,9 +318,17 @@ async def create_bot(payload: BotPayload):
     _validate_pair_direction_unique(data)
 
     bot = BotManager.create(data)
-    ConfigService.generate_configs(bot["id"], data)
-    _initialize_empty_scanner_whitelist(bot["id"], data)
-    _clear_manual_grid_kv(bot["id"], data)
+    try:
+        ConfigService.generate_configs(bot["id"], data)
+        _initialize_empty_scanner_whitelist(bot["id"], data)
+        _clear_manual_grid_kv(bot["id"], data)
+    except Exception as e:
+        print(f"[API] create_bot 配置生成失败，回滚新建记录 bot={bot['id']}: {e}")
+        try:
+            BotManager.discard_created_bot(bot["id"])
+        except Exception as rollback_exc:
+            print(f"[API] create_bot 回滚失败 bot={bot['id']}: {rollback_exc}")
+        raise
     return _attach_profit(bot)
 
 
@@ -333,12 +341,26 @@ async def update_bot(bot_id: int, payload: BotPayload):
     _validate_grid_capital(data)
     _validate_pair_direction_unique(data, exclude_bot_id=bot_id)
 
-    bot = BotManager.update(bot_id, data)
-    if not bot:
-        raise HTTPException(404, "bot not found")
-    ConfigService.generate_configs(bot_id, data)
-    _initialize_empty_scanner_whitelist(bot_id, data)
-    _clear_manual_grid_kv(bot_id, data, previous_bot)
+    previous_row = BotManager.snapshot_bot_row(bot_id)
+    try:
+        bot = BotManager.update(bot_id, data)
+        if not bot:
+            raise HTTPException(404, "bot not found")
+        ConfigService.generate_configs(bot_id, data)
+        _initialize_empty_scanner_whitelist(bot_id, data)
+        _clear_manual_grid_kv(bot_id, data, previous_bot)
+    except Exception as e:
+        if previous_row:
+            print(f"[API] update_bot 配置生成/保存失败，回滚 DB bot={bot_id}: {e}")
+            try:
+                BotManager.restore_bot_row(bot_id, previous_row)
+            except Exception as rollback_exc:
+                print(f"[API] update_bot 回滚 DB 失败 bot={bot_id}: {rollback_exc}")
+            try:
+                ConfigService.regenerate_bot_configs(bot_id)
+            except Exception as rollback_exc:
+                print(f"[API] update_bot 恢复旧配置失败 bot={bot_id}: {rollback_exc}")
+        raise
     return _attach_profit(bot)
 
 

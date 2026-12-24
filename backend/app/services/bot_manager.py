@@ -479,6 +479,40 @@ class BotManager:
             c.commit()
 
     @staticmethod
+    def snapshot_bot_row(bot_id: int):
+        """读取 bots 行原始快照（含加密字段），用于配置生成失败时回滚 DB 变更。"""
+        with _conn() as c:
+            row = c.execute("SELECT * FROM bots WHERE id=?", (bot_id,)).fetchone()
+        return dict(row) if row else None
+
+    @staticmethod
+    def restore_bot_row(bot_id: int, snapshot: dict) -> bool:
+        """把 bots 行恢复为 snapshot（不改变 id）。"""
+        if not isinstance(snapshot, dict):
+            return False
+        columns = [key for key in snapshot.keys() if key != "id"]
+        if not columns:
+            return False
+        assignments = ", ".join(f"{col}=?" for col in columns)
+        values = [snapshot[col] for col in columns]
+        with _conn() as c:
+            c.execute(f"UPDATE bots SET {assignments} WHERE id=?", (*values, bot_id))
+            c.commit()
+        return True
+
+    @staticmethod
+    def discard_created_bot(bot_id: int):
+        """新建 bot 后配置生成失败时清理 DB 记录与目录。"""
+        try:
+            ConfigService.remove_bot_dir(bot_id)
+        except Exception as e:
+            print(f"[BotManager] discard_created_bot remove dir failed bot={bot_id}: {e}")
+        with _conn() as c:
+            c.execute("UPDATE bots SET port=NULL WHERE id=?", (bot_id,))
+            c.execute("DELETE FROM bots WHERE id=?", (bot_id,))
+            c.commit()
+
+    @staticmethod
     def get(bot_id: int):
         with _conn() as c:
             row = c.execute("SELECT * FROM bots WHERE id=?", (bot_id,)).fetchone()

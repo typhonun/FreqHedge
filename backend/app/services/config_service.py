@@ -1,6 +1,7 @@
 # backend/app/services/config_service.py
 import json
 import os
+import tempfile
 from pathlib import Path
 from typing import Optional
 
@@ -38,10 +39,27 @@ class ConfigService:
 
     @staticmethod
     def _write_json_atomic(path: Path, data: dict):
-        """写临时文件后原子替换，避免进程中断留下半截 JSON 导致实例无法启动。"""
-        tmp = path.with_name(path.name + ".tmp")
-        tmp.write_text(json.dumps(data, indent=4, ensure_ascii=True), encoding="utf-8")
-        os.replace(tmp, path)
+        """写唯一临时文件后原子替换，避免进程中断留下半截 JSON 导致实例无法启动。"""
+        path = Path(path)
+        path.parent.mkdir(parents=True, exist_ok=True)
+        fd, tmp_name = tempfile.mkstemp(
+            prefix=f".{path.name}.", suffix=".tmp", dir=str(path.parent)
+        )
+        try:
+            with os.fdopen(fd, "w", encoding="utf-8") as f:
+                json.dump(data, f, indent=4, ensure_ascii=True)
+                f.flush()
+                try:
+                    os.fsync(f.fileno())
+                except OSError:
+                    pass
+            os.replace(tmp_name, path)
+        except Exception:
+            try:
+                os.unlink(tmp_name)
+            except OSError:
+                pass
+            raise
 
     @staticmethod
     def sync_rpc_auth_config(bot_id: int, side: str) -> bool:
@@ -87,9 +105,15 @@ class ConfigService:
 
         pair_selection = "manual"
         if strategy_type == "grid":
+            pairs = bot.get("pair") or []
             if isinstance(grid, dict) and grid.get("hedge_mode"):
                 pair_selection = "hedge"
-            elif isinstance(grid, dict) and grid.get("smart_range_mode"):
+            elif isinstance(grid, dict) and (
+                grid.get("smart_range_mode")
+                or grid.get("dynamic_whitelist")
+                or grid.get("scanner_accumulate")
+                or len(pairs) > 1
+            ):
                 pair_selection = "scanner"
         else:
             for cfg_key in ("longConfig", "shortConfig"):
@@ -129,7 +153,17 @@ class ConfigService:
             "shortConfig": bot.get("shortConfig") or {},
             "gridConfig": bot.get("gridConfig") or {},
         }
-        # 兼容未来新策略类型：把 extraConfig 平铺出的策略字段一并带回
+        # 兼容未来新策略类型：把 extraConfig 中的策略字段一并带回
+        extra = bot.get("extraConfig")
+        if isinstance(extra, str):
+            try:
+                extra = json.loads(extra)
+            except Exception:
+                extra = {}
+        if isinstance(extra, dict):
+            for key, value in extra.items():
+                if key not in payload:
+                    payload[key] = value
         meta = get_strategy(strategy_type)
         for key in (meta.get("config_key"), meta.get("extra_config_key")):
             if key and key not in payload:
@@ -524,8 +558,7 @@ class ConfigService:
 
     @staticmethod
     def write_json(path, data):
-        with open(path, "w", encoding="utf-8") as f:
-            json.dump(data, f, indent=4, ensure_ascii=True)
+        ConfigService._write_json_atomic(Path(path), data)
 
     @staticmethod
     def update_whitelist(bot_id: int, side: str, new_pairs: list):
@@ -542,21 +575,33 @@ class ConfigService:
         if not bot:
             raise ValueError(f"Bot {bot_id} not found")
 
-        # 2. 更新数据库中的 pair 列表
-        from app.services.bot_manager import _conn
-        with _conn() as c:
-            c.execute(
-                "UPDATE bots SET pair=?, updatedAt=datetime('now') WHERE id=?",
-                (json.dumps(new_pairs), bot_id)
-            )
-            c.commit()
-
-        # 3. 重新生成配置文件（由 DB 记录重建完整 payload，保留选币模式/风控/账户等字段）
+        # 2. 由 DB 记录重建完整 payload（保留选币模式/风控/账户/extraConfig 等字段）
         bot_for_payload = dict(bot)
         bot_for_payload["pair"] = new_pairs
         bot_data = ConfigService.build_payload_from_bot(bot_for_payload)
 
-        ConfigService.generate_configs(bot_id, bot_data)
+        # 3. 更新数据库中的 pair 列表并生成配置；生成失败时回滚 DB 与原配置
+        from app.services.bot_manager import _conn
+        old_row = BotManager.snapshot_bot_row(bot_id)
+        try:
+            with _conn() as c:
+                c.execute(
+                    "UPDATE bots SET pair=?, updatedAt=datetime('now') WHERE id=?",
+                    (json.dumps(new_pairs), bot_id)
+                )
+                c.commit()
+            ConfigService.generate_configs(bot_id, bot_data)
+        except Exception:
+            if old_row:
+                try:
+                    BotManager.restore_bot_row(bot_id, old_row)
+                except Exception as e:
+                    print(f"[config] 白名单更新失败后回滚 DB 失败 bot={bot_id}: {e}")
+                try:
+                    ConfigService.regenerate_bot_configs(bot_id)
+                except Exception as e:
+                    print(f"[config] 白名单更新失败后恢复旧配置失败 bot={bot_id}: {e}")
+            raise
 
         # 4. 热更新 freqtrade 配置
         try:

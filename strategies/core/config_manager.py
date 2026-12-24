@@ -52,7 +52,27 @@ class ConfigManager:
     _cache = {}
     _last_load = {}
     _bot_kv_cache = {}
+    _bot_kv_cache_time = {}
     CACHE_SECONDS = 3
+    # 策略进程与后端进程共享 bot_kv：普通键短 TTL，跨进程协调键完全绕过缓存。
+    BOT_KV_CACHE_SECONDS = 2.0
+    _BOT_KV_SKIP_CACHE_PREFIXES = (
+        "grid_prefetch_range_",
+        "combo_exit_reason_",
+        "grid_whitelist_scan_lock_",
+        "grid_whitelist_state_",
+        "grid_whitelist_pending_",
+        "hedge_pending_switch_",
+        "grid_runtime_state_",
+        "grid_runtime_lower_",
+        "grid_runtime_upper_",
+        "grid_runtime_signature_",
+        "risk_round_",
+    )
+
+    @classmethod
+    def _skip_bot_kv_cache(cls, key) -> bool:
+        return isinstance(key, str) and key.startswith(cls._BOT_KV_SKIP_CACHE_PREFIXES)
 
     @classmethod
     def get(cls, side):
@@ -94,6 +114,7 @@ class ConfigManager:
             cls._cache.clear()
             cls._last_load.clear()
         cls._bot_kv_cache.clear()
+        cls._bot_kv_cache_time.clear()
 
     # ============================================================
     # bot 级 KV 持久化（用于网格状态）
@@ -114,14 +135,13 @@ class ConfigManager:
 
     @classmethod
     def get_bot_kv(cls, key, default=None):
-        # grid_prefetch_range_* 由后端异步写入且会随扫描/预取更新，
-        # 不能走进程内永久缓存，否则新值永远读不到
-        skip_cache = isinstance(key, str) and key.startswith((
-            "grid_prefetch_range_",
-            "combo_exit_reason_",
-        ))
+        skip_cache = cls._skip_bot_kv_cache(key)
         if not skip_cache and key in cls._bot_kv_cache:
-            return cls._bot_kv_cache[key]
+            cached_at = cls._bot_kv_cache_time.get(key, 0)
+            if time.time() - cached_at < cls.BOT_KV_CACHE_SECONDS:
+                return cls._bot_kv_cache[key]
+            cls._bot_kv_cache.pop(key, None)
+            cls._bot_kv_cache_time.pop(key, None)
 
         cls._ensure_kv_table()
         conn = _get_conn()
@@ -133,6 +153,8 @@ class ConfigManager:
             conn.close()
 
         if row is None:
+            cls._bot_kv_cache.pop(key, None)
+            cls._bot_kv_cache_time.pop(key, None)
             return default
         raw = row["value"] if hasattr(row, "keys") else row[0]
         try:
@@ -141,6 +163,7 @@ class ConfigManager:
             val = raw
         if not skip_cache:
             cls._bot_kv_cache[key] = val
+            cls._bot_kv_cache_time[key] = time.time()
         return val
 
     @classmethod
@@ -156,4 +179,9 @@ class ConfigManager:
             conn.commit()
         finally:
             conn.close()
-        cls._bot_kv_cache[key] = value
+        if cls._skip_bot_kv_cache(key):
+            cls._bot_kv_cache.pop(key, None)
+            cls._bot_kv_cache_time.pop(key, None)
+        else:
+            cls._bot_kv_cache[key] = value
+            cls._bot_kv_cache_time[key] = time.time()
