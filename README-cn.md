@@ -187,13 +187,13 @@ DCA 使用限价单逻辑，模拟盘和回测按 maker 费率估算，实盘以
 - **密码安全**：密码使用 Passlib 的 PBKDF2-SHA256 哈希存储，不保存明文；
 - **登录限速**：按 `IP + 邮箱` 统计失败次数，默认 5 次失败后锁定 5 分钟，成功登录后清零；
 - **找回与验证**：忘记密码接口不泄露邮箱是否存在；重置令牌随机生成、30 分钟过期且一次性消费；支持邮箱验证与重新发送验证邮件（未配置 SMTP 时在开发模式下降级为本地回显）；
-- **启动即校验密钥**：`FREQHEDGE_SECRET_KEY` 必须由环境变量或 `backend/.env` 提供，未设置时后端拒绝启动；CORS 使用显式白名单而不是通配符。
+- **启动即校验密钥**：`FREQHEDGE_SECRET_KEY` 必须由环境变量或 `backend/.env` 提供，未设置时后端拒绝启动；默认生产模式还会强制校验 `FREQHEDGE_RPC_PASSWORD` / `FREQHEDGE_RPC_JWT_SECRET` / `FREQHEDGE_RPC_WS_TOKEN` / `FREQHEDGE_SERVICE_TOKEN` / `FREQHEDGE_ENCRYPTION_KEY`，缺失或非法直接拒绝启动；本地开发可设 `FREQHEDGE_ENV=development`（或 `FREQHEDGE_DEMO_MODE=true`）允许随机回退；CORS 使用显式白名单而不是通配符。
 
 ### 服务间鉴权与密钥保护
 
 - **策略回调白名单**：策略进程没有用户登录态，反向调用后端时携带 `X-Service-Token`，使用常量时间比较；该密钥只在扫描区间预取、方向风控、图表事件、动态白名单扫描等白名单端点上被认可，其余接口仍然只认用户 JWT；
-- **Freqtrade RPC 密钥**：每个实例的 `jwt_secret_key` 与 `ws_token` 由环境变量提供或启动时随机生成，长度强制不低于 32 字符；
-- **交易所密钥加密**：`apiSecret` / `passphrase` 使用 Fernet 对称加密后以 `enc:v1:` 前缀落库，生成配置时再解密；接口回吐一律脱敏（密钥显示 `***`，`apiKey` 仅保留后 4 位）；生产环境应配置 `FREQHEDGE_ENCRYPTION_KEY`，未配置时仅限本地开发；
+- **Freqtrade RPC 密钥**：每个实例的 `jwt_secret_key`、`ws_token` 与 RPC 口令在生产模式由固定环境变量提供（JWT/WS 长度不低于 32 字符）；若存量实例配置出现凭据漂移（HTTP 401），健康监控会按数据库记录与当前运行期密钥自动重建配置并重启该方向实例（带冷却时间，避免反复重启）；
+- **交易所密钥加密**：`apiSecret` / `passphrase` 使用 Fernet 对称加密后以 `enc:v1:` 前缀落库，生成配置时再解密；接口回吐一律脱敏（密钥显示 `***`，`apiKey` 仅保留后 4 位）；生产模式强制要求配置 `FREQHEDGE_ENCRYPTION_KEY`，未配置仅允许在本地开发模式运行；
 - **部署隔离**：Docker 部署只对外暴露 Web 端口，后端 9000 与各 bot 的 RPC 端口段 8100–8900 仅在 Compose 网络内可达；建议配合反向代理与 HTTPS 使用。
 
 ## 工程质量与测试
@@ -242,8 +242,10 @@ git clone --depth 1 https://github.com/typhonun/FreqHedge.git
 cd FreqHedge
 
 cp .env.example backend/.env
-# 编辑 backend/.env：至少填写 FREQHEDGE_SECRET_KEY（openssl rand -hex 32）
-# 生产环境建议同时固定 FREQHEDGE_ENCRYPTION_KEY / FREQHEDGE_SERVICE_TOKEN /
+# 补齐/固定全部运行期机密（缺失或留空项会生成固定随机值）
+python backend/scripts/ensure_env_secrets.py backend/.env
+# 生产模式必填：FREQHEDGE_SECRET_KEY / FREQHEDGE_ENCRYPTION_KEY /
+# FREQHEDGE_SERVICE_TOKEN / FREQHEDGE_RPC_PASSWORD /
 # FREQHEDGE_RPC_JWT_SECRET / FREQHEDGE_RPC_WS_TOKEN（后三者 ≥32 字符）
 
 docker compose up -d --build
@@ -274,16 +276,16 @@ cd FreqHedge
 # 一键安装：浅克隆上游 freqtrade → 打 patches → 建 venv 并装依赖 → 生成 backend/.env
 powershell -ExecutionPolicy Bypass -File .\install.ps1
 
-# 然后在生成的 backend/.env 里至少填写这两项（脚本已打印提示）：
-#   FREQHEDGE_SECRET_KEY=<随机字符串，至少 32 字符>
+# 安装脚本已自动生成固定运行期机密；请在 backend/.env 中确认：
 #   FREQHEDGE_FREQTRADE_DIR=<指向 .\freqtrade-src 的绝对路径>
+# （本地开发若不想固定机密，可额外设置 FREQHEDGE_ENV=development）
 notepad backend\.env
 ```
 
 > **说明**
 > - 脚本会处理钉死版本 `2026.5.1`、已打 patch 检测、venv + editable 安装和前端 `pnpm install`，重复执行是安全的；
 > - 不要在仓库内创建名为 `freqtrade` 的 junction/symlink——该目录已存在（仅含 `requirements.txt`），请用 `FREQHEDGE_FREQTRADE_DIR` 指向单独的 `freqtrade-src` 绝对路径；
-> - 手动等价步骤：`git clone --depth 1 --branch 2026.5.1 https://github.com/freqtrade/freqtrade.git freqtrade-src` → 在 checkout 内 `git apply patches\freqtrade-core.patch` → `py -3.12 -m venv venv` 并激活 → `pip install -r backend\requirements.txt -c backend\constraints.txt && pip install -e .\freqtrade-src` → 复制 `.env.example` 为 `backend/.env` 并填上面两项 → `cd frontend; pnpm install`。
+> - 手动等价步骤：`git clone --depth 1 --branch 2026.5.1 https://github.com/freqtrade/freqtrade.git freqtrade-src` → 在 checkout 内 `git apply patches\freqtrade-core.patch` → `py -3.12 -m venv venv` 并激活 → `pip install -r backend\requirements.txt -c backend\constraints.txt && pip install -e .\freqtrade-src` → 复制 `.env.example` 为 `backend/.env`，执行 `python backend/scripts/ensure_env_secrets.py backend/.env` 并设置 `FREQHEDGE_FREQTRADE_DIR` → `cd frontend; pnpm install`。
 
 > 策略源码位于仓库根目录 `strategies/`（唯一事实来源）。后端会在启动、生成配置和启动 bot 前自动复制到 `<FREQTRADE_DIR>/user_data/strategies/`；修改策略请只改 `strategies/` 下的文件。
 

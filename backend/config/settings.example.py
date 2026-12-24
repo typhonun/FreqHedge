@@ -18,12 +18,23 @@ DCATP_DB = DATA_DIR / "dcatp.db"
 PORT_START = int(os.getenv("FREQHEDGE_PORT_START") or 8100)
 PORT_END = int(os.getenv("FREQHEDGE_PORT_END") or 8900)
 
-# ===== freqtrade RPC 账号 =====
+# ===== 运行模式 =====
+# 默认 production：下列运行期机密缺失/非法时拒绝启动；
+# 本地开发可设 FREQHEDGE_ENV=development 或 FREQHEDGE_DEMO_MODE=true 允许随机回退。
+APP_ENV = os.getenv("FREQHEDGE_ENV", "").strip().lower()
+DEV_MODE = os.getenv("FREQHEDGE_DEMO_MODE", "").strip().lower() in ("1", "true", "yes", "on")
+IS_PRODUCTION = (
+    APP_ENV in ("production", "prod")
+    if APP_ENV
+    else not DEV_MODE
+)
+
+# ===== freqtrade RPC 账号与运行期机密（生产模式必填，重启后保持不变）=====
 AUTH_USER = os.getenv("FREQHEDGE_RPC_USER", "freqtrader")
-AUTH_PASSWORD = os.getenv("FREQHEDGE_RPC_PASSWORD", "")  # 留空则启动时随机生成，请通过 .env 固定
-RPC_JWT_SECRET = os.getenv("FREQHEDGE_RPC_JWT_SECRET", "")  # ≥32 字符，留空则启动时随机生成
-RPC_WS_TOKEN = os.getenv("FREQHEDGE_RPC_WS_TOKEN", "")  # ≥32 字符，留空则启动时随机生成
-SERVICE_TOKEN = os.getenv("FREQHEDGE_SERVICE_TOKEN", "")  # ≥32 字符，留空则启动时随机生成
+AUTH_PASSWORD = os.getenv("FREQHEDGE_RPC_PASSWORD", "")
+RPC_JWT_SECRET = os.getenv("FREQHEDGE_RPC_JWT_SECRET", "")  # ≥32 字符
+RPC_WS_TOKEN = os.getenv("FREQHEDGE_RPC_WS_TOKEN", "")  # ≥32 字符
+SERVICE_TOKEN = os.getenv("FREQHEDGE_SERVICE_TOKEN", "")  # ≥32 字符
 
 # ===== Auth（必填）=====
 SECRET_KEY = os.getenv("FREQHEDGE_SECRET_KEY", "")  # 必填，至少 32 字符随机串
@@ -31,8 +42,8 @@ ALGORITHM = "HS256"
 ACCESS_TOKEN_EXPIRE_MINUTES = 60 * 24 * 7
 RESET_TOKEN_EXPIRE_MINUTES = 30
 
-# ===== 密钥加密（P0-3 预留）=====
-ENCRYPTION_KEY = os.getenv("FREQHEDGE_ENCRYPTION_KEY", "")  # Fernet 密钥，32 字节 urlsafe-base64
+# ===== 密钥加密（P0-3）=====
+ENCRYPTION_KEY = os.getenv("FREQHEDGE_ENCRYPTION_KEY", "")  # Fernet 密钥，32 字节 urlsafe-base64；生产模式必填
 
 # ===== URL =====
 FRONTEND_URL = os.getenv("FREQHEDGE_FRONTEND_URL", "http://localhost:5173")
@@ -47,5 +58,4 @@ SMTP_FROM = os.getenv("FREQHEDGE_SMTP_FROM", SMTP_USER)
 SMTP_FROM_NAME = os.getenv("FREQHEDGE_SMTP_FROM_NAME", "DcaTp")
 MAIL_ENABLED = bool(SMTP_HOST and SMTP_USER and SMTP_PASSWORD and SMTP_FROM)
 
-# ===== 演示/开发模式（默认 False）=====
-DEV_MODE = os.getenv("FREQHEDGE_DEMO_MODE", "").strip().lower() in ("1", "true", "yes", "on")
+# ===== 演示/开发模式（默认 False；定义见上方运行模式段）=====

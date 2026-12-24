@@ -42,31 +42,108 @@ FREQTRADE_DIR = Path(os.getenv("FREQHEDGE_FREQTRADE_DIR") or (BASE_DIR / "freqtr
 PORT_START = _env_int("FREQHEDGE_PORT_START", 8100)
 PORT_END = _env_int("FREQHEDGE_PORT_END", 8900)
 
+# ===== 运行模式 =====
+# 默认按生产模式处理（强制固定全部运行期机密）；本地开发可显式设置
+# FREQHEDGE_ENV=development（或 FREQHEDGE_DEMO_MODE=true）允许随机回退。
+DEV_MODE = _env_bool("FREQHEDGE_DEMO_MODE", False)
+APP_ENV = os.getenv("FREQHEDGE_ENV", "").strip().lower()
+if APP_ENV in ("production", "prod"):
+    IS_PRODUCTION = True
+elif APP_ENV in ("development", "dev", "local", "test"):
+    IS_PRODUCTION = False
+else:
+    IS_PRODUCTION = not DEV_MODE
+
 # freqtrade RPC 账号（后端调用各实例 api_server 时使用，须与生成的实例配置一致）
 AUTH_USER = os.getenv("FREQHEDGE_RPC_USER", "freqtrader")
-AUTH_PASSWORD = os.getenv("FREQHEDGE_RPC_PASSWORD") or secrets.token_urlsafe(32)
 
 # freqtrade RPC JWT/WS 密钥（schema 要求 jwt_secret_key ≥32 字符，ws_token 同理不低于 32）
-# 优先走环境变量，未设则启动时随机生成回退（进程内固定，重启后变化需重建实例配置）
-_RPC_JWT_SECRET_ENV = os.getenv("FREQHEDGE_RPC_JWT_SECRET", "").strip()
-RPC_JWT_SECRET = _RPC_JWT_SECRET_ENV or secrets.token_urlsafe(48)
-_RPC_WS_TOKEN_ENV = os.getenv("FREQHEDGE_RPC_WS_TOKEN", "").strip()
-RPC_WS_TOKEN = _RPC_WS_TOKEN_ENV or secrets.token_urlsafe(48)
-if len(RPC_JWT_SECRET) < 32:
-    raise RuntimeError("FREQHEDGE_RPC_JWT_SECRET 长度不足 32 字符，freqtrade 将拒绝启动")
-if len(RPC_WS_TOKEN) < 32:
-    raise RuntimeError("FREQHEDGE_RPC_WS_TOKEN 长度不足 32 字符，freqtrade 将拒绝启动")
-
 # 服务间密钥：本机 freqtrade 策略进程反向调用后端（区间预取/方向状态/动态白名单扫描/事件上报）
 # 时携带 X-Service-Token。策略进程没有用户登录态，用此密钥与 JWT 并存鉴权，
-# 仅对白名单端点生效。优先环境变量，未设则启动时随机生成（重启后须重新生成实例配置）。
-_SERVICE_TOKEN_ENV = os.getenv("FREQHEDGE_SERVICE_TOKEN", "").strip()
-SERVICE_TOKEN = _SERVICE_TOKEN_ENV or secrets.token_urlsafe(48)
-if len(SERVICE_TOKEN) < 32:
-    raise RuntimeError("FREQHEDGE_SERVICE_TOKEN 长度不足 32 字符")
-if not _SERVICE_TOKEN_ENV:
-    print("[warn] 未设置 FREQHEDGE_SERVICE_TOKEN：策略回调密钥为本次启动随机生成，"
-          "后端重启后须重新生成实例配置才能继续回调（生产环境请在 backend/.env 固定）")
+# 仅对白名单端点生效。
+# 以上机密在运行时必须固定：生产模式缺失/非法直接拒绝启动；开发模式才回退随机值。
+_REQUIRED_SECRET_ENV_KEYS = (
+    "FREQHEDGE_RPC_PASSWORD",
+    "FREQHEDGE_RPC_JWT_SECRET",
+    "FREQHEDGE_RPC_WS_TOKEN",
+    "FREQHEDGE_SERVICE_TOKEN",
+    "FREQHEDGE_ENCRYPTION_KEY",
+)
+_MIN_LENGTH_SECRET_KEYS = (
+    "FREQHEDGE_RPC_JWT_SECRET",
+    "FREQHEDGE_RPC_WS_TOKEN",
+    "FREQHEDGE_SERVICE_TOKEN",
+)
+
+
+def _collect_runtime_secrets() -> dict[str, str]:
+    return {
+        key: (os.getenv(key, "") or "").strip()
+        for key in _REQUIRED_SECRET_ENV_KEYS
+    }
+
+
+def validate_runtime_secrets(
+    values: dict[str, str] | None = None,
+    production: bool | None = None,
+) -> dict[str, list[str]]:
+    """校验运行期机密配置。
+
+    - 非法值（长度不足 / Fernet 格式错误）在任何模式下都拒绝启动；
+    - 缺失值仅在 production 模式下拒绝启动，开发模式允许随机回退。
+    返回 {"missing": [...], "invalid": [...]} 供调用方/测试使用。
+    """
+    if production is None:
+        production = IS_PRODUCTION
+    vals = _collect_runtime_secrets() if values is None else {
+        key: str((values or {}).get(key, "") or "").strip()
+        for key in _REQUIRED_SECRET_ENV_KEYS
+    }
+
+    missing = [key for key in _REQUIRED_SECRET_ENV_KEYS if not vals.get(key)]
+    invalid = []
+    for key in _MIN_LENGTH_SECRET_KEYS:
+        value = vals.get(key, "")
+        if value and len(value) < 32:
+            invalid.append(f"{key}（至少 32 字符）")
+    encryption_key = vals.get("FREQHEDGE_ENCRYPTION_KEY", "")
+    if encryption_key:
+        try:
+            from cryptography.fernet import Fernet
+
+            Fernet(encryption_key.encode())
+        except Exception:
+            invalid.append("FREQHEDGE_ENCRYPTION_KEY（须为 32 字节 urlsafe-base64 Fernet 密钥）")
+
+    if invalid:
+        raise RuntimeError(
+            "运行期机密配置无效，拒绝启动："
+            + "；".join(invalid)
+            + "。请在 backend/.env 中修正后重启。"
+        )
+    if production and missing:
+        raise RuntimeError(
+            "生产模式缺少固定机密，拒绝启动："
+            + ", ".join(missing)
+            + "。请在 backend/.env 中固定这些值（可用 "
+            "`python backend/scripts/ensure_env_secrets.py backend/.env` 生成），"
+            "或仅在本地开发时设置 FREQHEDGE_ENV=development / FREQHEDGE_DEMO_MODE=true。"
+        )
+    return {"missing": missing, "invalid": invalid}
+
+
+_RUNTIME_SECRETS = _collect_runtime_secrets()
+validate_runtime_secrets(_RUNTIME_SECRETS, IS_PRODUCTION)
+
+AUTH_PASSWORD = _RUNTIME_SECRETS["FREQHEDGE_RPC_PASSWORD"] or secrets.token_urlsafe(32)
+RPC_JWT_SECRET = _RUNTIME_SECRETS["FREQHEDGE_RPC_JWT_SECRET"] or secrets.token_urlsafe(48)
+RPC_WS_TOKEN = _RUNTIME_SECRETS["FREQHEDGE_RPC_WS_TOKEN"] or secrets.token_urlsafe(48)
+SERVICE_TOKEN = _RUNTIME_SECRETS["FREQHEDGE_SERVICE_TOKEN"] or secrets.token_urlsafe(48)
+if not IS_PRODUCTION:
+    for _key in _REQUIRED_SECRET_ENV_KEYS:
+        if not _RUNTIME_SECRETS[_key]:
+            print(f"[warn] 开发模式未设置 {_key}：本次启动使用随机/空值回退，"
+                  "重启后旧实例配置/密文可能失效；生产模式会直接拒绝启动。")
 
 DATA_DIR = Path(os.getenv("FREQHEDGE_DATA_DIR") or (BASE_DIR / "backend" / "data"))
 DATA_DIR.mkdir(parents=True, exist_ok=True)
@@ -104,8 +181,9 @@ ALGORITHM = "HS256"
 ACCESS_TOKEN_EXPIRE_MINUTES = 60 * 24 * 7
 RESET_TOKEN_EXPIRE_MINUTES = 30
 
-# 预留给后续密钥加密（见 P0-3）：Fernet 密钥，格式须为 32 字节 urlsafe-base64。
-ENCRYPTION_KEY = os.getenv("FREQHEDGE_ENCRYPTION_KEY", "").strip()
+# 交易所密钥加密（见 P0-3）：Fernet 密钥，格式须为 32 字节 urlsafe-base64。
+# 生产模式已在 validate_runtime_secrets 中强制要求非空且格式合法。
+ENCRYPTION_KEY = _RUNTIME_SECRETS["FREQHEDGE_ENCRYPTION_KEY"]
 
 # 前端地址（生成邮件里的链接用）
 FRONTEND_URL = os.getenv("FREQHEDGE_FRONTEND_URL", "http://localhost:5173")
@@ -122,9 +200,8 @@ SMTP_FROM = os.getenv("FREQHEDGE_SMTP_FROM", SMTP_USER).strip()
 SMTP_FROM_NAME = os.getenv("FREQHEDGE_SMTP_FROM_NAME", "DcaTp").strip()
 MAIL_ENABLED = bool(SMTP_HOST and SMTP_USER and SMTP_PASSWORD and SMTP_FROM)
 
-# 演示/开发模式：True 时不真发邮件、重置链接直接回显（仅本地开发使用）
-# 默认 False；未启用 SMTP 时在 auth 层同样按此模式处理，仅用于本地调试
-DEV_MODE = _env_bool("FREQHEDGE_DEMO_MODE", False)
+# 演示/开发模式（DEV_MODE）定义见上方“运行模式”段：True 时不真发邮件、
+# 重置链接直接回显，并允许运行期机密随机回退（仅本地开发使用）。
 
 # ===== CORS 白名单（逗号分隔多个 Origin；默认保留本地开发值）=====
 _raw_cors = os.getenv("FREQHEDGE_CORS_ORIGINS", "http://localhost:5173,http://127.0.0.1:5173")

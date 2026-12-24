@@ -74,14 +74,16 @@ if [[ "$SKIP_FRONTEND" -eq 0 ]]; then
 fi
 
 # 4) backend/.env（不存在才复制模板；存在则不动，避免覆盖已有密钥）
+#    随后自动补齐缺失/留空的固定运行期机密，保证生产模式可直接启动且重启不漂移。
 echo "[4/4] 准备 backend/.env ..."
 if [[ -f backend/.env && "$FORCE_ENV" -eq 0 ]]; then
-  echo "  backend/.env 已存在，跳过（加 --force-env 可覆盖模板）。"
+  echo "  backend/.env 已存在，跳过模板覆盖（加 --force-env 可覆盖模板）。"
 else
   cp .env.example backend/.env
-  echo "  已生成 backend/.env，请在其中至少填写 FREQHEDGE_SECRET_KEY，"
-  echo "  并确认 FREQHEDGE_FREQTRADE_DIR 指向 $FT_DIR（绝对路径）。"
+  echo "  已生成 backend/.env。"
 fi
+"$PY" backend/scripts/ensure_env_secrets.py backend/.env
+echo "  请确认 backend/.env 中 FREQHEDGE_FREQTRADE_DIR 指向 $FT_DIR（绝对路径）。"
 
 echo ""
 echo "完成。启动后端：cd backend && ../venv/bin/python -m uvicorn app.main:app --host 0.0.0.0 --port 9000"

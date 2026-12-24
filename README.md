@@ -187,13 +187,13 @@ Backtesting is not a separate "demo mode"; it reuses the same strategies, parame
 - **Password storage**: passwords are hashed with Passlib's PBKDF2-SHA256, never stored in plaintext;
 - **Login rate limiting**: failed attempts are counted per `IP + email`; by default 5 failures lock the pair for 5 minutes, and a successful login resets the counter;
 - **Reset & verification**: the forgot-password endpoint does not reveal whether an email exists; reset tokens are random, expire in 30 minutes, and are single-use; email verification and resend are supported (falls back to local echo in dev mode when SMTP is not configured);
-- **Fail-fast secrets**: `FREQHEDGE_SECRET_KEY` must come from the environment or `backend/.env`; the backend refuses to start without it. CORS uses an explicit allowlist rather than a wildcard.
+- **Fail-fast secrets**: `FREQHEDGE_SECRET_KEY` must come from the environment or `backend/.env`; the backend refuses to start without it. Production mode (the default) also refuses to start when `FREQHEDGE_RPC_PASSWORD` / `FREQHEDGE_RPC_JWT_SECRET` / `FREQHEDGE_RPC_WS_TOKEN` / `FREQHEDGE_SERVICE_TOKEN` / `FREQHEDGE_ENCRYPTION_KEY` are missing or invalid; local development can opt into random fallbacks with `FREQHEDGE_ENV=development` (or `FREQHEDGE_DEMO_MODE=true`). `python backend/scripts/ensure_env_secrets.py backend/.env` fills missing/empty fixed secrets. CORS uses an explicit allowlist rather than a wildcard.
 
 ### Service-to-service auth & secret protection
 
 - **Strategy callback allowlist**: strategy processes have no user session and call back with `X-Service-Token`, compared in constant time. The token is accepted only on whitelisted endpoints (scanner range prefetch, direction risk, chart events, dynamic whitelist scan); all other endpoints still require a user JWT;
-- **Freqtrade RPC secrets**: each instance's `jwt_secret_key` and `ws_token` come from environment variables or are generated randomly at startup, and are enforced to be at least 32 characters;
-- **Exchange key encryption**: `apiSecret` / `passphrase` are encrypted with Fernet and stored with an `enc:v1:` prefix, then decrypted only when generating configs; API responses are always masked (`***` for secrets, last 4 chars for `apiKey`). Production should set `FREQHEDGE_ENCRYPTION_KEY`; running without it is for local development only;
+- **Freqtrade RPC secrets**: each instance's `jwt_secret_key`, `ws_token`, and RPC password come from fixed environment variables in production (at least 32 characters for JWT/WS); if an existing instance config drifts (HTTP 401), the health monitor rebuilds the config from the bot record and restarts that side, with a cooldown to avoid restart loops;
+- **Exchange key encryption**: `apiSecret` / `passphrase` are encrypted with Fernet and stored with an `enc:v1:` prefix, then decrypted only when generating configs; API responses are always masked (`***` for secrets, last 4 chars for `apiKey`). `FREQHEDGE_ENCRYPTION_KEY` is mandatory in production; running without it is for local development only;
 - **Deployment isolation**: Docker deployment exposes only the web port; backend port 9000 and per-bot RPC ports 8100–8900 are reachable only inside the Compose network. Use a reverse proxy with HTTPS in production.
 
 ## Engineering Quality & Testing
@@ -244,9 +244,11 @@ git clone --depth 1 https://github.com/typhonun/FreqHedge.git
 cd FreqHedge
 
 cp .env.example backend/.env
-# Edit backend/.env: set at least FREQHEDGE_SECRET_KEY (openssl rand -hex 32)
-# For production, also set FREQHEDGE_ENCRYPTION_KEY / FREQHEDGE_SERVICE_TOKEN /
-# FREQHEDGE_RPC_JWT_SECRET / FREQHEDGE_RPC_WS_TOKEN (the last three >=32 chars)
+# Fill all fixed runtime secrets (or run the helper below to generate missing ones)
+python backend/scripts/ensure_env_secrets.py backend/.env
+# Required in production: FREQHEDGE_SECRET_KEY / FREQHEDGE_ENCRYPTION_KEY /
+# FREQHEDGE_SERVICE_TOKEN / FREQHEDGE_RPC_PASSWORD /
+# FREQHEDGE_RPC_JWT_SECRET / FREQHEDGE_RPC_WS_TOKEN (JWT/WS/service >=32 chars)
 
 docker compose up -d --build
 ```
@@ -277,16 +279,16 @@ cd FreqHedge
 # One-command install: shallow-clone upstream freqtrade -> apply patches -> venv + deps -> backend/.env
 powershell -ExecutionPolicy Bypass -File .\install.ps1
 
-# Then fill at least these two values in the generated backend/.env (the script prints this too):
-#   FREQHEDGE_SECRET_KEY=<random string, at least 32 chars>
+# The installer generates fixed runtime secrets automatically; confirm in backend/.env:
 #   FREQHEDGE_FREQTRADE_DIR=<absolute path to .\freqtrade-src>
+# (for local dev without fixed secrets you may also set FREQHEDGE_ENV=development)
 notepad backend\.env
 ```
 
 > **Notes**
 > - The script handles the pinned version `2026.5.1`, already-applied-patch detection, venv + editable install, and frontend `pnpm install`; re-running is safe.
 > - Do NOT create a junction/symlink named `freqtrade` in this repo — that directory already exists (it holds the tracked `requirements.txt`). Point `FREQHEDGE_FREQTRADE_DIR` at the separate `freqtrade-src` checkout with an absolute path.
-> - Manual equivalent: `git clone --depth 1 --branch 2026.5.1 https://github.com/freqtrade/freqtrade.git freqtrade-src` → inside the checkout `git apply patches\freqtrade-core.patch` → `py -3.12 -m venv venv` and activate → `pip install -r backend\requirements.txt -c backend\constraints.txt && pip install -e .\freqtrade-src` → copy `.env.example` to `backend/.env` and fill the two values above → `cd frontend; pnpm install`.
+> - Manual equivalent: `git clone --depth 1 --branch 2026.5.1 https://github.com/freqtrade/freqtrade.git freqtrade-src` → inside the checkout `git apply patches\freqtrade-core.patch` → `py -3.12 -m venv venv` and activate → `pip install -r backend\requirements.txt -c backend\constraints.txt && pip install -e .\freqtrade-src` → copy `.env.example` to `backend/.env`, run `python backend/scripts/ensure_env_secrets.py backend/.env`, and set `FREQHEDGE_FREQTRADE_DIR` → `cd frontend; pnpm install`.
 
 > Strategies live in `strategies/` at the repo root (single source of truth). The backend copies them into `<FREQTRADE_DIR>/user_data/strategies/` on startup, before generating configs, and before launching bots; edit only files under `strategies/`.
 

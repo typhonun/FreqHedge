@@ -12,7 +12,7 @@ from config.settings import (
     RPC_WS_TOKEN,
     CONFIG_TEMPLATE,
 )
-from app.core.defaults import BOT_DEFAULTS, normalize_grid_trend_filter
+from app.core.defaults import BOT_DEFAULTS, RISK_DEFAULTS, normalize_grid_trend_filter
 from app.core.crypto import decrypt_account
 from app.core.strategy_registry import get_strategy, strategy_class
 
@@ -35,6 +35,118 @@ class ConfigService:
             os.chmod(path, 0o600)
         except Exception:
             pass
+
+    @staticmethod
+    def _write_json_atomic(path: Path, data: dict):
+        """写临时文件后原子替换，避免进程中断留下半截 JSON 导致实例无法启动。"""
+        tmp = path.with_name(path.name + ".tmp")
+        tmp.write_text(json.dumps(data, indent=4, ensure_ascii=True), encoding="utf-8")
+        os.replace(tmp, path)
+
+    @staticmethod
+    def sync_rpc_auth_config(bot_id: int, side: str) -> bool:
+        """把当前运行期 RPC 凭据同步进已生成的实例配置（保留其它字段）。
+
+        用于后端重启/密钥轮换后，在拉起或重启实例前修正 api_server 口令漂移；
+        配置文件不存在时返回 False，由调用方按原逻辑处理缺失配置。
+        """
+        path = ConfigService.config_path(bot_id, side)
+        if not path.exists():
+            return False
+        cfg = ConfigService.read_json(path)
+        if not isinstance(cfg, dict):
+            return False
+        api = cfg.setdefault("api_server", {})
+        if not isinstance(api, dict):
+            return False
+        updates = {
+            "username": AUTH_USER,
+            "password": AUTH_PASSWORD,
+            "jwt_secret_key": RPC_JWT_SECRET,
+            "ws_token": RPC_WS_TOKEN,
+        }
+        changed = False
+        for key, value in updates.items():
+            if api.get(key) != value:
+                api[key] = value
+                changed = True
+        if changed:
+            ConfigService._write_json_atomic(path, cfg)
+            ConfigService._restrict_file_permissions(path)
+        return True
+
+    @staticmethod
+    def build_payload_from_bot(bot: dict) -> dict:
+        """由 bots 表记录重建 generate_configs 所需 payload。
+
+        包含解密后的账户快照与策略参数，避免重建配置时丢字段或回退默认值。
+        """
+        strategy_type = bot.get("strategyType") or "dca"
+        grid_config = bot.get("gridConfig") or {}
+        grid = grid_config.get("grid") if isinstance(grid_config, dict) else {}
+
+        pair_selection = "manual"
+        if strategy_type == "grid":
+            if isinstance(grid, dict) and grid.get("hedge_mode"):
+                pair_selection = "hedge"
+            elif isinstance(grid, dict) and grid.get("smart_range_mode"):
+                pair_selection = "scanner"
+        else:
+            for cfg_key in ("longConfig", "shortConfig"):
+                cfg = bot.get(cfg_key) or {}
+                if (
+                    isinstance(cfg, dict)
+                    and str((cfg.get("pair_switch") or {}).get("mode", "")).lower() == "scanner"
+                ):
+                    pair_selection = "scanner"
+                    break
+
+        risk = {
+            key: (RISK_DEFAULTS[key] if bot.get(key) is None else bot.get(key))
+            for key in RISK_DEFAULTS
+        }
+        payload = {
+            "base": {
+                "name": bot.get("name") or f"bot{bot.get('id')}",
+                "pair": bot.get("pair") or [],
+                "capital": bot.get("capital", BOT_DEFAULTS["capital"]),
+                "stakeAmount": bot.get("stakeAmount", BOT_DEFAULTS["stakeAmount"]),
+                "leverage": bot.get("leverage", BOT_DEFAULTS["leverage"]),
+                "maxOpenTrades": bot.get("maxOpenTrades", BOT_DEFAULTS["maxOpenTrades"]),
+                "dryRun": bot.get("dryRun", BOT_DEFAULTS["dryRun"]),
+                "enableLong": bot.get("enableLong", BOT_DEFAULTS["enableLong"]),
+                "enableShort": bot.get("enableShort", BOT_DEFAULTS["enableShort"]),
+                "hedgeMode": bot.get("hedgeMode", BOT_DEFAULTS["hedgeMode"]),
+                "exchangeAccountId": bot.get("exchangeAccountId"),
+                "exchangeAccount": bot.get("exchangeAccountJson") or {},
+                "tradingMode": bot.get("tradingMode", BOT_DEFAULTS["tradingMode"]),
+                "marginMode": bot.get("marginMode", BOT_DEFAULTS["marginMode"]),
+                "strategyType": strategy_type,
+                "pairSelectionMode": pair_selection,
+            },
+            "risk": risk,
+            "longConfig": bot.get("longConfig") or {},
+            "shortConfig": bot.get("shortConfig") or {},
+            "gridConfig": bot.get("gridConfig") or {},
+        }
+        # 兼容未来新策略类型：把 extraConfig 平铺出的策略字段一并带回
+        meta = get_strategy(strategy_type)
+        for key in (meta.get("config_key"), meta.get("extra_config_key")):
+            if key and key not in payload:
+                payload[key] = bot.get(key) or {}
+        return payload
+
+    @staticmethod
+    def regenerate_bot_configs(bot_id: int) -> bool:
+        """按数据库当前记录与运行期密钥重新生成实例配置（401 自动恢复用）。"""
+        from app.services.bot_manager import BotManager
+
+        bot = BotManager.get(bot_id)
+        if not bot:
+            return False
+        payload = ConfigService.build_payload_from_bot(bot)
+        ConfigService.generate_configs(bot_id, payload)
+        return True
 
     @staticmethod
     def generate_configs(bot_id: int, payload: dict):
@@ -74,10 +186,7 @@ class ConfigService:
                 strategy_type=strategy_type,
                 template=BASE_TEMPLATE,
             )
-            long_path.write_text(
-                json.dumps(cfg, indent=4, ensure_ascii=True),
-                encoding="utf-8",
-            )
+            ConfigService._write_json_atomic(long_path, cfg)
             ConfigService._restrict_file_permissions(long_path)
 
         if enable_short:
@@ -94,10 +203,7 @@ class ConfigService:
                 strategy_type=strategy_type,
                 template=BASE_TEMPLATE,
             )
-            short_path.write_text(
-                json.dumps(cfg, indent=4, ensure_ascii=True),
-                encoding="utf-8",
-            )
+            ConfigService._write_json_atomic(short_path, cfg)
             ConfigService._restrict_file_permissions(short_path)
 
         # ---------- 2. 删多余的 ----------
@@ -445,45 +551,10 @@ class ConfigService:
             )
             c.commit()
 
-        # 3. 重新生成配置文件
-        bot_data = {
-            "base": {
-                "name": bot["name"],
-                "pair": new_pairs,
-                "capital": bot["capital"],
-                "stakeAmount": bot.get("stakeAmount", BOT_DEFAULTS["stakeAmount"]),
-                "leverage": bot["leverage"],
-                "maxOpenTrades": bot["maxOpenTrades"],
-                "dryRun": bot["dryRun"],
-                "enableLong": bot["enableLong"],
-                "enableShort": bot["enableShort"],
-                "tradingMode": bot["tradingMode"],
-                "marginMode": bot["marginMode"],
-                "strategyType": bot["strategyType"],
-            },
-            "risk": {
-                "tp_enabled": bot.get("tp_enabled", False),
-                "tp_mode": bot.get("tp_mode", "amount"),
-                "tp_amount": bot.get("tp_amount", 0),
-                "tp_ratio": bot.get("tp_ratio", 0),
-                "sl_enabled": bot.get("sl_enabled", False),
-                "sl_mode": bot.get("sl_mode", "amount"),
-                "sl_amount": bot.get("sl_amount", 0),
-                "sl_ratio": bot.get("sl_ratio", 0),
-                "trail_enabled": bot.get("trail_enabled", False),
-                "trail_mode": bot.get("trail_mode", "ratio"),
-                "trail_activate_amount": bot.get("trail_activate_amount", 0),
-                "trail_activate_ratio": bot.get("trail_activate_ratio", 0),
-                "trail_drawdown_amount": bot.get("trail_drawdown_amount", 0),
-                "trail_drawdown_ratio": bot.get("trail_drawdown_ratio", 0),
-                "auto_stop_on_tp": bot.get("auto_stop_on_tp", True),
-                "auto_stop_on_sl": bot.get("auto_stop_on_sl", True),
-                "auto_stop_on_trail": bot.get("auto_stop_on_trail", True),
-            },
-            "longConfig": bot.get("longConfig"),
-            "shortConfig": bot.get("shortConfig"),
-            "gridConfig": bot.get("gridConfig"),
-        }
+        # 3. 重新生成配置文件（由 DB 记录重建完整 payload，保留选币模式/风控/账户等字段）
+        bot_for_payload = dict(bot)
+        bot_for_payload["pair"] = new_pairs
+        bot_data = ConfigService.build_payload_from_bot(bot_for_payload)
 
         ConfigService.generate_configs(bot_id, bot_data)
 

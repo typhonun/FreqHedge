@@ -95,13 +95,16 @@ if (-not $SkipFrontend) {
 }
 
 # 4) backend/.env（不存在才复制模板；存在则不动，避免覆盖已有密钥）
+#    随后自动补齐缺失/留空的固定运行期机密，保证生产模式可直接启动且重启不漂移。
 Write-Host "[4/4] 准备 backend/.env ..."
 if ((Test-Path .\backend\.env) -and -not $Force) {
-    Write-Host "  backend/.env 已存在，跳过（加 -Force 可覆盖模板）。"
+    Write-Host "  backend/.env 已存在，跳过模板覆盖（加 -Force 可覆盖模板）。"
 } else {
     Copy-Item .\.env.example .\backend\.env -Force
-    Write-Host "  已生成 backend\.env，请在其中至少填写 FREQHEDGE_SECRET_KEY 和 FREQHEDGE_FREQTRADE_DIR（绝对路径指向 freqtrade-src）。"
+    Write-Host "  已生成 backend\.env。"
 }
+& .\venv\Scripts\python.exe .\backend\scripts\ensure_env_secrets.py .\backend\.env
+Write-Host "  请确认 backend\.env 中 FREQHEDGE_FREQTRADE_DIR 指向 freqtrade-src（绝对路径）。"
 
 Write-Host ""
 Write-Host "完成。启动后端：cd backend; ..\venv\Scripts\python.exe -m uvicorn app.main:app --reload --port 9000"

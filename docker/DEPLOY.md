@@ -6,9 +6,11 @@
 
 - 机器要求：2C4G 起步（回测/数据下载吃内存与磁盘，建议至少 20G 可用空间）；能访问 GitHub 与 PyPI（构建时浅克隆上游 freqtrade 并装 editable）。
 - 防火墙/安全组：只放行你需要的一个对外端口（默认前端 `8080`，见下）；**后端 9000 与各 bot 的 freqtrade RPC 端口段 8100–8900 不要对外开放**，它们只在容器/宿主机内网使用。
-- 必须填写的密钥（`.env.example` 为模板，复制后填真实值）：
-  - `FREQHEDGE_SECRET_KEY`（≥32 字符，`crypto` 模块另有 `FREQHEDGE_ENCRYPTION_KEY` 可选）
-  - `FREQHEDGE_SERVICE_TOKEN`、`FREQHEDGE_RPC_JWT_SECRET`、`FREQHEDGE_RPC_WS_TOKEN`（均为 ≥32 字符；不填则每次启动随机生成，重启后需重新生成实例配置，生产环境请固定）
+- 必须固定的密钥（`.env.example` 为模板；默认生产模式下缺失或非法会直接拒绝启动）：
+  - `FREQHEDGE_SECRET_KEY`（≥32 字符）、`FREQHEDGE_ENCRYPTION_KEY`（Fernet 32 字节 urlsafe-base64）
+  - `FREQHEDGE_SERVICE_TOKEN`、`FREQHEDGE_RPC_PASSWORD`、`FREQHEDGE_RPC_JWT_SECRET`、`FREQHEDGE_RPC_WS_TOKEN`（后三者 ≥32 字符）
+  - 可执行 `python backend/scripts/ensure_env_secrets.py backend/.env` 自动补齐缺失/留空项；实例配置若因口令漂移返回 401，健康监控会自动重建配置并重启恢复
+  - 仅本地开发可设 `FREQHEDGE_ENV=development`（或 `FREQHEDGE_DEMO_MODE=true`）允许随机回退
 
 ## 方式 A：Docker（推荐）
 
@@ -17,7 +19,8 @@ git clone --depth 1 https://github.com/typhonun/FreqHedge.git
 cd FreqHedge
 
 cp .env.example backend/.env
-# 编辑 backend/.env：至少填 FREQHEDGE_SECRET_KEY（openssl rand -hex 32）
+# 自动生成缺失/留空的固定运行期机密（也可手动编辑 backend/.env）
+python backend/scripts/ensure_env_secrets.py backend/.env
 
 docker compose up -d --build
 ```

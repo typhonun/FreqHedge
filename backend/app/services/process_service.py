@@ -86,6 +86,12 @@ class ProcessService:
             if not cfg.exists():
                 return {"success": False, "error": f"config {side} missing: {cfg}"}
 
+            # 启动前把当前运行期 RPC 凭据同步进实例配置，避免后端重启后口令漂移导致 401
+            try:
+                ConfigService.sync_rpc_auth_config(bot_id, side)
+            except Exception as e:
+                print(f"[ProcessService] 同步 RPC 凭据失败 bot={bot_id} side={side}: {e}")
+
             port = cls._get_port(bot_id, side)
             old_pids = cls.get_port_pids(port)
             for pid in old_pids:
@@ -160,6 +166,12 @@ class ProcessService:
         cfg = ConfigService.config_path(bot_id, side)
         if not cfg.exists():
             return {"success": False, "error": f"config {side} missing"}
+
+        # 重启前把当前运行期 RPC 凭据同步进实例配置，避免口令漂移导致 401
+        try:
+            ConfigService.sync_rpc_auth_config(bot_id, side)
+        except Exception as e:
+            print(f"[ProcessService] 同步 RPC 凭据失败 bot={bot_id} side={side}: {e}")
 
         port = cls._get_port(bot_id, side)
         old_pids = cls.get_port_pids(port)

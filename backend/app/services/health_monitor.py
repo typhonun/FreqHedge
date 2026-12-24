@@ -12,6 +12,8 @@ from app.services.bot_runtime import (
 
 CHECK_INTERVAL = 30
 FAIL_THRESHOLD = 3
+# 401 自动恢复（重建配置+重启）冷却时间：避免配置/环境本身错误时每轮巡检都重启实例
+AUTH_RECOVERY_COOLDOWN = 300
 
 _health_thread = None
 _health_stop = threading.Event()
@@ -24,6 +26,8 @@ def _state(bot_id, side):
     return _health_state.setdefault((bot_id, side), {
         "fail": 0, "restarting": False, "last_alive": None,
         "last_probe_ts": 0, "last_restart_ts": 0, "restart_count": 0,
+        "auth_recovering": False, "last_auth_recovery_ts": 0,
+        "auth_recover_count": 0,
     })
 
 
@@ -44,18 +48,30 @@ def _has_open_trades(db_path) -> bool:
         return False
 
 
-def _restart_bot_side(bot_id: int, side: str, url: str):
+def _restart_bot_side(bot_id: int, side: str, url: str, rebuild_config: bool = False):
     try:
+        if rebuild_config:
+            from app.services.config_service import ConfigService
+
+            if not ConfigService.regenerate_bot_configs(bot_id):
+                print(f"[health] bot={bot_id} {side} 重建配置失败：bot 记录不存在")
+                return False
+            print(f"[health] bot={bot_id} {side} 已按当前运行期密钥重建实例配置")
+
         print(f"[health] bot={bot_id} {side} 重启...")
         ProcessService.restart_bot_side(bot_id, side)
         if not ProcessService.wait_until_alive(url, timeout=30):
             probe = FreqtradeClient.probe(url)
             if probe == "unauthorized":
-                print(f"[health] bot={bot_id} {side} 重启后仍 401：凭据与实例配置不一致，请固定 FREQHEDGE_RPC_PASSWORD 并重新保存配置后手动启动该实例")
+                print(f"[health] bot={bot_id} {side} 重启后仍 401：请检查 backend/.env 中固定密钥是否与实例配置一致")
             else:
                 print(f"[health] bot={bot_id} {side} 重启失败（探测={probe}）")
             return False
-        FreqtradeClient.start_bot(url)
+        try:
+            FreqtradeClient.start_bot(url)
+        except Exception as e:
+            # 实例可能已处于 running，/start 返回 4xx 不影响存活判定
+            print(f"[health] bot={bot_id} {side} start_bot 调用异常（若已运行可忽略）: {e}")
 
         # ★ 新增：重置 risk round
         try:
@@ -71,12 +87,50 @@ def _restart_bot_side(bot_id: int, side: str, url: str):
         return False
 
 
+def _recover_unauthorized(bot_id: int, side: str, url: str):
+    """401 显式恢复路径：按当前运行期密钥重建实例配置并重启实例。"""
+    state = _state(bot_id, side)
+    if state.get("auth_recovering"):
+        return False
+    now = time.time()
+    last_try = float(state.get("last_auth_recovery_ts") or 0)
+    if last_try and now - last_try < AUTH_RECOVERY_COOLDOWN:
+        remain = int(AUTH_RECOVERY_COOLDOWN - (now - last_try))
+        print(f"[health] bot={bot_id} {side} RPC 401 凭据不一致，等待 {remain}s 后再次自动恢复")
+        return False
+
+    state["auth_recovering"] = True
+    state["last_auth_recovery_ts"] = now
+    try:
+        print(f"[health] bot={bot_id} {side} RPC 401 凭据不一致，自动重建配置并重启恢复...")
+        ok = _restart_bot_side(bot_id, side, url, rebuild_config=True)
+        state["last_alive"] = bool(ok)
+        state["auth_recover_count"] = int(state.get("auth_recover_count") or 0) + 1
+        if ok:
+            state.pop("unauthorized", None)
+            state["fail"] = 0
+            print(f"[health] bot={bot_id} {side} RPC 401 自动恢复成功")
+        else:
+            probe = FreqtradeClient.probe(url)
+            print(
+                f"[health] bot={bot_id} {side} RPC 401 自动恢复失败（探测={probe}），"
+                "请检查 backend/.env 中 FREQHEDGE_RPC_PASSWORD 等密钥是否已固定且一致"
+            )
+        return bool(ok)
+    except Exception as e:
+        print(f"[health] bot={bot_id} {side} RPC 401 自动恢复异常: {e}")
+        traceback.print_exc()
+        return False
+    finally:
+        state["auth_recovering"] = False
+
+
 def _check_one(bot_id: int, side: str):
     state = _state(bot_id, side)
     now = time.time()
     state["last_probe_ts"] = now
 
-    if state["restarting"]:
+    if state["restarting"] or state.get("auth_recovering"):
         return
 
     try:
@@ -98,12 +152,11 @@ def _check_one(bot_id: int, side: str):
             probe = "down"
 
         if probe == "unauthorized":
-            # 401：进程在跑但 RPC 凭据与实例配置对不上（如未固定 FREQHEDGE_RPC_PASSWORD，
-            # 后端重启后随机口令漂移）。重启不会解决问题，反而会误杀正常实例，
-            # 故仅告警并跳过本次计数，直到用户固定口令并重新保存配置为止。
-            print(f"[health] bot={bot_id} {side} RPC 401 凭据不一致，跳过重启（请固定 FREQHEDGE_RPC_PASSWORD 并重新保存该机器人配置）")
+            # 401：进程在跑但 RPC 凭据与实例配置对不上（如后端重启后运行期口令变化）。
+            # 显式恢复：按当前运行期密钥重建配置并重启实例；带冷却避免反复重启。
             state["last_alive"] = False
             state["unauthorized"] = True
+            _recover_unauthorized(bot_id, side, url)
             return
 
         alive = probe == "alive"
