@@ -1613,6 +1613,13 @@ class DcaTpBotBase(IStrategy):
 
         candle_ts = self._index_candle_key(current_time)
 
+        # 订单成交确认：按 tag 匹配 pending 并落库目标状态（失败/未匹配时由
+        # adjust_trade_position 的对账兜底清理，不会把未成交动作写进状态）
+        try:
+            self._confirm_pending_from_order(trade, reason, order)
+        except Exception as e:
+            logger.warning(f"[{pair}] DCA pending 成交确认失败: {e}")
+
         try:
             self._set(trade, 'last_fill_time', self._safe_int(current_time.timestamp()))
         except Exception as e:
@@ -2283,6 +2290,147 @@ class DcaTpBotBase(IStrategy):
                 f"{traceback.format_exc()}"
             )
 
+    # ============================================================
+    # DCA/TP 状态与订单原子化：pending 机制
+    # - 下单前只记录 pending（含目标状态 changes 与下单前数量 prev_amount），
+    #   不直接推进 trade 状态；
+    # - order_filled 确认成交（tag 匹配）后才把 changes 写入 trade custom_data；
+    # - 无在途订单且持仓数量未变化（拒单/撤单/进程中断）时丢弃 pending 回滚，
+    #   状态保持下单前值，并加短退避避免高频重复拒单。
+    # ============================================================
+    _DCA_PENDING_KEY = "dca_pending_action"
+    _DCA_RETRY_AFTER_KEY = "dca_action_retry_after"
+    _DCA_RETRY_BACKOFF_SECONDS = 30.0
+
+    def _load_pending_action(self, trade):
+        raw = self._get(trade, self._DCA_PENDING_KEY, None)
+        if isinstance(raw, dict):
+            return raw
+        if isinstance(raw, str):
+            try:
+                data = json.loads(raw)
+                return data if isinstance(data, dict) else None
+            except Exception:
+                return None
+        return None
+
+    def _queue_pending_action(self, trade, action: str, tag: str, changes: dict, current_time=None):
+        clean_changes = {
+            str(k): self._serial(v) for k, v in (changes or {}).items()
+        }
+        try:
+            prev_amount = float(getattr(trade, "amount", 0) or 0)
+        except Exception:
+            prev_amount = 0.0
+        try:
+            created_at = float(current_time.timestamp()) if current_time is not None else _time.time()
+        except Exception:
+            created_at = _time.time()
+        pending = {
+            "action": str(action),
+            "tag": str(tag),
+            "changes": clean_changes,
+            "prev_amount": prev_amount,
+            "created_at": created_at,
+        }
+        try:
+            raw = json.dumps(pending, ensure_ascii=False, allow_nan=False)
+        except Exception:
+            logger.exception(f"[{trade.pair}] 序列化 DCA pending 失败，降级为空 changes")
+            pending["changes"] = {}
+            raw = json.dumps(pending, ensure_ascii=False, allow_nan=True)
+        self._set(trade, self._DCA_PENDING_KEY, raw)
+        logger.info(
+            f"[{trade.pair}] DCA pending 已记录 action={action} tag={tag} "
+            f"changes={sorted(clean_changes.keys())} prev_amount={prev_amount}"
+        )
+
+    def _apply_pending_action(self, trade, source: str = ""):
+        pending = self._load_pending_action(trade)
+        if not pending:
+            return False
+        changes = pending.get("changes") or {}
+        if isinstance(changes, dict):
+            for key, value in changes.items():
+                self._set(trade, key, value)
+        self._set(trade, self._DCA_PENDING_KEY, None)
+        logger.info(
+            f"[{trade.pair}] DCA 状态确认（{source or 'confirm'}）action={pending.get('action')} "
+            f"tag={pending.get('tag')} changes={sorted(changes.keys()) if isinstance(changes, dict) else []}"
+        )
+        return True
+
+    def _discard_pending_action(self, trade, reason: str = "", failed: bool = False, current_time=None):
+        pending = self._load_pending_action(trade)
+        if not pending:
+            return False
+        self._set(trade, self._DCA_PENDING_KEY, None)
+        if failed:
+            try:
+                ts = float(current_time.timestamp()) if current_time is not None else _time.time()
+            except Exception:
+                ts = _time.time()
+            self._set(trade, self._DCA_RETRY_AFTER_KEY, ts + self._DCA_RETRY_BACKOFF_SECONDS)
+            logger.warning(
+                f"[{trade.pair}] DCA 下单未成交，回滚状态并退避 "
+                f"{self._DCA_RETRY_BACKOFF_SECONDS:.0f}s action={pending.get('action')} "
+                f"tag={pending.get('tag')} reason={reason}"
+            )
+        else:
+            logger.info(
+                f"[{trade.pair}] DCA pending 已清理 action={pending.get('action')} "
+                f"tag={pending.get('tag')} reason={reason}"
+            )
+        return True
+
+    def _confirm_pending_from_order(self, trade, reason: str, order=None) -> bool:
+        pending = self._load_pending_action(trade)
+        if not pending:
+            return False
+        status = str(getattr(order, "status", "") or "").strip().lower()
+        if status and status not in ("closed", "filled"):
+            return False
+        tag = str(pending.get("tag") or "").strip().lower()
+        reason_l = str(reason or "").strip().lower()
+        order_tag = str(getattr(order, "ft_order_tag", "") or "").strip().lower()
+        candidates = [reason_l]
+        if order_tag and order_tag not in candidates:
+            candidates.append(order_tag)
+        for cand in candidates:
+            if tag and cand and (cand == tag or cand.startswith(tag)):
+                return self._apply_pending_action(trade, source=f"order_filled:{cand}")
+        return False
+
+    def _reconcile_pending_action(self, trade, current_time, current_rate=None) -> bool:
+        """无在途订单时对账 pending：数量变化→补确认；数量未变→回滚并退避。
+
+        返回 True 表示本轮应跳过新动作（pending 仍在途或刚补确认）。
+        """
+        pending = self._load_pending_action(trade)
+        if not pending:
+            return False
+        if getattr(trade, "has_open_orders", False):
+            return True
+        try:
+            cur_amount = float(getattr(trade, "amount", 0) or 0)
+        except Exception:
+            cur_amount = 0.0
+        try:
+            prev_amount = float(pending.get("prev_amount", cur_amount))
+        except Exception:
+            prev_amount = cur_amount
+        tol = max(1e-12, abs(prev_amount) * 1e-9)
+        if abs(cur_amount - prev_amount) > tol:
+            self._apply_pending_action(trade, source="amount-reconcile")
+            return True
+        self._discard_pending_action(
+            trade,
+            reason="no open orders and position amount unchanged",
+            failed=True,
+            current_time=current_time,
+        )
+        return False
+
     def _get_candle_ts(self, obj):
         candle_key = None
         if isinstance(obj, pd.DataFrame):
@@ -2554,19 +2702,26 @@ class DcaTpBotBase(IStrategy):
 
         price = last.get('close', None)
 
-        def _add_trend_total_usdt(x):
-            self._record_add_usdt(trade, 'trend_total_added_usdt', x)
-
         if level == 0 and not reset_needed and price is not None and is_trend_ok:
-            self._set(trade, 'kdj_reduced', False)
             if amount_mode == "amount":
                 amt = min(amount_amount, self._available_stake() * 0.8)
             else:
                 amt = min(collateral * amount_pct, self._available_stake() * 0.8)
 
-            _add_trend_total_usdt(abs(amt))
-            self._set(trade, 'trend_level', level + 1)
-            self._set(trade, 'last_trend_candle', candle)
+            tag = 'trend_add20_bear' if is_short else 'trend_add20_bull'
+            prev_trend_total = self._get_float(trade, 'trend_total_added_usdt', 0.0)
+            self._queue_pending_action(
+                trade,
+                "trend_add",
+                tag,
+                {
+                    'kdj_reduced': False,
+                    'trend_total_added_usdt': prev_trend_total + abs(float(amt)),
+                    'trend_level': level + 1,
+                    'last_trend_candle': candle,
+                },
+                current_time,
+            )
 
             avg_price = float(trade.open_rate)
             old_qty = abs(float(trade.amount))
@@ -2591,7 +2746,6 @@ class DcaTpBotBase(IStrategy):
                     f"加仓={abs(amt):.4f} USDT, 新均价={new_avg:.4f}"
                 )
 
-            tag = 'trend_add20_bear' if is_short else 'trend_add20_bull'
             return float(amt), tag
 
         # KDJ 减仓
@@ -2618,8 +2772,13 @@ class DcaTpBotBase(IStrategy):
                     reduce_text = f"{reduce_percent:.1f}%"
 
                 amt = -float(sell_usdt)
-                self._set(trade, 'trend_level', 0)
-                self._set(trade, 'kdj_reduced', True)
+                self._queue_pending_action(
+                    trade,
+                    "trend_reduce",
+                    'kdj_reduce_by_trend_added',
+                    {'trend_level': 0, 'kdj_reduced': True},
+                    current_time,
+                )
 
                 logger.info(
                     f"[{trade.pair}] {RED}[KDJ 减仓 {reduce_text}]{RESET}, "
@@ -2655,9 +2814,11 @@ class DcaTpBotBase(IStrategy):
 
         last_dca = self._get_int(trade, 'last_dca_candle', 0)
         last_dca_ts = Timestamp(self._safe_int(last_dca), unit='s') if last_dca else None
+        # 跨 K 线时仅本地视作未完成，不提前改写持久化状态（成交确认时再落库）
         if last_dca_ts is None or last_dca_ts != candle_ts:
-            self._set(trade, 'dca_done', False)
-        dca_done = self._get_bool(trade, 'dca_done', False)
+            dca_done = False
+        else:
+            dca_done = self._get_bool(trade, 'dca_done', False)
 
         within_dca_cooldown = False
         last_dca_time = self._get_int(trade, 'last_dca_time', 0)
@@ -2800,11 +2961,20 @@ class DcaTpBotBase(IStrategy):
         added_value = added_qty * trigger_price
         new_avg_entry = (prev_value + added_value) / (prev_qty + added_qty)
 
-        self._set(trade, 'dca_count', u + 1)
-        self._set(trade, 'dca_done', True)
-        self._set(trade, 'last_dca_candle', self._safe_int(candle_ts.timestamp()))
-        self._set(trade, 'last_dca_time', self._safe_int(current_time.timestamp()))
-        self._set(trade, 'tp_count', 0)
+        tag = f"dca_u={u + 1}"
+        self._queue_pending_action(
+            trade,
+            "dca",
+            tag,
+            {
+                'dca_count': u + 1,
+                'dca_done': True,
+                'last_dca_candle': self._safe_int(candle_ts.timestamp()),
+                'last_dca_time': self._safe_int(current_time.timestamp()),
+                'tp_count': 0,
+            },
+            current_time,
+        )
 
         try:
             rsi_val_text = f"{float(last_rsi):.2f}" if last_rsi is not None else "None"
@@ -2823,7 +2993,7 @@ class DcaTpBotBase(IStrategy):
             f"触发价={threshold:.4f}, 实时价={trigger_price:.4f}, "
             f"{YELLOW}保证金={margin:.4f}{RESET}, 加仓={buy_amt:.4f} USDT, 新均价={new_avg_entry:.4f}"
         )
-        return float(buy_amt), f"dca_u={u + 1}"
+        return float(buy_amt), tag
 
     # ============================================================
     # 浮盈加仓（多空逻辑相同，不需要分支）
@@ -2871,9 +3041,20 @@ class DcaTpBotBase(IStrategy):
             return None
 
         n = self._get_int(trade, 'tp_count', 0)
-        self._set(trade, 'need_rebuy', False)
-        self._set(trade, 'dca_done', False)
-        self._set(trade, 'tp_count', n + 1)
+        if amount_mode == "amount":
+            tag = "rebuy_to_amount"
+        else:
+            tag = f"rebuy_to_{target_wallet_percent:.0f}pct"
+        self._queue_pending_action(
+            trade,
+            "rebuy",
+            tag,
+            {
+                'need_rebuy': False,
+                'dca_done': False,
+                'tp_count': n + 1,
+            },
+        )
 
         avg_price = float(trade.open_rate or 0.0)
         added_qty = (buy_amt / price) if price else 0
@@ -2886,10 +3067,6 @@ class DcaTpBotBase(IStrategy):
             f"[{trade.pair}] {GREEN}[浮盈加仓至 {target_text}]{RESET}, n=({n}->{n + 1}), 当前价={price:.4f}, "
             f"{YELLOW}保证金={current_value:.4f}{RESET}, 加仓={buy_amt:.4f} USDT, 新均价={new_avg:.4f}"
         )
-        if amount_mode == "amount":
-            tag = "rebuy_to_amount"
-        else:
-            tag = f"rebuy_to_{target_wallet_percent:.0f}pct"
         return float(buy_amt), tag
 
     # ============================================================
@@ -2971,15 +3148,24 @@ class DcaTpBotBase(IStrategy):
             # ★ 语义：is_partial = False → 全平；True → 部分减仓
             if not is_partial:
                 # 全平分支
-                self._set(trade, 'dca_count', 0)
-                self._set(trade, 'dca_done', False)
-                self._set(trade, 'last_tp_time', self._safe_int(current_time.timestamp()))
+                tag = "tp_afterDCA_close_all"
+                self._queue_pending_action(
+                    trade,
+                    "tp_dca_close",
+                    tag,
+                    {
+                        'dca_count': 0,
+                        'dca_done': False,
+                        'last_tp_time': self._safe_int(current_time.timestamp()),
+                    },
+                    current_time,
+                )
                 logger.info(
                     f"[STRATEGY] [TP] [{trade.pair}] {GREEN}[DCA止盈全平]{RESET}, "
                     f"DCA次数={u}, 当前收益={account_profit * 100:.2f}%, "
                     f"{YELLOW}保证金={margin_val:.2f}{RESET}, 当前价={price:.4f}"
                 )
-                return float(-margin_val), "tp_afterDCA_close_all"
+                return float(-margin_val), tag
 
             # 部分减仓：按目标仓位减仓
             if amount_mode == "amount":
@@ -3000,15 +3186,24 @@ class DcaTpBotBase(IStrategy):
             if sell_qty <= 0:
                 need_add_usdt = max(0.0, target_usdt - margin_val)
                 if need_add_usdt > 0:
-                    self._set(trade, 'dca_count', 0)
-                    self._set(trade, 'dca_done', False)
-                    self._set(trade, 'last_tp_time', self._safe_int(current_time.timestamp()))
+                    tag = "tp_afterDCA_rebuy_to_target"
+                    self._queue_pending_action(
+                        trade,
+                        "tp_dca_rebuy",
+                        tag,
+                        {
+                            'dca_count': 0,
+                            'dca_done': False,
+                            'last_tp_time': self._safe_int(current_time.timestamp()),
+                        },
+                        current_time,
+                    )
                     logger.info(
                         f"[{trade.pair}] {GREEN}[当前仓位过小，浮亏DCA止盈加仓至 "
                         f"{target_usdt:.2f} USDT]{RESET}, "
                         f"保证金={margin_val:.4f}, 加仓={need_add_usdt:.4f} USDT"
                     )
-                    return float(need_add_usdt), "tp_afterDCA_rebuy_to_target"
+                    return float(need_add_usdt), tag
                 return None
 
             try:
@@ -3019,9 +3214,18 @@ class DcaTpBotBase(IStrategy):
             if sell_usdt_capped <= 0:
                 return None
 
-            self._set(trade, 'dca_count', 0)
-            self._set(trade, 'dca_done', False)
-            self._set(trade, 'last_tp_time', self._safe_int(current_time.timestamp()))
+            tag = "tp_afterDCA_sell_keep_target"
+            self._queue_pending_action(
+                trade,
+                "tp_dca_partial",
+                tag,
+                {
+                    'dca_count': 0,
+                    'dca_done': False,
+                    'last_tp_time': self._safe_int(current_time.timestamp()),
+                },
+                current_time,
+            )
 
             if amount_mode == "amount":
                 target_text = f"{target_usdt:.2f} USDT"
@@ -3035,7 +3239,7 @@ class DcaTpBotBase(IStrategy):
                 f"{YELLOW}保证金={margin:.2f}{RESET}, 当前价={last.get('close'):.4f}, "
                 f"减仓={sell_usdt_capped:.4f} USDT"
             )
-            return float(-sell_usdt_capped), "tp_afterDCA_sell_keep_target"
+            return float(-sell_usdt_capped), tag
 
         # ---- 浮盈 TP 减仓 ----
         rebuy_enable = bool(tp_cfg.get("rebuy_enable", True)) and not force_full_close
@@ -3060,10 +3264,19 @@ class DcaTpBotBase(IStrategy):
                 sell_amt = -(reduce_percent / 100.0) * margin
                 reduce_text = f"{reduce_percent:.0f}%"
 
-        self._set(trade, 'dca_done', False)
-        self._set(trade, 'last_tp_time', self._safe_int(current_time.timestamp()))
-        self._set(trade, 'last_tp_margin', float(margin))
-        self._set(trade, 'need_rebuy', rebuy_enable)
+        tp_tag = f"tp_{'amount' if amount_mode == 'amount' else reduce_percent}"
+        self._queue_pending_action(
+            trade,
+            "tp",
+            tp_tag,
+            {
+                'dca_done': False,
+                'last_tp_time': self._safe_int(current_time.timestamp()),
+                'last_tp_margin': float(margin),
+                'need_rebuy': rebuy_enable,
+            },
+            current_time,
+        )
 
         logger.info(
             f"[STRATEGY] [TP] [{trade.pair}] {GREEN}[浮盈减仓 {reduce_text}]{RESET}, "
@@ -3072,7 +3285,6 @@ class DcaTpBotBase(IStrategy):
             f"{YELLOW}保证金={margin:.2f}{RESET}, 当前价={last.get('close'):.4f}, "
             f"减仓={abs(sell_amt):.4f}"
         )
-        tp_tag = f"tp_{'amount' if amount_mode == 'amount' else reduce_percent}"
         return float(sell_amt), tp_tag
 
     # ============================================================
@@ -3196,14 +3408,23 @@ class DcaTpBotBase(IStrategy):
             next_add    = new_anchor * (1 + grid_upper_pct / 100.0)
             next_reduce = new_anchor * (1 + grid_lower_pct / 100.0)
 
-            self._set(trade, 'grid_anchor_price', float(new_anchor))
-            self._set(trade, 'grid_upper', float(next_add))
-            self._set(trade, 'grid_lower', float(next_reduce))
-            self._set(trade, 'last_grid_action_time', self._safe_int(current_time.timestamp()))
-            self._record_add_usdt(trade, 'grid_added_total_usdt', buy_usdt)
-            self._record_add_qty(trade, 'grid_added_total_qty', added_qty)
-            self._set(trade, 'grid_count', self._safe_int(self._get_int(trade, 'grid_count', 0) + 1))
-            self._set(trade, 'grid_w', self._safe_int(new_w))
+            tag = f"grid_add_{grid_frac:.3f}"
+            self._queue_pending_action(
+                trade,
+                "grid_add",
+                tag,
+                {
+                    'grid_anchor_price': float(new_anchor),
+                    'grid_upper': float(next_add),
+                    'grid_lower': float(next_reduce),
+                    'last_grid_action_time': self._safe_int(current_time.timestamp()),
+                    'grid_added_total_usdt': self._get_float(trade, 'grid_added_total_usdt', 0.0) + float(buy_usdt),
+                    'grid_added_total_qty': self._get_float(trade, 'grid_added_total_qty', 0.0) + float(added_qty),
+                    'grid_count': self._safe_int(self._get_int(trade, 'grid_count', 0) + 1),
+                    'grid_w': self._safe_int(new_w),
+                },
+                current_time,
+            )
 
             if amount_mode == "amount":
                 logger.info(
@@ -3223,7 +3444,7 @@ class DcaTpBotBase(IStrategy):
                     f"新均价={new_avg:.4f}, w={new_w}, "
                     f"下次 加仓价={next_add:.4f}, 减仓价={next_reduce:.4f}"
                 )
-            return float(buy_usdt), f"grid_add_{grid_frac:.3f}"
+            return float(buy_usdt), tag
 
         # ---------- 减仓 ----------
         if reduce_triggered:
@@ -3245,13 +3466,22 @@ class DcaTpBotBase(IStrategy):
             next_add    = new_anchor * (1 + grid_upper_pct / 100.0)
             next_reduce = new_anchor * (1 + grid_lower_pct / 100.0)
 
-            self._record_add_usdt(trade, 'grid_reduced_total_usdt', float(sell_usdt))
-            self._set(trade, 'grid_anchor_price', float(new_anchor))
-            self._set(trade, 'grid_upper', float(next_add))
-            self._set(trade, 'grid_lower', float(next_reduce))
-            self._set(trade, 'last_grid_action_time', self._safe_int(current_time.timestamp()))
-            self._set(trade, 'grid_count', self._safe_int(self._get_int(trade, 'grid_count', 0) + 1))
-            self._set(trade, 'grid_w', self._safe_int(new_w))
+            tag = "grid_sell_20pct"
+            self._queue_pending_action(
+                trade,
+                "grid_reduce",
+                tag,
+                {
+                    'grid_reduced_total_usdt': self._get_float(trade, 'grid_reduced_total_usdt', 0.0) + float(sell_usdt),
+                    'grid_anchor_price': float(new_anchor),
+                    'grid_upper': float(next_add),
+                    'grid_lower': float(next_reduce),
+                    'last_grid_action_time': self._safe_int(current_time.timestamp()),
+                    'grid_count': self._safe_int(self._get_int(trade, 'grid_count', 0) + 1),
+                    'grid_w': self._safe_int(new_w),
+                },
+                current_time,
+            )
 
             if amount_mode == "amount":
                 logger.info(
@@ -3269,7 +3499,7 @@ class DcaTpBotBase(IStrategy):
                     f"{YELLOW}保证金={cur_margin:.2f}{RESET}, 减仓={sell_usdt:.4f}, "
                     f"w={new_w}{RESET}, 下次 加仓价={next_add:.4f}, 减仓价={next_reduce:.4f}"
                 )
-            return float(-sell_usdt), "grid_sell_20pct"
+            return float(-sell_usdt), tag
         return None
 
     # ============================================================
@@ -3288,6 +3518,19 @@ class DcaTpBotBase(IStrategy):
         if trade.has_open_orders:
             return None
 
+        if current_time.tzinfo:
+            current_time = current_time.replace(tzinfo=None)
+
+        # 先对账上一笔 pending：在途则等待；已成交（回调丢失）补确认；
+        # 无在途订单且数量未变则回滚并进入短退避，避免未成交状态被推进。
+        if self._reconcile_pending_action(trade, current_time, current_rate):
+            return None
+        retry_after = self._get_float(trade, self._DCA_RETRY_AFTER_KEY, 0.0)
+        if retry_after > 0:
+            if current_time.timestamp() < retry_after:
+                return None
+            self._set(trade, self._DCA_RETRY_AFTER_KEY, 0.0)
+
         df, _ = self.dp.get_analyzed_dataframe(trade.pair, self.timeframe)
         if df.empty:
             return None
@@ -3297,9 +3540,6 @@ class DcaTpBotBase(IStrategy):
             margin = float(trade.stake_amount)
         except Exception:
             margin = 0.0
-
-        if current_time.tzinfo:
-            current_time = current_time.replace(tzinfo=None)
 
         collateral = self._collateral_total()
         if collateral <= 0:
