@@ -92,16 +92,29 @@ def _scanner_selection_identity(scanner) -> dict:
     }
 
 
+# ── 阶段4：文件内容签名缓存 ────────────────────────────────
+# manifest 校验对每个 4h/1d 文件算 sha256；同一进程内文件 (size,mtime_ns)
+# 未变时直接复用哈希，变化才重算。签名语义不变（仍以内容哈希为准），
+# 只是避免重复读盘。键含绝对路径，容量上限防长驻内存膨胀。
+_FILE_SIG_CACHE: dict = {}
+_FILE_SIG_CACHE_MAX = 8192
+
+
 def _file_content_signature(path: Path) -> list:
     """数据文件内容签名 [文件名, 大小, sha256]；文件缺失时后两项为 None。
 
     以前只用 size+mtime，重下载修正同尺寸内容可能撞签名、反之同内容
     重下载又会白白失效。内容哈希保证签名只随真实数据变化。
+    阶段4：(size, mtime_ns) 未变时复用已算哈希，不重复读文件。
     """
     try:
         stat = path.stat()
     except OSError:
         return [path.name, None, None]
+    key = str(path)
+    cached = _FILE_SIG_CACHE.get(key)
+    if cached is not None and cached[0] == stat.st_size and cached[1] == stat.st_mtime_ns:
+        return [path.name, stat.st_size, cached[2]]
     digest = hashlib.sha256()
     try:
         with path.open("rb") as fh:
@@ -109,7 +122,11 @@ def _file_content_signature(path: Path) -> list:
                 digest.update(chunk)
     except OSError:
         return [path.name, None, None]
-    return [path.name, stat.st_size, digest.hexdigest()]
+    hexdigest = digest.hexdigest()
+    if len(_FILE_SIG_CACHE) >= _FILE_SIG_CACHE_MAX:
+        _FILE_SIG_CACHE.clear()
+    _FILE_SIG_CACHE[key] = (stat.st_size, stat.st_mtime_ns, hexdigest)
+    return [path.name, stat.st_size, hexdigest]
 
 
 def _mcap_supply_cache_fetched_at() -> str | None:
@@ -427,6 +444,13 @@ def _load_scanner_market_data(
 
 
 # ── 预计算并行 worker（spawn 进程，各自独立加载数据，纯本地计算无 API 调用）──
+# 阶段4：fork 继承用父进程已加载数据（模块全局，fork 后子进程直接可见）
+_SCANNER_PARENT_FRAMES = None
+_SCANNER_PARENT_FUNDING_1H = None
+_SCANNER_PARENT_FUNDING_8H = None
+_SCANNER_PARENT_VIEWS = None
+_SCANNER_PARENT_FV1H = None
+_SCANNER_PARENT_FV8H = None
 _SCANNER_WORKER_FRAMES = None
 _SCANNER_WORKER_FUNDING_1H = None
 _SCANNER_WORKER_FUNDING_8H = None
@@ -496,6 +520,78 @@ def _scanner_worker_init(
         else {}
     )
     _SCANNER_WORKER_PARAMS = params
+
+
+def _scanner_worker_init_fork(
+    frames: dict,
+    funding_1h: dict,
+    funding_8h: dict,
+    scan_views: dict,
+    funding_views_1h: dict,
+    funding_views_8h: dict,
+    params: dict,
+    include_funding: bool,
+) -> None:
+    """fork 上下文初始化：直接继承父进程已加载的 frames/views（零重读）。
+
+    仅 Linux fork 安全；Windows spawn 不可用（initializer 参数需可 pickle，
+    大 dict 序列化反而更慢）。spawn 路径保持原 _scanner_worker_init 不变。
+    """
+    global _SCANNER_WORKER_FRAMES, _SCANNER_WORKER_FUNDING_1H
+    global _SCANNER_WORKER_FUNDING_8H, _SCANNER_WORKER_PARAMS
+    global _SCANNER_WORKER_SELECT, _SCANNER_WORKER_DIRECTION_SCORES
+    global _SCANNER_WORKER_HFR_PREPARED
+    global _SCANNER_WORKER_VIEWS, _SCANNER_WORKER_FV1H, _SCANNER_WORKER_FV8H
+    if str(FREQTRADE_DIR) not in sys.path:
+        sys.path.insert(0, str(FREQTRADE_DIR))
+    from user_data.strategies.HistoricalScanner import (
+        historical_direction_scores,
+        historical_funding_rates_prepared,
+        select_historical_candidates,
+    )
+    _SCANNER_WORKER_HFR_PREPARED = (
+        historical_funding_rates_prepared if include_funding else None
+    )
+    _SCANNER_WORKER_SELECT = select_historical_candidates
+    _SCANNER_WORKER_DIRECTION_SCORES = historical_direction_scores
+    _SCANNER_WORKER_FRAMES = frames
+    _SCANNER_WORKER_FUNDING_1H = funding_1h
+    _SCANNER_WORKER_FUNDING_8H = funding_8h
+    _SCANNER_WORKER_VIEWS = scan_views
+    _SCANNER_WORKER_FV1H = funding_views_1h
+    _SCANNER_WORKER_FV8H = funding_views_8h
+    _SCANNER_WORKER_PARAMS = params
+
+
+def _prefetched_scanner_globals() -> dict | None:
+    """fork 时把父进程已加载全局打包进模块全局，init 直接取用（避免 pickle 大对象）。
+
+    fork 子进程与父进程共享同一内存快照，模块全局变量天然可见；
+    本函数仅做存在性检查，取不到返回 None 由调用方回退 spawn 全量加载。
+    """
+    frames = globals().get("_SCANNER_PARENT_FRAMES")
+    if frames is None:
+        return None
+    return {
+        "frames": frames,
+        "funding_1h": globals().get("_SCANNER_PARENT_FUNDING_1H", {}),
+        "funding_8h": globals().get("_SCANNER_PARENT_FUNDING_8H", {}),
+        "views": globals().get("_SCANNER_PARENT_VIEWS", {}),
+        "fv1h": globals().get("_SCANNER_PARENT_FV1H", {}),
+        "fv8h": globals().get("_SCANNER_PARENT_FV8H", {}),
+    }
+
+
+def _scanner_worker_init_inherited(params: dict, include_funding: bool) -> None:
+    """fork 初始化（继承路径）：frames/views 已由父进程写入模块全局，零 IO。"""
+    packed = _prefetched_scanner_globals()
+    if packed is None:
+        raise RuntimeError("fork 继承数据不可用，应回退 spawn 路径")
+    _scanner_worker_init_fork(
+        packed["frames"], packed["funding_1h"], packed["funding_8h"],
+        packed["views"], packed["fv1h"], packed["fv8h"],
+        params, include_funding,
+    )
 
 
 def _scanner_worker_select(task: tuple[str, str]) -> tuple[str, object]:
@@ -782,31 +878,79 @@ def _precompute_historical_scanner(
         if workers > 1 and len(pending) > 1:
             import multiprocessing
 
+            # 阶段4：每完成 M 个 cutoff 增量落 selection store，中途失败/取消后
+            # 重跑只补 pending（口径与最终一次性落盘完全一致）。
+            def _maybe_flush(force: bool = False):
+                if force or _flush_counter[0] >= _FLUSH_EVERY:
+                    _save_selection_store(selection_store_path, selection_identity, stored_cutoffs)
+                    _flush_counter[0] = 0
+
+            _FLUSH_EVERY = 50
+            _flush_counter = [0]
+
+            def _track(cutoff_val, selected_val):
+                nonlocal done
+                computed[cutoff_val] = selected_val
+                stored_cutoffs[cutoff_val] = selected_val
+                done += 1
+                _flush_counter[0] += 1
+                _maybe_flush()
+                if progress_callback is not None:
+                    progress_callback(done, len(pending))
+
             try:
-                context = multiprocessing.get_context("spawn")
-                with context.Pool(
-                    processes=workers,
-                    initializer=_scanner_worker_init,
-                    initargs=(
-                        str(data_dir),
-                        candle_type,
-                        pairs,
-                        historical_funding_rates is not None,
-                        worker_params,
-                    ),
-                ) as pool:
-                    for cutoff, selected in pool.imap_unordered(
-                        _scanner_worker_select, pending, chunksize=4
-                    ):
-                        computed[cutoff] = selected
-                        stored_cutoffs[cutoff] = selected
-                        done += 1
-                        if progress_callback is not None:
-                            progress_callback(done, len(pending))
+                import platform as _platform
+                _use_fork = (
+                    _platform.system() != "Windows"
+                    and "fork" in multiprocessing.get_all_start_methods()
+                )
+                if _use_fork:
+                    # fork：先把父进程 frames/views 写入模块全局，子进程零重读零 pickle
+                    global _SCANNER_PARENT_FRAMES, _SCANNER_PARENT_FUNDING_1H
+                    global _SCANNER_PARENT_FUNDING_8H, _SCANNER_PARENT_VIEWS
+                    global _SCANNER_PARENT_FV1H, _SCANNER_PARENT_FV8H
+                    _SCANNER_PARENT_FRAMES = frames
+                    _SCANNER_PARENT_FUNDING_1H = funding_frames_1h
+                    _SCANNER_PARENT_FUNDING_8H = funding_frames_8h
+                    _SCANNER_PARENT_VIEWS = scan_views
+                    _SCANNER_PARENT_FV1H = funding_views_1h
+                    _SCANNER_PARENT_FV8H = funding_views_8h
+                    context = multiprocessing.get_context("fork")
+                    with context.Pool(
+                        processes=workers,
+                        initializer=_scanner_worker_init_inherited,
+                        initargs=(worker_params, historical_funding_rates is not None),
+                    ) as pool:
+                        for cutoff_val, selected_val in pool.imap_unordered(
+                            _scanner_worker_select, pending, chunksize=4
+                        ):
+                            _track(cutoff_val, selected_val)
+                else:
+                    context = multiprocessing.get_context("spawn")
+                    with context.Pool(
+                        processes=workers,
+                        initializer=_scanner_worker_init,
+                        initargs=(
+                            str(data_dir),
+                            candle_type,
+                            pairs,
+                            historical_funding_rates is not None,
+                            worker_params,
+                        ),
+                    ) as pool:
+                        for cutoff_val, selected_val in pool.imap_unordered(
+                            _scanner_worker_select, pending, chunksize=4
+                        ):
+                            _track(cutoff_val, selected_val)
+                _maybe_flush(force=True)
             except Exception as exc:
                 print(
                     f"[HistoricalScanner] 并行预计算失败，回退顺序计算: {exc}"
                 )
+                try:
+                    _maybe_flush(force=True)
+                except Exception:
+                    pass
         for cutoff, as_of_iso in pending:
             if cutoff in computed:
                 continue
