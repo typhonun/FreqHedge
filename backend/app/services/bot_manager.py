@@ -179,6 +179,20 @@ def _resolve_exchange_account(base: dict) -> dict:
 
 _alloc_lock = threading.Lock()
 
+# 每 bot 启停互斥锁：同一 bot 的 start/stop/restart/delete/reconcile 串行执行，
+# 避免异步启动线程与用户停止/健康巡检交错导致“已停止却仍在跑”的状态错乱。
+_bot_locks_guard = threading.Lock()
+_bot_locks: dict[int, threading.RLock] = {}
+
+
+def _get_bot_lock(bot_id: int) -> threading.RLock:
+    with _bot_locks_guard:
+        lock = _bot_locks.get(bot_id)
+        if lock is None:
+            lock = threading.RLock()
+            _bot_locks[bot_id] = lock
+        return lock
+
 
 def _is_port_available(port: int) -> bool:
     """检查本机端口是否可绑定，避免复用仍被旧进程监听的端口。"""
@@ -395,6 +409,16 @@ class BotManager:
         bot["strategyType"] = bot.get("strategyType") or "dca"
         return bot
 
+    @staticmethod
+    def lock(bot_id: int) -> threading.RLock:
+        """返回该 bot 的启停互斥锁（可重入）。"""
+        return _get_bot_lock(int(bot_id))
+
+    @staticmethod
+    def _set_status(bot_id: int, status: str):
+        with _conn() as c:
+            c.execute("UPDATE bots SET status=? WHERE id=?", (status, bot_id))
+            c.commit()
 
     @staticmethod
     def get(bot_id: int):
@@ -581,90 +605,46 @@ class BotManager:
         """停止后等待端口释放并重新启动机器人，确保新配置/白名单生效"""
         import time as _time
 
-        bot = BotManager.get(bot_id)
-        if not bot:
-            return {"success": False, "error": "bot not found"}
+        with _get_bot_lock(bot_id):
+            bot = BotManager.get(bot_id)
+            if not bot:
+                return {"success": False, "error": "bot not found"}
 
-        was_running = bot.get("status") == "running" or (
-                bot.get("port") and not _is_port_available(int(bot["port"]))
-        )
-        if was_running:
-            BotManager.stop(bot_id)
-            port = bot.get("port")
-            if port:
-                for _ in range(30):
-                    if _is_port_available(int(port)) and _is_port_available(int(port) + 1):
-                        break
-                    _time.sleep(0.2)
-            _time.sleep(0.5)
+            was_running = bot.get("status") == "running" or (
+                    bot.get("port") and not _is_port_available(int(bot["port"]))
+            )
+            if was_running:
+                BotManager.stop(bot_id)
+                port = bot.get("port")
+                if port:
+                    for _ in range(30):
+                        if _is_port_available(int(port)) and _is_port_available(int(port) + 1):
+                            break
+                        _time.sleep(0.2)
+                _time.sleep(0.5)
 
-        fresh_bot = BotManager.get(bot_id)
-        if not fresh_bot:
-            return {"success": False, "error": "bot not found after stop"}
+            fresh_bot = BotManager.get(bot_id)
+            if not fresh_bot:
+                return {"success": False, "error": "bot not found after stop"}
 
-        return BotManager.start(bot_id, wait=wait)
+            return BotManager.start(bot_id, wait=wait)
 
     @staticmethod
     def delete(bot_id: int):
         from app.services.process_service import ProcessService
-        bot = BotManager.get(bot_id)
-        if bot:
-            from app.services.position_service import PositionService
-            PositionService.archive_bot_trades(bot)
-            # Archive the result before stopping/removing the bot's trade database.
-            PositionService.archive_bot_profit(bot)
-            try:
-                ProcessService.stop_bot(bot)
-            except Exception as e:
-                print(f"[BotManager] stop before delete failed bot={bot_id}: {e}")
+        with _get_bot_lock(bot_id):
+            bot = BotManager.get(bot_id)
+            if bot:
+                from app.services.position_service import PositionService
+                PositionService.archive_bot_trades(bot)
+                # Archive the result before stopping/removing the bot's trade database.
+                PositionService.archive_bot_profit(bot)
+                try:
+                    ProcessService.stop_bot(bot)
+                except Exception as e:
+                    print(f"[BotManager] stop before delete failed bot={bot_id}: {e}")
 
-        # ★ 清 position_service 缓存
-        from app.services import position_service
-        position_service._snapshot_cache = {
-            key: value for key, value in position_service._snapshot_cache.items()
-            if key[0] != bot_id
-        }
-        position_service._snapshot_all_cache.clear()
-        for key in list(position_service._last_good_data.keys()):
-            if key[0] == bot_id:
-                position_service._last_good_data.pop(key, None)
-        for key in list(position_service._custom_data_cache.keys()):
-            if key[0] == bot_id:
-                position_service._custom_data_cache.pop(key, None)
-
-        from app.core import runtime
-        runtime.ROUND_INFO_BY_BOT.pop(bot_id, None)
-        runtime.clear_exit_reasons(bot_id)
-
-        with _conn() as c:
-            # 显式释放端口后再删除记录，确保删除流程中断时不会留下端口占用标记。
-            c.execute("UPDATE bots SET port=NULL WHERE id=?", (bot_id,))
-            c.execute("DELETE FROM bots WHERE id=?", (bot_id,))
-            c.commit()
-
-    @staticmethod
-    def delete_draft(bot_id: int):
-        """
-        仅删除 status='draft' 的 bot。
-        - 会清理 user_data/bots/{id} 目录
-        - 会清理 position_service 缓存（和 delete 一致）
-        - 如果 bot 不存在或状态不是 draft，直接返回 False，不抛错
-        """
-        bot = BotManager.get(bot_id)
-        if not bot:
-            return False
-        if bot.get("status") != "draft":
-            return False
-
-        # 1. 停进程（正常情况下 draft 不会在跑，但保险）
-        try:
-            from app.services.process_service import ProcessService
-            ProcessService.stop_bot(bot)
-        except Exception as e:
-            print(f"[BotManager] delete_draft stop failed bot={bot_id}: {e}")
-
-        # 2. 清缓存（和 delete 一致）
-        try:
+            # ★ 清 position_service 缓存
             from app.services import position_service
             position_service._snapshot_cache = {
                 key: value for key, value in position_service._snapshot_cache.items()
@@ -681,27 +661,74 @@ class BotManager:
             from app.core import runtime
             runtime.ROUND_INFO_BY_BOT.pop(bot_id, None)
             runtime.clear_exit_reasons(bot_id)
-        except Exception as e:
-            print(f"[BotManager] delete_draft clear cache failed bot={bot_id}: {e}")
 
-        # 3. 删 user_data/bots/{id} 目录
-        try:
-            ConfigService.remove_bot_dir(bot_id)
-        except Exception as e:
-            print(f"[BotManager] delete_draft remove dir failed bot={bot_id}: {e}")
+            with _conn() as c:
+                # 显式释放端口后再删除记录，确保删除流程中断时不会留下端口占用标记。
+                c.execute("UPDATE bots SET port=NULL WHERE id=?", (bot_id,))
+                c.execute("DELETE FROM bots WHERE id=?", (bot_id,))
+                c.commit()
 
-        # 4. 删 DB 记录
-        with _conn() as c:
-            # 显式释放端口后再删除记录，避免后续扩展软删除时端口继续被占用。
-            c.execute(
-                "UPDATE bots SET port=NULL WHERE id=? AND status='draft'",
-                (bot_id,),
-            )
-            c.execute("DELETE FROM bots WHERE id=? AND status='draft'", (bot_id,))
-            c.commit()
+    @staticmethod
+    def delete_draft(bot_id: int):
+        """
+        仅删除 status='draft' 的 bot。
+        - 会清理 user_data/bots/{id} 目录
+        - 会清理 position_service 缓存（和 delete 一致）
+        - 如果 bot 不存在或状态不是 draft，直接返回 False，不抛错
+        """
+        with _get_bot_lock(bot_id):
+            bot = BotManager.get(bot_id)
+            if not bot:
+                return False
+            if bot.get("status") != "draft":
+                return False
 
-        print(f"[BotManager] deleted DRAFT bot_id={bot_id}")
-        return True
+            # 1. 停进程（正常情况下 draft 不会在跑，但保险）
+            try:
+                from app.services.process_service import ProcessService
+                ProcessService.stop_bot(bot)
+            except Exception as e:
+                print(f"[BotManager] delete_draft stop failed bot={bot_id}: {e}")
+
+            # 2. 清缓存（和 delete 一致）
+            try:
+                from app.services import position_service
+                position_service._snapshot_cache = {
+                    key: value for key, value in position_service._snapshot_cache.items()
+                    if key[0] != bot_id
+                }
+                position_service._snapshot_all_cache.clear()
+                for key in list(position_service._last_good_data.keys()):
+                    if key[0] == bot_id:
+                        position_service._last_good_data.pop(key, None)
+                for key in list(position_service._custom_data_cache.keys()):
+                    if key[0] == bot_id:
+                        position_service._custom_data_cache.pop(key, None)
+
+                from app.core import runtime
+                runtime.ROUND_INFO_BY_BOT.pop(bot_id, None)
+                runtime.clear_exit_reasons(bot_id)
+            except Exception as e:
+                print(f"[BotManager] delete_draft clear cache failed bot={bot_id}: {e}")
+
+            # 3. 删 user_data/bots/{id} 目录
+            try:
+                ConfigService.remove_bot_dir(bot_id)
+            except Exception as e:
+                print(f"[BotManager] delete_draft remove dir failed bot={bot_id}: {e}")
+
+            # 4. 删 DB 记录
+            with _conn() as c:
+                # 显式释放端口后再删除记录，避免后续扩展软删除时端口继续被占用。
+                c.execute(
+                    "UPDATE bots SET port=NULL WHERE id=? AND status='draft'",
+                    (bot_id,),
+                )
+                c.execute("DELETE FROM bots WHERE id=? AND status='draft'", (bot_id,))
+                c.commit()
+
+            print(f"[BotManager] deleted DRAFT bot_id={bot_id}")
+            return True
 
     @staticmethod
     def cleanup_stale_drafts(max_age_minutes: int = 60):
@@ -743,72 +770,78 @@ class BotManager:
         - 默认 wait=False：后台异步启动，立即返回 {"success": True, "async": True}
         - wait=True：同步等待启动完成（旧行为，保留兼容）
         """
-        from app.services.process_service import ProcessService
-        bot = BotManager.get(bot_id)
-        if not bot:
-            return {"success": False, "error": "bot not found"}
-        if bot.get("status") == "draft":
-            return {"success": False, "error": "草稿机器人不能启动，请先保存"}
+        with _get_bot_lock(bot_id):
+            bot = BotManager.get(bot_id)
+            if not bot:
+                return {"success": False, "error": "bot not found"}
+            if bot.get("status") == "draft":
+                return {"success": False, "error": "草稿机器人不能启动，请先保存"}
 
-        if wait:
-            return BotManager._do_start_sync(bot_id, bot)
+            if wait:
+                return BotManager._do_start_sync(bot_id, bot)
 
-        # ★ 乐观置 running，立即返回
-        with _conn() as c:
-            c.execute("UPDATE bots SET status='running' WHERE id=?", (bot_id,))
-            c.commit()
+            # ★ 乐观置 running，立即返回；后台线程会在锁内再次确认未被 stop 取消
+            BotManager._set_status(bot_id, "running")
 
-        t = threading.Thread(
-            target=BotManager._do_start_sync,
-            args=(bot_id, bot),
-            daemon=True,
-        )
-        t.start()
+            t = threading.Thread(
+                target=BotManager._do_start_sync,
+                args=(bot_id, bot),
+                kwargs={"check_cancelled": True},
+                daemon=True,
+            )
+            t.start()
 
-        print(f"[BotManager] start bot={bot_id} 已提交后台启动")
-        return {"success": True, "async": True, "bot_id": bot_id}
+            print(f"[BotManager] start bot={bot_id} 已提交后台启动")
+            return {"success": True, "async": True, "bot_id": bot_id}
 
     @staticmethod
-    def _do_start_sync(bot_id: int, bot: dict):
-        """实际执行启动（同步阻塞），供后台线程调用"""
+    def _do_start_sync(bot_id: int, bot: dict, check_cancelled: bool = False):
+        """实际执行启动（同步阻塞），供后台线程调用。
+
+        全程持有每 bot 启停锁；异步启动在拿到锁后若发现状态已被用户改为
+        stopped（例如启动过程中点了停止），则直接放弃启动，避免“停止后仍被拉起”。
+        """
         from app.services.process_service import ProcessService
-        try:
-            result = ProcessService.start_bot(bot)
-            if result.get("success"):
-                with _conn() as c:
-                    c.execute("UPDATE bots SET status='running' WHERE id=?", (bot_id,))
-                    c.commit()
-                try:
-                    from app.services.risk_service import RiskService
-                    RiskService.init_round(bot_id)
-                except Exception as e:
-                    print(f"[BotManager] init_round 失败 bot={bot_id}: {e}")
-            else:
-                # ★ 启动失败 → 改回 stopped
-                with _conn() as c:
-                    c.execute("UPDATE bots SET status='stopped' WHERE id=?", (bot_id,))
-                    c.commit()
-                print(f"[BotManager] start failed bot={bot_id}: {result.get('error')}")
-            return result
-        except Exception as e:
-            print(f"[BotManager] _do_start_sync 异常 bot={bot_id}: {e}")
-            with _conn() as c:
-                c.execute("UPDATE bots SET status='stopped' WHERE id=?", (bot_id,))
-                c.commit()
-            return {"success": False, "error": str(e)}
+        with _get_bot_lock(bot_id):
+            try:
+                current = BotManager.get(bot_id)
+                if not current:
+                    return {"success": False, "error": "bot not found"}
+                if current.get("status") == "draft":
+                    return {"success": False, "error": "草稿机器人不能启动，请先保存"}
+                if check_cancelled and current.get("status") != "running":
+                    print(f"[BotManager] start cancelled bot={bot_id}: status={current.get('status')}")
+                    return {"success": False, "error": "start cancelled"}
+
+                result = ProcessService.start_bot(current)
+                if result.get("success"):
+                    BotManager._set_status(bot_id, "running")
+                    try:
+                        from app.services.risk_service import RiskService
+                        RiskService.init_round(bot_id)
+                    except Exception as e:
+                        print(f"[BotManager] init_round 失败 bot={bot_id}: {e}")
+                else:
+                    # ★ 启动失败 → 改回 stopped
+                    BotManager._set_status(bot_id, "stopped")
+                    print(f"[BotManager] start failed bot={bot_id}: {result.get('error')}")
+                return result
+            except Exception as e:
+                print(f"[BotManager] _do_start_sync 异常 bot={bot_id}: {e}")
+                BotManager._set_status(bot_id, "stopped")
+                return {"success": False, "error": str(e)}
 
     @staticmethod
     def stop(bot_id: int):
         from app.services.process_service import ProcessService
-        bot = BotManager.get(bot_id)
-        if not bot:
-            return {"success": False, "error": "bot not found"}
+        with _get_bot_lock(bot_id):
+            bot = BotManager.get(bot_id)
+            if not bot:
+                return {"success": False, "error": "bot not found"}
 
-        result = ProcessService.stop_bot(bot)
-        with _conn() as c:
-            c.execute("UPDATE bots SET status='stopped' WHERE id=?", (bot_id,))
-            c.commit()
-        return result
+            result = ProcessService.stop_bot(bot)
+            BotManager._set_status(bot_id, "stopped")
+            return result
 
     @staticmethod
     def status(bot_id: int):

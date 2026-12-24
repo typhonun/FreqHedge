@@ -63,6 +63,15 @@ class ProcessService:
     # 多实例：启停单 bot
     # =========================================================
     @classmethod
+    def _stop_started(cls, bot_id: int, started: list[tuple[str, int]]):
+        """终止本次启动已拉起的 side 进程（启动失败时清理，避免半启动残留）。"""
+        for side, pid in started:
+            try:
+                cls.terminate_pid(pid, f"bot{bot_id}-{side}")
+            except Exception as e:
+                print(f"[ProcessService] 清理已启动 side 失败 bot={bot_id} side={side} pid={pid}: {e}")
+
+    @classmethod
     def start_bot(cls, bot: dict):
         from app.services.config_service import ConfigService
         # 启动前同步策略文件（根目录 strategies/ 为事实来源），失败不阻断启动
@@ -75,57 +84,69 @@ class ProcessService:
         bot_id = bot["id"]
         base_dir = Path(FREQTRADE_DIR)
 
-        started = []
+        started: list[tuple[str, int]] = []
 
-        for side in ("long", "short"):
-            enabled = bot.get("enableLong") if side == "long" else bot.get("enableShort")
-            if not enabled:
-                continue
+        try:
+            for side in ("long", "short"):
+                enabled = bot.get("enableLong") if side == "long" else bot.get("enableShort")
+                if not enabled:
+                    continue
 
-            cfg = ConfigService.config_path(bot_id, side)
-            if not cfg.exists():
-                return {"success": False, "error": f"config {side} missing: {cfg}"}
+                cfg = ConfigService.config_path(bot_id, side)
+                if not cfg.exists():
+                    cls._stop_started(bot_id, started)
+                    return {"success": False, "error": f"config {side} missing: {cfg}"}
 
-            # 启动前把当前运行期 RPC 凭据同步进实例配置，避免后端重启后口令漂移导致 401
-            try:
-                ConfigService.sync_rpc_auth_config(bot_id, side)
-            except Exception as e:
-                print(f"[ProcessService] 同步 RPC 凭据失败 bot={bot_id} side={side}: {e}")
+                # 启动前把当前运行期 RPC 凭据同步进实例配置，避免后端重启后口令漂移导致 401
+                try:
+                    ConfigService.sync_rpc_auth_config(bot_id, side)
+                except Exception as e:
+                    print(f"[ProcessService] 同步 RPC 凭据失败 bot={bot_id} side={side}: {e}")
 
-            port = cls._get_port(bot_id, side)
-            old_pids = cls.get_port_pids(port)
-            for pid in old_pids:
-                cls.terminate_pid(pid, f"bot{bot_id}-{side}")
-            time.sleep(0.5)
+                port = cls._get_port(bot_id, side)
+                old_pids = cls.get_port_pids(port)
+                for pid in old_pids:
+                    cls.terminate_pid(pid, f"bot{bot_id}-{side}")
+                time.sleep(0.5)
 
-            log_path = ConfigService.log_path(bot_id, side)
+                log_path = ConfigService.log_path(bot_id, side)
 
-            # ★ 从 config 里读策略类名（支持 grid / dca）
-            strategy = cls._resolve_strategy(cfg, side)
+                # ★ 从 config 里读策略类名（支持 grid / dca）
+                strategy = cls._resolve_strategy(cfg, side)
 
-            # 策略进程回调后端需要服务间密钥：用环境变量注入，不写进 config 文件
-            import os as _os
-            _env = dict(_os.environ)
-            _env["DCATP_SERVICE_TOKEN"] = SERVICE_TOKEN
+                # 策略进程回调后端需要服务间密钥：用环境变量注入，不写进 config 文件
+                import os as _os
+                _env = dict(_os.environ)
+                _env["DCATP_SERVICE_TOKEN"] = SERVICE_TOKEN
 
-            proc = subprocess.Popen(
-                [
-                    *cls._freqtrade_command(), "trade",
-                    "--config", str(cfg),
-                    "--strategy", strategy,
-                    "--strategy-path", str(base_dir / "user_data/strategies"),
-                    "--logfile", str(log_path),
-                ],
-                cwd=str(base_dir),
-                env=_env,
-                **_NEW_GROUP_KWARGS,
-            )
-            print(f"[ProcessService] started bot={bot_id} side={side} strategy={strategy} pid={proc.pid}")
-            started.append((side, proc.pid))
+                proc = subprocess.Popen(
+                    [
+                        *cls._freqtrade_command(), "trade",
+                        "--config", str(cfg),
+                        "--strategy", strategy,
+                        "--strategy-path", str(base_dir / "user_data/strategies"),
+                        "--logfile", str(log_path),
+                    ],
+                    cwd=str(base_dir),
+                    env=_env,
+                    **_NEW_GROUP_KWARGS,
+                )
+                print(f"[ProcessService] started bot={bot_id} side={side} strategy={strategy} pid={proc.pid}")
+                started.append((side, proc.pid))
+        except Exception as e:
+            cls._stop_started(bot_id, started)
+            return {"success": False, "error": f"启动失败: {e}"}
 
-        for side, _ in started:
+        for side, _pid in started:
             url = f"http://127.0.0.1:{cls._get_port(bot_id, side)}"
-            cls.wait_until_alive(url, timeout=30)
+            if not cls.wait_until_alive(url, timeout=30):
+                probe = FreqtradeClient.probe(url)
+                cls._stop_started(bot_id, started)
+                return {
+                    "success": False,
+                    "error": f"{side} 启动后不可用（探测={probe}）",
+                    "failed": side,
+                }
 
         return {"success": True, "started": [s for s, _ in started]}
 
@@ -188,22 +209,32 @@ class ProcessService:
         _env = dict(_os.environ)
         _env["DCATP_SERVICE_TOKEN"] = SERVICE_TOKEN
 
-        subprocess.Popen(
-            [
-                *cls._freqtrade_command(), "trade",
-                "--config", str(cfg),
-                "--strategy", strategy,
-                "--strategy-path", str(base_dir / "user_data/strategies"),
-                "--logfile", str(log_path),
-            ],
-            cwd=str(base_dir),
-            env=_env,
-            **_NEW_GROUP_KWARGS,
-        )
-        print(f"[ProcessService] restarted bot={bot_id} side={side} strategy={strategy}")
+        try:
+            proc = subprocess.Popen(
+                [
+                    *cls._freqtrade_command(), "trade",
+                    "--config", str(cfg),
+                    "--strategy", strategy,
+                    "--strategy-path", str(base_dir / "user_data/strategies"),
+                    "--logfile", str(log_path),
+                ],
+                cwd=str(base_dir),
+                env=_env,
+                **_NEW_GROUP_KWARGS,
+            )
+        except Exception as e:
+            return {"success": False, "error": f"启动失败: {e}"}
+        print(f"[ProcessService] restarted bot={bot_id} side={side} strategy={strategy} pid={proc.pid}")
 
         url = f"http://127.0.0.1:{port}"
-        cls.wait_until_alive(url, timeout=30)
+        if not cls.wait_until_alive(url, timeout=30):
+            probe = FreqtradeClient.probe(url)
+            cls._stop_started(bot_id, [(side, proc.pid)])
+            return {
+                "success": False,
+                "error": f"{side} 重启后不可用（探测={probe}）",
+                "side": side,
+            }
         return {"success": True, "side": side}
 
     @classmethod

@@ -57,6 +57,14 @@ async def lifespan(app: FastAPI):
     except Exception as e:
         print(f"[startup] strategy sync failed: {e}")
 
+    # 启动对账：核对 status='running' 的 bot 端口/进程/探测结果，
+    # 纠正 DB 状态或重新拉起失联实例（必须在风控/健康监控启动前完成）
+    try:
+        from app.services.health_monitor import reconcile_running_bots_on_startup
+        reconcile_running_bots_on_startup()
+    except Exception as e:
+        print(f"[startup] reconcile_running_bots failed: {e}")
+
     # 历史数据保留清理：启动后空闲时执行（内部会等待在跑任务结束）
     try:
         backtest.schedule_retention_cleanup(delay=15)

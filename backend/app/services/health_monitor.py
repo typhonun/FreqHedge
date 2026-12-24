@@ -6,6 +6,7 @@ import traceback
 from pathlib import Path
 from app.services.freqtrade_client import FreqtradeClient
 from app.services.process_service import ProcessService
+from app.services.bot_manager import BotManager
 from app.services.bot_runtime import (
     list_running_bots, get_bot_url, get_bot_db_path, get_enabled_sides,
 )
@@ -49,42 +50,46 @@ def _has_open_trades(db_path) -> bool:
 
 
 def _restart_bot_side(bot_id: int, side: str, url: str, rebuild_config: bool = False):
-    try:
-        if rebuild_config:
-            from app.services.config_service import ConfigService
+    with BotManager.lock(bot_id):
+        try:
+            if rebuild_config:
+                from app.services.config_service import ConfigService
 
-            if not ConfigService.regenerate_bot_configs(bot_id):
-                print(f"[health] bot={bot_id} {side} 重建配置失败：bot 记录不存在")
+                if not ConfigService.regenerate_bot_configs(bot_id):
+                    print(f"[health] bot={bot_id} {side} 重建配置失败：bot 记录不存在")
+                    return False
+                print(f"[health] bot={bot_id} {side} 已按当前运行期密钥重建实例配置")
+
+            print(f"[health] bot={bot_id} {side} 重启...")
+            result = ProcessService.restart_bot_side(bot_id, side)
+            if isinstance(result, dict) and result.get("success") is False:
+                print(f"[health] bot={bot_id} {side} 重启失败: {result.get('error')}")
                 return False
-            print(f"[health] bot={bot_id} {side} 已按当前运行期密钥重建实例配置")
+            if not ProcessService.wait_until_alive(url, timeout=30):
+                probe = FreqtradeClient.probe(url)
+                if probe == "unauthorized":
+                    print(f"[health] bot={bot_id} {side} 重启后仍 401：请检查 backend/.env 中固定密钥是否与实例配置一致")
+                else:
+                    print(f"[health] bot={bot_id} {side} 重启失败（探测={probe}）")
+                return False
+            try:
+                FreqtradeClient.start_bot(url)
+            except Exception as e:
+                # 实例可能已处于 running，/start 返回 4xx 不影响存活判定
+                print(f"[health] bot={bot_id} {side} start_bot 调用异常（若已运行可忽略）: {e}")
 
-        print(f"[health] bot={bot_id} {side} 重启...")
-        ProcessService.restart_bot_side(bot_id, side)
-        if not ProcessService.wait_until_alive(url, timeout=30):
-            probe = FreqtradeClient.probe(url)
-            if probe == "unauthorized":
-                print(f"[health] bot={bot_id} {side} 重启后仍 401：请检查 backend/.env 中固定密钥是否与实例配置一致")
-            else:
-                print(f"[health] bot={bot_id} {side} 重启失败（探测={probe}）")
+            # ★ 新增：重置 risk round
+            try:
+                from app.services.risk_service import RiskService
+                RiskService.init_round(bot_id)
+            except Exception as e:
+                print(f"[health] init_round 失败 bot={bot_id}: {e}")
+
+            return True
+        except Exception as e:
+            print(f"[health] bot={bot_id} {side} 重启异常: {e}")
+            traceback.print_exc()
             return False
-        try:
-            FreqtradeClient.start_bot(url)
-        except Exception as e:
-            # 实例可能已处于 running，/start 返回 4xx 不影响存活判定
-            print(f"[health] bot={bot_id} {side} start_bot 调用异常（若已运行可忽略）: {e}")
-
-        # ★ 新增：重置 risk round
-        try:
-            from app.services.risk_service import RiskService
-            RiskService.init_round(bot_id)
-        except Exception as e:
-            print(f"[health] init_round 失败 bot={bot_id}: {e}")
-
-        return True
-    except Exception as e:
-        print(f"[health] bot={bot_id} {side} 重启异常: {e}")
-        traceback.print_exc()
-        return False
 
 
 def _recover_unauthorized(bot_id: int, side: str, url: str):
@@ -186,6 +191,97 @@ def _check_one(bot_id: int, side: str):
     except Exception as e:
         print(f"[health] check_one error bot={bot_id} side={side}: {e}")
         traceback.print_exc()
+
+
+def reconcile_running_bots_on_startup() -> dict:
+    """启动对账：核对 status='running' 的 bot 的端口/进程/探测结果。
+
+    - 探测 alive：保持 running；
+    - 探测 unauthorized / down：重建配置（401 时）并重新拉起该方向；
+    - 全部方向恢复失败：DB 状态纠正为 stopped；
+    - 仅部分方向恢复失败：保持 running，由健康监控继续重试失败方向。
+    """
+    summary = {"checked": 0, "healthy": [], "restarted": [], "stopped": [], "partial": []}
+    try:
+        bots = BotManager.list_all()
+    except Exception as e:
+        print(f"[reconcile] 读取 bot 列表失败: {e}")
+        return summary
+
+    for listed in bots:
+        if listed.get("status") != "running":
+            continue
+        bot_id = listed["id"]
+        with BotManager.lock(bot_id):
+            bot = BotManager.get(bot_id)
+            if not bot or bot.get("status") != "running":
+                continue
+            summary["checked"] += 1
+            sides = get_enabled_sides(bot)
+            if not sides or not bot.get("port"):
+                print(f"[reconcile] bot={bot_id} 无可用端口/方向，状态纠正为 stopped")
+                BotManager._set_status(bot_id, "stopped")
+                summary["stopped"].append(bot_id)
+                continue
+
+            alive_sides = []
+            to_recover = []
+            for side in sides:
+                try:
+                    url = get_bot_url(bot_id, side)
+                except Exception as e:
+                    print(f"[reconcile] bot={bot_id} {side} 获取地址失败: {e}")
+                    to_recover.append((side, None, "down"))
+                    continue
+                probe = FreqtradeClient.probe(url)
+                if probe == "alive":
+                    alive_sides.append(side)
+                    continue
+                try:
+                    port = int(bot["port"]) if side == "long" else int(bot["port"]) + 1
+                    pids = ProcessService.get_port_pids(port)
+                except Exception:
+                    pids = []
+                print(
+                    f"[reconcile] bot={bot_id} {side} 状态异常 probe={probe} "
+                    f"pids={pids}，准备恢复"
+                )
+                to_recover.append((side, url, probe))
+
+            restarted_sides = []
+            failed_sides = []
+            for side, url, probe in to_recover:
+                if not url:
+                    failed_sides.append(side)
+                    continue
+                ok = _restart_bot_side(bot_id, side, url, rebuild_config=(probe == "unauthorized"))
+                if ok:
+                    restarted_sides.append(side)
+                    alive_sides.append(side)
+                else:
+                    failed_sides.append(side)
+
+            if not failed_sides:
+                if restarted_sides:
+                    summary["restarted"].append(bot_id)
+                    print(f"[reconcile] bot={bot_id} 已重新拉起 side={restarted_sides}")
+                else:
+                    summary["healthy"].append(bot_id)
+                continue
+
+            if alive_sides:
+                summary["partial"].append(bot_id)
+                print(
+                    f"[reconcile] bot={bot_id} 部分方向恢复失败 failed={failed_sides}，"
+                    "保持 running 由健康监控重试"
+                )
+            else:
+                BotManager._set_status(bot_id, "stopped")
+                summary["stopped"].append(bot_id)
+                print(f"[reconcile] bot={bot_id} 所有方向恢复失败，状态纠正为 stopped")
+
+    print(f"[reconcile] 启动对账完成: {summary}")
+    return summary
 
 
 def _health_loop():
