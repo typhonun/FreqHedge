@@ -54,7 +54,7 @@
           </span>
         </div>
         <div v-if="accumulate" class="accumulate-row">
-          <span class="field-label">最优最低分</span>
+          <span class="field-label">最优入选分</span>
           <el-input-number
             v-model="optimalMinScore" :min="0" :max="100"
             size="small" controls-position="right" class="num-input short"
@@ -62,7 +62,7 @@
           <span class="accumulate-hint">每轮只新增分数 ≥ 该值的最高分币种；没有达标的就不补位</span>
         </div>
         <div class="filter-hint">
-          白名单容量统一为最大持仓数；普通模式每轮从通过硬过滤的候选中按评分取前 N 个（低分补位也允许），最优模式每轮只取 1 个且需达到最优最低分。已持仓币钉住，未持仓币可被更优候选替换；通过硬过滤的候选不足时实际数量会少于 N 个。
+          白名单容量统一为最大持仓数；普通模式每轮从通过硬过滤的候选中按评分取前 N 个（低分补位也允许），最优模式每轮只取 1 个且需达到最优入选分。已持仓币钉住，未持仓币可被更优候选替换；通过硬过滤的候选不足时实际数量会少于 N 个。
         </div>
       </div>
     </div>

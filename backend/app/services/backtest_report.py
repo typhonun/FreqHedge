@@ -2424,7 +2424,7 @@ def _cfg_grid_rows(configured_grid: dict, effective_grid: dict) -> list[dict]:
         row("扫描器 TopN", scanner_top_n),
         row("扫描目标数", scanner_targets),
         row("最优筛选", lambda g: _cfg_bool_text(_cfg_get(g, "scanner_accumulate"))),
-        row("最优最低分", lambda g: _cfg_value(_cfg_get(g, "scanner_optimal_min_score"))),
+        row("最优入选分", lambda g: _cfg_value(_cfg_get(g, "scanner_optimal_min_score"))),
         row("动态白名单", lambda g: _cfg_bool_text(_cfg_get(g, "dynamic_whitelist"))),
         row("联合止盈换币", lambda g: _cfg_bool_text(_cfg_get(g, "hedge_joint_switch"))),
     ]
@@ -2465,7 +2465,7 @@ def _cfg_dca_rows(configured_params: dict, effective_params: dict) -> list[dict]
         row("扫描器 TopN", top_n),
         row("扫描目标数", targets),
         row("最优筛选", lambda p: _cfg_bool_text(_cfg_get(p, "scanner_accumulate"))),
-        row("最优最低分", lambda p: _cfg_value(_cfg_get(p, "scanner_optimal_min_score"))),
+        row("最优入选分", lambda p: _cfg_value(_cfg_get(p, "scanner_optimal_min_score"))),
     ]
 
 
