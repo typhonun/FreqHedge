@@ -482,14 +482,15 @@ def _run_scanner_download(
 def _download_concurrency() -> int:
     """下载并发上限（同时运行的 freqtrade 子进程数）。
 
-    每个 freqtrade 进程自带交易所限频，并行只放大请求速率、不改变请求内容；
-    默认 2 保守起步，可用 DCATP_DOWNLOAD_WORKERS 调整（建议 <=3 防 429/418）。
-    上限硬顶 3：与实盘共用同一 IP 权重池，超过即显著增加封禁风险。
+    实盘与下载共用同一 IP 权重池(2400次/分钟)。保守默认 1：
+    单进程 ccxt_async rateLimit=200ms 时约 5次/秒，远低于 IP 上限，
+    且给实盘扫描/下单留足余量。可用 DCATP_DOWNLOAD_WORKERS 调高，
+    硬顶 2（多进程请求速率简单相加，必须留安全边际防 429/418）。
     """
     try:
-        return max(1, min(3, int(os.getenv("DCATP_DOWNLOAD_WORKERS", "2") or 2)))
+        return max(1, min(2, int(os.getenv("DCATP_DOWNLOAD_WORKERS", "1") or 1)))
     except (TypeError, ValueError):
-        return 2
+        return 1
 
 
 def _download_workers_for_tasks(tasks: list[dict]) -> int:
@@ -548,10 +549,10 @@ def _run_downloads_parallel(specs: list[dict], run_command) -> tuple[bool, str]:
 
     def _submit_staggered(spec):
         # 分片启动错峰：避免多个 freqtrade 子进程同瞬打满交易所权重窗口，
-        # 总请求量不变，仅降低峰值速率（0.5~1.5s 抖动）。
+        # 总请求量不变，仅降低峰值速率（2~5s 抖动，429 敏感场景加严）。
         import random
         import time as _time
-        _time.sleep(random.uniform(0.5, 1.5))
+        _time.sleep(random.uniform(2.0, 5.0))
         return _run_scanner_download(run_command, **spec)
 
     first_error = None

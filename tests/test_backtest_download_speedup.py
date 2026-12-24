@@ -47,12 +47,12 @@ def test_local_range_cache_detects_file_change(tmp_path: Path):
 
 
 def test_download_workers_for_tasks_adaptive(monkeypatch):
-    monkeypatch.setenv("DCATP_DOWNLOAD_WORKERS", "9")  # 越界应被硬顶 3
+    monkeypatch.setenv("DCATP_DOWNLOAD_WORKERS", "9")  # 越界应被硬顶 2(防同IP 429)
     from app.api.backtest import _download_concurrency, _download_workers_for_tasks
     from app.api.backtest import _shard_tasks_by_pair
-    assert _download_concurrency() == 3
+    assert _download_concurrency() == 2
     many = [{"pair": f"P{i}/USDT:USDT", "timeframe": "4h"} for i in range(10)]
-    assert _download_workers_for_tasks(many) == 3
+    assert _download_workers_for_tasks(many) == 2
     assert _download_workers_for_tasks([]) == 1
     assert _download_workers_for_tasks(many[:2]) == 1
     assert _download_workers_for_tasks([{"pair": "A", "timeframe": "4h"}] * 2) == 1

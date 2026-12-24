@@ -313,6 +313,12 @@ class ConfigService:
                 cfg["exchange"]["password"] = acct["passphrase"]
             cfg["exchange"].setdefault("ccxt_config", {})
             cfg["exchange"].setdefault("ccxt_async_config", {})
+            # 修复：setdefault({}) 后必须补齐限速键，否则 ccxt 用默认
+            # rateLimit(~50ms) 在全市场下载时瞬间打满 IP 2400次/分钟，
+            # 多进程再叠加即 429。统一 200ms(5次/秒/进程) 保守值。
+            cfg["exchange"]["ccxt_config"].setdefault("enableRateLimit", True)
+            cfg["exchange"]["ccxt_async_config"].setdefault("enableRateLimit", True)
+            cfg["exchange"]["ccxt_async_config"].setdefault("rateLimit", 200)
 
         if not cfg["exchange"].get("name"):
             cfg["exchange"]["name"] = "binance"
