@@ -149,16 +149,63 @@ _ensure_table()
 _migrate()
 
 
-def _resolve_exchange_account(base: dict) -> dict:
+_MASKED_SECRET = "***"
+
+
+def _is_masked_secret_value(value) -> bool:
+    return isinstance(value, str) and value.strip() == _MASKED_SECRET
+
+
+def _is_masked_api_key_value(value) -> bool:
+    if not isinstance(value, str):
+        return False
+    value = value.strip()
+    return value == _MASKED_SECRET or value.startswith("****")
+
+
+def _account_has_masked_values(account) -> bool:
+    """检测账户快照是否含脱敏占位值（"***" / "****xxxx"）。"""
+    if not isinstance(account, dict):
+        return False
+    if _is_masked_secret_value(account.get("apiSecret")):
+        return True
+    if _is_masked_secret_value(account.get("passphrase")):
+        return True
+    if _is_masked_api_key_value(account.get("apiKey")):
+        return True
+    return False
+
+
+def _load_bot_exchange_account_raw(bot_id: int):
+    """读取 bots.exchangeAccountJson 原始 JSON（不解密，便于原样保留/幂等重加密）。"""
+    with _conn() as c:
+        row = c.execute(
+            "SELECT exchangeAccountJson FROM bots WHERE id=?", (bot_id,)
+        ).fetchone()
+    if not row:
+        return None
+    data = _parse_json_field(row["exchangeAccountJson"])
+    return data if isinstance(data, dict) else None
+
+
+def _resolve_exchange_account(base: dict, existing: dict | None = None) -> dict:
     """确定写入 bots.exchangeAccountJson 的账户快照。
 
-    优先使用 payload 显式携带的明文 exchangeAccount（如 sync-to-bots 推送）；
-    否则按 exchangeAccountId 从 exchange_accounts 地址簿解析（前端已不回传密钥）。
+    优先级：
+    1) payload 显式携带的完整明文 exchangeAccount（如 sync-to-bots 推送）；
+    2) 按 exchangeAccountId 从 exchange_accounts 地址簿解析（前端已不回传密钥）；
+    3) 以上都不可用时保留原有快照 existing（更新场景），绝不写空覆盖；
+    4) 新建且无可用账户时仅在 payload 为非脱敏的局部快照（如模拟盘 exchange 名）时保留。
+
+    任何含脱敏占位值（"***" / "****xxxx"）的候选一律拒绝入库。
     """
     acct = base.get("exchangeAccount")
-    if isinstance(acct, dict) and acct.get("apiKey") \
-            and acct.get("apiSecret") not in (None, "", "***"):
-        return acct
+    if isinstance(acct, dict):
+        if _account_has_masked_values(acct):
+            print("[bot] 忽略含脱敏占位值的 exchangeAccount，禁止写入 bots.exchangeAccountJson")
+        elif acct.get("apiKey") and acct.get("apiSecret") not in (None, "", _MASKED_SECRET):
+            return dict(acct)
+
     account_id = base.get("exchangeAccountId")
     if account_id:
         try:
@@ -172,10 +219,21 @@ def _resolve_exchange_account(base: dict) -> dict:
             # 账户存在即采用（模拟账户 apiKey 为空也要带上 exchange 名，
             # 否则 config 生成会回退 binance，导致非币安模拟盘行情源错误）
             if creds:
-                return creds
+                if _account_has_masked_values(creds):
+                    print(f"[bot] 账户 {account_id} 解析结果含脱敏值，拒绝入库")
+                else:
+                    return creds
         except Exception as e:
             print(f"[bot] resolve exchange account {account_id} failed: {e}")
-    return acct if isinstance(acct, dict) else {}
+
+    # 查不到/解析失败/脱敏：保留原有账户快照，避免把已有密钥覆盖为空
+    if isinstance(existing, dict) and existing and not _account_has_masked_values(existing):
+        return dict(existing)
+
+    # 新建场景：允许非脱敏的局部账户快照（例如仅带 exchange 名的模拟盘）
+    if isinstance(acct, dict) and not _account_has_masked_values(acct):
+        return dict(acct)
+    return {}
 
 _alloc_lock = threading.Lock()
 
@@ -529,6 +587,9 @@ class BotManager:
         strategy_type = (base.get("strategyType") or "dca")
         long_config_json, short_config_json, grid_config_json, extra_config_json = \
             _split_payload_config(payload, strategy_type)
+        # 更新时先读取原有账户快照（原始加密 JSON），账户查不到时原样保留
+        existing_account = _load_bot_exchange_account_raw(bot_id)
+        account_snapshot = _resolve_exchange_account(base, existing=existing_account)
 
         with _conn() as c:
             c.execute(
@@ -567,7 +628,7 @@ class BotManager:
                     extra_config_json,          # ★ 新增
                     strategy_type,
                     base.get("exchangeAccountId"),
-                    json.dumps(encrypt_account(_resolve_exchange_account(base))),
+                    json.dumps(encrypt_account(account_snapshot)),
                     base.get("tradingMode", BOT_DEFAULTS["tradingMode"]),
                     base.get("marginMode", BOT_DEFAULTS["marginMode"]),
                     int(base.get("hedgeMode", False)),
@@ -592,7 +653,6 @@ class BotManager:
                     int(risk.get("auto_stop_on_tp", RISK_DEFAULTS["auto_stop_on_tp"])),
                     int(risk.get("auto_stop_on_sl", RISK_DEFAULTS["auto_stop_on_sl"])),
                     int(risk.get("auto_stop_on_trail", RISK_DEFAULTS["auto_stop_on_trail"])),
-
                     bot_id,
                 ),
             )
