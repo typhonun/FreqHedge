@@ -661,6 +661,11 @@ class BotManager:
             from app.core import runtime
             runtime.ROUND_INFO_BY_BOT.pop(bot_id, None)
             runtime.clear_exit_reasons(bot_id)
+            try:
+                from app.core.config_manager import ConfigManager
+                ConfigManager.delete_bot_kv_like(f"risk_round_{bot_id}")
+            except Exception as e:
+                print(f"[BotManager] delete risk round kv failed bot={bot_id}: {e}")
 
             with _conn() as c:
                 # 显式释放端口后再删除记录，确保删除流程中断时不会留下端口占用标记。
@@ -708,6 +713,8 @@ class BotManager:
                 from app.core import runtime
                 runtime.ROUND_INFO_BY_BOT.pop(bot_id, None)
                 runtime.clear_exit_reasons(bot_id)
+                from app.core.config_manager import ConfigManager
+                ConfigManager.delete_bot_kv_like(f"risk_round_{bot_id}")
             except Exception as e:
                 print(f"[BotManager] delete_draft clear cache failed bot={bot_id}: {e}")
 
@@ -818,9 +825,9 @@ class BotManager:
                     BotManager._set_status(bot_id, "running")
                     try:
                         from app.services.risk_service import RiskService
-                        RiskService.init_round(bot_id)
+                        RiskService.restore_round(bot_id)
                     except Exception as e:
-                        print(f"[BotManager] init_round 失败 bot={bot_id}: {e}")
+                        print(f"[BotManager] restore_round 失败 bot={bot_id}: {e}")
                 else:
                     # ★ 启动失败 → 改回 stopped
                     BotManager._set_status(bot_id, "stopped")

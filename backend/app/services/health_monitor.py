@@ -78,12 +78,12 @@ def _restart_bot_side(bot_id: int, side: str, url: str, rebuild_config: bool = F
                 # 实例可能已处于 running，/start 返回 4xx 不影响存活判定
                 print(f"[health] bot={bot_id} {side} start_bot 调用异常（若已运行可忽略）: {e}")
 
-            # ★ 新增：重置 risk round
+            # 重启后恢复已持久化的 risk round（无历史状态时才初始化新轮次）
             try:
                 from app.services.risk_service import RiskService
-                RiskService.init_round(bot_id)
+                RiskService.restore_round(bot_id)
             except Exception as e:
-                print(f"[health] init_round 失败 bot={bot_id}: {e}")
+                print(f"[health] restore_round 失败 bot={bot_id}: {e}")
 
             return True
         except Exception as e:

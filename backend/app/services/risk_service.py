@@ -21,10 +21,31 @@ class RiskService:
     RISK_CACHE_TTL = 30  # 30秒缓存
     _combo_cooldown_time = 0
 
-    # ====== 每个 bot 独立的 ROUND_INFO ======
+    # 需要跨后端重启保留的轮次状态字段（写入 bot_kv）
+    _PERSISTED_ROUND_KEYS = (
+        "start_profit",
+        "start_long_closed",
+        "start_short_closed",
+        "start_balance",
+        "peak_profit",
+        "peak_ratio",
+        "trough_profit",
+        "trough_ratio",
+        "trail_active",
+        "trail_direction",
+        "last_tp_time",
+        "global_tp_count",
+        "global_sl_count",
+        "global_trail_count",
+    )
+
     @classmethod
-    def _round_info(cls, bot_id: int) -> dict:
-        return runtime.ROUND_INFO_BY_BOT.setdefault(bot_id, {
+    def _round_key(cls, bot_id: int) -> str:
+        return f"risk_round_{int(bot_id)}"
+
+    @classmethod
+    def _default_round_info(cls) -> dict:
+        return {
             "start_profit": None,
             "start_long_closed": None,
             "start_short_closed": None,
@@ -36,8 +57,64 @@ class RiskService:
             "peak_profit": 0.0, "peak_ratio": 0.0,
             "trough_profit": 0.0, "trough_ratio": 0.0,
             "trail_active": False,
+            "trail_direction": "profit",
             "exiting": False,
-        })
+        }
+
+    @classmethod
+    def _load_persisted_round(cls, bot_id: int):
+        try:
+            from app.core.config_manager import ConfigManager
+
+            data = ConfigManager.get_bot_kv(cls._round_key(bot_id))
+            return data if isinstance(data, dict) else None
+        except Exception as e:
+            logger.warning(f"[Risk] 读取轮次状态失败 bot={bot_id}: {e}")
+            return None
+
+    @classmethod
+    def _save_round(cls, bot_id: int, info: dict | None = None):
+        """把轮次风控状态持久化到 bot_kv，后端重启后可恢复。"""
+        info = info if info is not None else runtime.ROUND_INFO_BY_BOT.get(bot_id)
+        if not isinstance(info, dict):
+            return
+        payload = {key: info.get(key) for key in cls._PERSISTED_ROUND_KEYS}
+        try:
+            from app.core.config_manager import ConfigManager
+
+            ConfigManager.set_bot_kv(cls._round_key(bot_id), payload)
+        except Exception as e:
+            logger.warning(f"[Risk] 持久化轮次状态失败 bot={bot_id}: {e}")
+
+    # ====== 每个 bot 独立的 ROUND_INFO ======
+    @classmethod
+    def _round_info(cls, bot_id: int) -> dict:
+        info = runtime.ROUND_INFO_BY_BOT.get(bot_id)
+        if info is not None:
+            return info
+
+        info = cls._default_round_info()
+        persisted = cls._load_persisted_round(bot_id)
+        if persisted:
+            for key in cls._PERSISTED_ROUND_KEYS:
+                if key in persisted:
+                    info[key] = persisted[key]
+        info["exiting"] = False
+        runtime.ROUND_INFO_BY_BOT[bot_id] = info
+        return info
+
+    @classmethod
+    def restore_round(cls, bot_id: int) -> dict:
+        """启动/重启后恢复已持久化的轮次状态；无历史状态时才初始化新轮次。"""
+        info = cls._round_info(bot_id)
+        if (
+            info.get("start_long_closed") is None
+            or info.get("start_short_closed") is None
+        ):
+            cls.init_round(bot_id)
+            return cls._round_info(bot_id)
+        info["exiting"] = False
+        return info
 
     @classmethod
     def init_round(cls, bot_id: int):
@@ -46,7 +123,17 @@ class RiskService:
         info["start_profit"] = closed["total_closed_profit"] or 0.0
         info["start_long_closed"] = closed["long_closed_profit"] or 0.0
         info["start_short_closed"] = closed["short_closed_profit"] or 0.0
-        info["start_balance"] = PositionService.get_account_summary(bot_id=bot_id).get("total_balance") or 0.0
+        # 账户余额取不到时保留 None（延迟到 calc_round_profit 再初始化），不能置 0，
+        # 否则比例类风控（TP/SL/追踪）会因 round_ratio 恒为 0 而静默失效。
+        start_balance = None
+        try:
+            summary = PositionService.get_account_summary(bot_id=bot_id)
+            total = summary.get("total_balance")
+            if total is not None and float(total) > 0:
+                start_balance = float(total)
+        except Exception as e:
+            logger.warning(f"[Risk] bot={bot_id} 初始化 start_balance 失败: {e}")
+        info["start_balance"] = start_balance
 
         info["round_profit"] = 0.0
         info["round_ratio"] = 0.0
@@ -56,7 +143,9 @@ class RiskService:
         info["trough_profit"] = 0.0
         info["trough_ratio"] = 0.0
         info["trail_active"] = False
+        info["trail_direction"] = "profit"
         info["exiting"] = False
+        cls._save_round(bot_id, info)
 
     @classmethod
     def calc_round_profit(cls, bot_id: int):
@@ -88,12 +177,26 @@ class RiskService:
 
         start_long_closed = info.get("start_long_closed") or 0.0
         start_short_closed = info.get("start_short_closed") or 0.0
-        start_balance = info.get("start_balance") or 0.0
+        start_balance = info.get("start_balance")
+
+        # 延迟初始化：初始化时账户余额不可用（None）则每次计算时尝试补齐；
+        # 补齐成功前比例口径保持不可用（round_ratio=0），不得把 start_balance 写成 0。
+        if not start_balance or float(start_balance) <= 0:
+            try:
+                summary = PositionService.get_account_summary(snapshot, bot_id=bot_id)
+                total = summary.get("total_balance")
+                if total is not None and float(total) > 0:
+                    start_balance = float(total)
+                    info["start_balance"] = start_balance
+                    logger.info(f"[Risk] bot={bot_id} 延迟初始化 start_balance={start_balance}")
+            except Exception as e:
+                logger.warning(f"[Risk] bot={bot_id} 延迟初始化 start_balance 失败: {e}")
+                start_balance = None
 
         long_round = (closed["long_closed_profit"] - start_long_closed) + floating["long_float"]
         short_round = (closed["short_closed_profit"] - start_short_closed) + floating["short_float"]
         round_profit = long_round + short_round
-        round_ratio = round_profit / start_balance * 100 if start_balance else 0.0
+        round_ratio = round_profit / float(start_balance) * 100 if start_balance else 0.0
 
         info["round_profit"] = round_profit
         info["round_ratio"] = round(round_ratio, 2)
@@ -106,6 +209,7 @@ class RiskService:
             info["trough_profit"] = round_profit
         if round_ratio < info.get("trough_ratio", 0.0):
             info["trough_ratio"] = round_ratio
+        cls._save_round(bot_id, info)
 
     @classmethod
     def calc_direction_imbalance(cls):
@@ -250,6 +354,7 @@ class RiskService:
                     auto_stop=risk.get("auto_stop_on_tp", RISK_DEFAULTS["auto_stop_on_tp"]),
                 )
                 info["global_tp_count"] += 1
+                cls._save_round(bot_id, info)
                 return
 
         # ---- 止损 ----
@@ -269,6 +374,7 @@ class RiskService:
                     auto_stop=risk.get("auto_stop_on_sl", RISK_DEFAULTS["auto_stop_on_sl"]),
                 )
                 info["global_sl_count"] += 1
+                cls._save_round(bot_id, info)
                 return
 
         # ---- 追踪止损 ----
@@ -290,11 +396,13 @@ class RiskService:
                         info["trail_direction"] = "profit"
                         info["peak_profit"] = profit
                         info["peak_ratio"] = ratio
+                        cls._save_round(bot_id, info)
                     elif activate < 0 and trough <= activate:
                         info["trail_active"] = True
                         info["trail_direction"] = "loss"
                         info["trough_profit"] = profit
                         info["trough_ratio"] = ratio
+                        cls._save_round(bot_id, info)
 
                 if info.get("trail_active"):
                     direction = info.get("trail_direction", "profit")
@@ -305,6 +413,7 @@ class RiskService:
 
                     if hit:
                         info["global_trail_count"] = info.get("global_trail_count", 0) + 1
+                        cls._save_round(bot_id, info)
                         cls._handle_exit(
                             bot_id, "bot_trail", "单bot追踪止损", "单bot追踪止损",
                             auto_stop=risk.get("auto_stop_on_trail", RISK_DEFAULTS["auto_stop_on_trail"]),
@@ -338,6 +447,7 @@ class RiskService:
             cls.init_round(bot_id)
         finally:
             info["exiting"] = False
+            cls._save_round(bot_id, info)
 
     @classmethod
     def record_exit_events(cls, bot_id: int, event_type: str, message: str):
@@ -607,7 +717,7 @@ class RiskService:
     def monitor(cls):
         logger.info("RiskService 启动（多实例）")
         for bot in list_running_bots():
-            cls.init_round(bot["id"])
+            cls.restore_round(bot["id"])
 
         while True:
             try:
