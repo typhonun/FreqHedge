@@ -8,6 +8,8 @@ import subprocess
 import threading
 import time
 import uuid
+
+from app.services.backtest_perf import PerfRecorder, parse_download_command
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Callable, Dict, Optional
@@ -61,6 +63,7 @@ class BacktestJob:
     _proc: Optional[subprocess.Popen] = None
     _procs: set = field(default_factory=set)
     _lock: threading.Lock = field(default_factory=threading.Lock)
+    perf: PerfRecorder = field(default_factory=PerfRecorder)
 
     def append_log(self, line: str) -> None:
         with self._lock:
@@ -129,6 +132,7 @@ class BacktestJob:
             "progress_total": self.progress_total,
             "log_cursor": self.log_base + len(self.log_lines),
         }
+        data["perf"] = self.perf.summary()
         if include_result:
             data["result"] = _json_safe(self.result)
         return data
@@ -463,6 +467,10 @@ def run_pipeline_async(job: BacktestJob, pipeline_fn):
             if job.status == "cancelled":
                 return {"success": False, "cancelled": True, "stdout": ""}
             job.stage = stage
+            _dl = parse_download_command(cmd)
+            if _dl is not None:
+                job.perf.record_download_call(**_dl)
+            _cmd_start = time.perf_counter()
             job.append_log(f"\n$ {' '.join(str(part) for part in cmd)}\n")
             try:
                 proc = subprocess.Popen(
@@ -567,6 +575,8 @@ def run_pipeline_async(job: BacktestJob, pipeline_fn):
                 job._procs.discard(proc)
                 if job._proc is proc:
                     job._proc = None
+            job.perf.record_stage("freqtrade_download" if _dl is not None else "freqtrade_run_command",
+                                  time.perf_counter() - _cmd_start)
             return {
                 "success": proc.returncode == 0 and job.status != "cancelled",
                 "returncode": proc.returncode,
