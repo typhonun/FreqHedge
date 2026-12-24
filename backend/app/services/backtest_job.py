@@ -51,7 +51,7 @@ class BacktestJob:
     job_id: str
     bot_id: int
     kind: str = "backtest"
-    status: str = "pending"          # pending | running | success | failed | cancelled
+    status: str = "pending"          # pending | queued | running | success | failed | cancelled
     stage: str = "初始化"
     percent: float = 0.0
     started_at: float = field(default_factory=time.time)
@@ -164,6 +164,61 @@ class BacktestJob:
 JOBS: Dict[str, BacktestJob] = {}
 JOBS_LOCK = threading.Lock()
 
+# ── 阶段5：全局回测并发治理（进程级单例）─────────────────
+# 单个 freqtrade 回测为 CPU+内存密集；无上限并发会导致互相抢占、整机变慢
+# 甚至 OOM。信号量限制同时运行的回测 job 数（DCATP_BACKTEST_JOBS，默认1），
+# 等待者状态为 queued（前端可见“排队中”徽标），而非直接启动。
+# 仅限制 backtest kind；download 已由阶段2信号量与本信号量分别治理。
+# queued 的 cancelled 检查在 acquire 超时轮询中完成，避免排队期间无法取消。
+_backtest_semaphore: threading.BoundedSemaphore | None = None
+_backtest_sem_lock = threading.Lock()
+
+
+def _backtest_job_limit() -> int:
+    try:
+        return max(1, int(os.getenv("DCATP_BACKTEST_JOBS", "1") or 1))
+    except (TypeError, ValueError):
+        return 1
+
+
+def get_backtest_semaphore() -> threading.BoundedSemaphore:
+    global _backtest_semaphore
+    with _backtest_sem_lock:
+        if _backtest_semaphore is None:
+            _backtest_semaphore = threading.BoundedSemaphore(_backtest_job_limit())
+        return _backtest_semaphore
+
+
+def reset_backtest_semaphore_for_test() -> None:
+    global _backtest_semaphore
+    with _backtest_sem_lock:
+        _backtest_semaphore = None
+
+
+def _acquire_backtest_slot(job: "BacktestJob") -> bool:
+    """获取回测槽位；等待期间状态置 queued，并轮询 cancelled。
+
+    返回 True=已持槽（调用方负责在 finally 释放）；False=已取消/放弃。
+    """
+    sem = get_backtest_semaphore()
+    job.status = "queued"
+    job.stage = "排队等待（回测并发上限保护）"
+    while True:
+        if job.status == "cancelled":
+            return False
+        if sem.acquire(timeout=2.0):
+            return True
+        if job.status == "cancelled":
+            return False
+
+
+def _release_backtest_slot() -> None:
+    try:
+        get_backtest_semaphore().release()
+    except ValueError:
+        pass
+
+
 # 任务结束回调（如下游数据保留清理），由 backtest.py 注册
 JOB_FINISHED_HOOKS: list = []
 
@@ -266,6 +321,11 @@ def run_job_async(job: BacktestJob, cmd: list, cwd: str, parse_result_fn):
     """
 
     def _worker():
+        _bt_slot = False
+        if job.kind == "backtest":
+            _bt_slot = _acquire_backtest_slot(job)
+            if not _bt_slot:
+                return
         job.status = "running"
         job.stage = "启动 freqtrade"
         job.percent = 5
@@ -445,6 +505,8 @@ def run_job_async(job: BacktestJob, cmd: list, cwd: str, parse_result_fn):
             job.finished_at = time.time()
             job.elapsed = job.finished_at - job.started_at
         finally:
+            if _bt_slot:
+                _release_backtest_slot()
             for path in job.cleanup_paths:
                 try:
                     path.unlink(missing_ok=True)
@@ -462,6 +524,13 @@ def run_pipeline_async(job: BacktestJob, pipeline_fn):
     """Run a sequence of dynamically prepared subprocesses as one visible job."""
 
     def _worker():
+        # 阶段5：pipeline 的 backtest 子命令（纯回测命令）同样受并发槽限制；
+        # 含下载命令的 pipeline 由阶段2下载信号量治理，二者互不叠加等待。
+        _bt_slot = False
+        if job.kind == "backtest":
+            _bt_slot = _acquire_backtest_slot(job)
+            if not _bt_slot:
+                return
         # 阶段2：全局下载信号量（仅下载 job）——与实盘共用同一 IP 权重池，
         # 任意时刻至多 DCATP_DOWNLOAD_JOBS（默认1）个下载 job 在跑。
         _dl_slot = False
@@ -637,6 +706,8 @@ def run_pipeline_async(job: BacktestJob, pipeline_fn):
         finally:
             if _dl_slot:
                 release_global_download()
+            if _bt_slot:
+                _release_backtest_slot()
             for path in job.cleanup_paths:
                 try:
                     path.unlink(missing_ok=True)
