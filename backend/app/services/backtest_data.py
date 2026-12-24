@@ -58,6 +58,22 @@ def _pair_to_filename(pair: str) -> str:
     return pair.replace("/", "_").replace(":", "_")
 
 
+# ── 本地数据区间索引缓存（阶段1速赢）──────────────────────────
+# _get_local_range 每次读 feather 首尾行；下载准备阶段对同一文件重复
+# 读取 N 次（任务构建/分组/进度探测）。以 (size, mtime_ns) 为版本键缓存，
+# 文件不变时零 IO；变化即重读。仅缓存“区间”，不缓存内容——正确性仍以
+# 文件内容签名为准（scanner manifest 用 sha256，不依赖本缓存）。
+_LOCAL_RANGE_CACHE: dict = {}
+_LOCAL_RANGE_CACHE_MAX = 8192
+
+
+def _invalidate_local_range_cache(fpath: Path | None = None) -> None:
+    if fpath is None:
+        _LOCAL_RANGE_CACHE.clear()
+    else:
+        _LOCAL_RANGE_CACHE.pop(str(fpath), None)
+
+
 def _get_local_range(pair: str, timeframe: str,
                      data_dir: Path,
                      candle_type: Optional[str] = None) -> Optional[tuple]:
@@ -66,19 +82,28 @@ def _get_local_range(pair: str, timeframe: str,
     fname = f"{stem}-{timeframe}-{suffix}.feather"
     fpath = data_dir / fname
 
-    if not fpath.exists():
+    try:
+        stat = fpath.stat()
+    except OSError:
         return None
+    key = str(fpath)
+    cached = _LOCAL_RANGE_CACHE.get(key)
+    if cached is not None and cached[0] == stat.st_size and cached[1] == stat.st_mtime_ns:
+        return cached[2]
 
+    result = None
     try:
         df = pd.read_feather(fpath, columns=["date"])
-        if df.empty:
-            return None
-        start = int(df["date"].iloc[0].timestamp())
-        end = int(df["date"].iloc[-1].timestamp())
-        return (start, end)
+        if not df.empty:
+            result = (int(df["date"].iloc[0].timestamp()), int(df["date"].iloc[-1].timestamp()))
     except Exception as e:
         print(f"[check] read feather failed {fpath}: {e}")
         return None
+    if result is not None:
+        if len(_LOCAL_RANGE_CACHE) >= _LOCAL_RANGE_CACHE_MAX:
+            _LOCAL_RANGE_CACHE.clear()
+        _LOCAL_RANGE_CACHE[key] = (stat.st_size, stat.st_mtime_ns, result)
+    return result
 
 
 def _merge_feather_files(pair: str, timeframe: str, data_dir: Path):
@@ -123,6 +148,7 @@ def _merge_feather_files(pair: str, timeframe: str, data_dir: Path):
 
         # 4. 重新写入文件
         df.reset_index(drop=True).to_feather(fpath)
+        _invalidate_local_range_cache(fpath)
         print(f"[merge] 已合并数据: {fname}, 总行数: {len(df)}")
 
         # 5. 清理备份文件
@@ -134,6 +160,7 @@ def _merge_feather_files(pair: str, timeframe: str, data_dir: Path):
         # 如果合并彻底挂了，把备份文件还原回去，防止数据丢失
         if bak_path.exists() and not fpath.exists():
             bak_path.rename(fpath)
+            _invalidate_local_range_cache(fpath)
             print(f"[merge] 恢复备份文件: {fname}")
 
 

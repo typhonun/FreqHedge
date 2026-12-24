@@ -484,11 +484,27 @@ def _download_concurrency() -> int:
 
     每个 freqtrade 进程自带交易所限频，并行只放大请求速率、不改变请求内容；
     默认 2 保守起步，可用 DCATP_DOWNLOAD_WORKERS 调整（建议 <=3 防 429/418）。
+    上限硬顶 3：与实盘共用同一 IP 权重池，超过即显著增加封禁风险。
     """
     try:
-        return max(1, int(os.getenv("DCATP_DOWNLOAD_WORKERS", "2") or 2))
+        return max(1, min(3, int(os.getenv("DCATP_DOWNLOAD_WORKERS", "2") or 2)))
     except (TypeError, ValueError):
         return 2
+
+
+def _download_workers_for_tasks(tasks: list[dict]) -> int:
+    """按待下载任务规模自适应并发（纯调度，不改变请求总量与内容）。
+
+    - 无任务/任务很少（<=2 个 pair 的任务）：1，避免多进程启动与权重峰值。
+    - 任务少于 4 个文件：降为 1。
+    - 否则取 _download_concurrency() 上限。
+    """
+    if not tasks:
+        return 1
+    pairs = {t.get("pair") for t in tasks if t.get("pair")}
+    if len(tasks) < 4 or len(pairs) <= 2:
+        return 1
+    return _download_concurrency()
 
 
 def _shard_tasks_by_pair(tasks: list[dict], workers: int) -> list[list[dict]]:
@@ -516,7 +532,12 @@ def _run_downloads_parallel(specs: list[dict], run_command) -> tuple[bool, str]:
         return True, ""
     if len(specs) == 1:
         return _run_scanner_download(run_command, **specs[0])
-    workers = min(_download_concurrency(), len(specs))
+    # 阶段1：按总待下载规模自适应并发（小任务单进程，大任务封顶并发）
+    total_tasks = sum(len(spec.get("tasks") or []) for spec in specs)
+    if total_tasks < 4:
+        workers = 1
+    else:
+        workers = min(_download_concurrency(), len(specs))
     if workers <= 1:
         for spec in specs:
             ok, error = _run_scanner_download(run_command, **spec)
@@ -525,10 +546,18 @@ def _run_downloads_parallel(specs: list[dict], run_command) -> tuple[bool, str]:
         return True, ""
     from concurrent.futures import ThreadPoolExecutor
 
+    def _submit_staggered(spec):
+        # 分片启动错峰：避免多个 freqtrade 子进程同瞬打满交易所权重窗口，
+        # 总请求量不变，仅降低峰值速率（0.5~1.5s 抖动）。
+        import random
+        import time as _time
+        _time.sleep(random.uniform(0.5, 1.5))
+        return _run_scanner_download(run_command, **spec)
+
     first_error = None
     with ThreadPoolExecutor(max_workers=workers) as executor:
         futures = [
-            executor.submit(_run_scanner_download, run_command, **spec)
+            executor.submit(_submit_staggered, spec)
             for spec in specs
         ]
         for future in futures:
@@ -659,7 +688,7 @@ async def download_data_start(bot_id: int, req: DownloadDataRequest):
                 _task_progress_probe(screen_tasks, data_dir, "筛选数据（4h/1d）"),
             )
             screen_shards = _shard_tasks_by_pair(
-                screen_tasks, _download_concurrency()
+                screen_tasks, _download_workers_for_tasks(screen_tasks)
             )
             screen_specs = [
                 {
@@ -803,7 +832,7 @@ async def download_data_start(bot_id: int, req: DownloadDataRequest):
                         ),
                     )
                     funding_shards = _shard_tasks_by_pair(
-                        funding_tasks, _download_concurrency()
+                        funding_tasks, _download_workers_for_tasks(funding_tasks)
                     )
                     funding_specs = [
                         {

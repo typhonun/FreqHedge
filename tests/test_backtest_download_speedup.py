@@ -1,0 +1,62 @@
+"""阶段1 下载侧速赢项回归：本地区间缓存与自适应并发的纯逻辑测试。
+
+只验证调度/缓存行为不改变任务集合与请求语义；不启动 freqtrade、
+不访问交易所。
+"""
+from pathlib import Path
+
+import pandas as pd
+
+
+def test_local_range_cache_hit_and_invalidate(tmp_path: Path):
+    from app.services.backtest_data import (
+        _get_local_range,
+        _invalidate_local_range_cache,
+    )
+    data_dir = tmp_path / "futures"
+    data_dir.mkdir(parents=True, exist_ok=True)
+    path = data_dir / "BTC_USDT_USDT-4h-futures.feather"
+    dates = pd.date_range("2024-01-01", periods=3, freq="4h", tz="UTC")
+    pd.DataFrame({"date": dates, "open": [1.0] * 3}).to_feather(path)
+    _invalidate_local_range_cache()
+    first = _get_local_range("BTC/USDT:USDT", "4h", data_dir)
+    assert first == (int(dates[0].timestamp()), int(dates[-1].timestamp()))
+    # 文件不变时命中缓存（通过修改缓存值无法感知，故以二次调用结果一致+失效后重读校验）
+    second = _get_local_range("BTC/USDT:USDT", "4h", data_dir)
+    assert second == first
+    _invalidate_local_range_cache(path)
+    assert _get_local_range("BTC/USDT:USDT", "4h", data_dir) == first
+    assert _get_local_range("ETH/USDT:USDT", "4h", data_dir) is None
+
+
+def test_local_range_cache_detects_file_change(tmp_path: Path):
+    from app.services.backtest_data import _get_local_range, _invalidate_local_range_cache
+    data_dir = tmp_path / "futures"
+    data_dir.mkdir(parents=True, exist_ok=True)
+    path = data_dir / "BTC_USDT_USDT-4h-futures.feather"
+    dates = pd.date_range("2024-01-01", periods=2, freq="4h", tz="UTC")
+    pd.DataFrame({"date": dates}).to_feather(path)
+    _invalidate_local_range_cache()
+    first = _get_local_range("BTC/USDT:USDT", "4h", data_dir)
+    # 追加一根并确保 mtime/size 变化，重写后应读到新区间
+    dates2 = pd.date_range("2024-01-01", periods=4, freq="4h", tz="UTC")
+    pd.DataFrame({"date": dates2}).to_feather(path)
+    second = _get_local_range("BTC/USDT:USDT", "4h", data_dir)
+    assert second != first
+    assert second == (int(dates2[0].timestamp()), int(dates2[-1].timestamp()))
+
+
+def test_download_workers_for_tasks_adaptive(monkeypatch):
+    monkeypatch.setenv("DCATP_DOWNLOAD_WORKERS", "9")  # 越界应被硬顶 3
+    from app.api.backtest import _download_concurrency, _download_workers_for_tasks
+    from app.api.backtest import _shard_tasks_by_pair
+    assert _download_concurrency() == 3
+    many = [{"pair": f"P{i}/USDT:USDT", "timeframe": "4h"} for i in range(10)]
+    assert _download_workers_for_tasks(many) == 3
+    assert _download_workers_for_tasks([]) == 1
+    assert _download_workers_for_tasks(many[:2]) == 1
+    assert _download_workers_for_tasks([{"pair": "A", "timeframe": "4h"}] * 2) == 1
+    shards = _shard_tasks_by_pair(many, 3)
+    flat = [t for shard in shards for t in shard]
+    assert sorted(t["pair"] for t in flat) == sorted(t["pair"] for t in many)
+    assert len(shards) == 3
