@@ -3,6 +3,7 @@ import threading
 import time
 import sqlite3
 import traceback
+from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 from app.services.freqtrade_client import FreqtradeClient
 from app.services.process_service import ProcessService
@@ -11,25 +12,34 @@ from app.services.bot_runtime import (
     list_running_bots, get_bot_url, get_bot_db_path, get_enabled_sides,
 )
 
-CHECK_INTERVAL = 30
+# 10s 巡检 + 连续 3 次失败：约 20~30s 发现并恢复进程/API 掉线
+CHECK_INTERVAL = 10
 FAIL_THRESHOLD = 3
+# 巡检并发度：避免单个实例重启等待 30s 阻塞其它实例的健康检查
+HEALTH_MAX_WORKERS = 8
+# 重启失败后的指数退避（避免故障实例每轮巡检反复重启形成风暴）
+RESTART_BACKOFF_BASE = 30
+RESTART_BACKOFF_MAX = 300
 # 401 自动恢复（重建配置+重启）冷却时间：避免配置/环境本身错误时每轮巡检都重启实例
 AUTH_RECOVERY_COOLDOWN = 300
 
 _health_thread = None
 _health_stop = threading.Event()
+_health_state_lock = threading.Lock()
 
 # key = (bot_id, side)
 _health_state = {}
 
 
 def _state(bot_id, side):
-    return _health_state.setdefault((bot_id, side), {
-        "fail": 0, "restarting": False, "last_alive": None,
-        "last_probe_ts": 0, "last_restart_ts": 0, "restart_count": 0,
-        "auth_recovering": False, "last_auth_recovery_ts": 0,
-        "auth_recover_count": 0,
-    })
+    with _health_state_lock:
+        return _health_state.setdefault((bot_id, side), {
+            "fail": 0, "restarting": False, "last_alive": None,
+            "last_probe_ts": 0, "last_restart_ts": 0, "restart_count": 0,
+            "restart_failures": 0, "next_restart_ts": 0,
+            "auth_recovering": False, "last_auth_recovery_ts": 0,
+            "auth_recover_count": 0,
+        })
 
 
 def _has_open_trades(db_path) -> bool:
@@ -114,6 +124,8 @@ def _recover_unauthorized(bot_id: int, side: str, url: str):
         if ok:
             state.pop("unauthorized", None)
             state["fail"] = 0
+            state["restart_failures"] = 0
+            state["next_restart_ts"] = 0
             print(f"[health] bot={bot_id} {side} RPC 401 自动恢复成功")
         else:
             probe = FreqtradeClient.probe(url)
@@ -140,17 +152,11 @@ def _check_one(bot_id: int, side: str):
 
     try:
         url = get_bot_url(bot_id, side)
-        db_path = get_bot_db_path(bot_id, side)
     except Exception as e:
         print(f"[health] skip bot={bot_id} side={side}: {e}")
         return
 
     try:
-        if not _has_open_trades(db_path):
-            state["fail"] = 0
-            state["last_alive"] = None
-            return
-
         try:
             probe = FreqtradeClient.probe(url)
         except Exception:
@@ -171,12 +177,23 @@ def _check_one(bot_id: int, side: str):
 
         if alive:
             state["fail"] = 0
+            state["restart_failures"] = 0
+            state["next_restart_ts"] = 0
             return
 
         state["fail"] += 1
         print(f"[health] bot={bot_id} {side} offline ({state['fail']}/{FAIL_THRESHOLD})")
 
         if state["fail"] < FAIL_THRESHOLD:
+            return
+
+        now = time.time()
+        next_restart_ts = float(state.get("next_restart_ts") or 0)
+        if next_restart_ts and now < next_restart_ts:
+            print(
+                f"[health] bot={bot_id} {side} 重启退避中，剩余 "
+                f"{int(next_restart_ts - now)}s"
+            )
             return
 
         state["restarting"] = True
@@ -186,6 +203,21 @@ def _check_one(bot_id: int, side: str):
             state["last_alive"] = bool(ok)
             state["restart_count"] += 1
             state["last_restart_ts"] = time.time()
+            if ok:
+                state["restart_failures"] = 0
+                state["next_restart_ts"] = 0
+            else:
+                failures = int(state.get("restart_failures") or 0) + 1
+                state["restart_failures"] = failures
+                delay = min(
+                    RESTART_BACKOFF_BASE * (2 ** (failures - 1)),
+                    RESTART_BACKOFF_MAX,
+                )
+                state["next_restart_ts"] = time.time() + delay
+                print(
+                    f"[health] bot={bot_id} {side} 重启失败第 {failures} 次，"
+                    f"{delay}s 后重试"
+                )
         finally:
             state["restarting"] = False
     except Exception as e:
@@ -284,16 +316,50 @@ def reconcile_running_bots_on_startup() -> dict:
     return summary
 
 
+def _collect_health_targets():
+    targets = []
+    try:
+        bots = list_running_bots()
+    except Exception as e:
+        print(f"[health] list running bots failed: {e}")
+        return targets
+    for bot in bots:
+        try:
+            for side in get_enabled_sides(bot):
+                targets.append((bot["id"], side))
+        except Exception as e:
+            print(f"[health] collect targets error bot={bot.get('id')}: {e}")
+    return targets
+
+
+def _run_check_cycle(max_workers: int | None = None):
+    """并发巡检所有运行中 bot 的所有启用方向（含空仓实例）。"""
+    targets = _collect_health_targets()
+    if not targets:
+        return
+    workers = max_workers or min(HEALTH_MAX_WORKERS, len(targets))
+    with ThreadPoolExecutor(
+        max_workers=max(1, workers), thread_name_prefix="freqtrade-health-check"
+    ) as pool:
+        futures = {
+            pool.submit(_check_one, bot_id, side): (bot_id, side)
+            for bot_id, side in targets
+        }
+        for future, (bot_id, side) in futures.items():
+            try:
+                future.result()
+            except Exception as e:
+                print(f"[health] loop error bot={bot_id} side={side}: {e}")
+
+
 def _health_loop():
-    print(f"[health] monitor started (interval={CHECK_INTERVAL}s)")
+    print(
+        f"[health] monitor started (interval={CHECK_INTERVAL}s, "
+        f"fail_threshold={FAIL_THRESHOLD}, workers={HEALTH_MAX_WORKERS})"
+    )
     while not _health_stop.is_set():
         try:
-            for bot in list_running_bots():
-                for side in get_enabled_sides(bot):
-                    try:
-                        _check_one(bot["id"], side)
-                    except Exception as e:
-                        print(f"[health] loop error bot={bot['id']} side={side}: {e}")
+            _run_check_cycle()
         except Exception as e:
             print(f"[health] main loop error: {e}")
             traceback.print_exc()
@@ -319,4 +385,8 @@ def stop_health_monitor():
 
 
 def get_health_state():
-    return {f"{bid}:{side}": dict(s) for (bid, side), s in _health_state.items()}
+    with _health_state_lock:
+        return {
+            f"{bid}:{side}": dict(s)
+            for (bid, side), s in _health_state.items()
+        }
