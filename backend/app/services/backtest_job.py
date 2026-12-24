@@ -10,6 +10,13 @@ import time
 import uuid
 
 from app.services.backtest_perf import PerfRecorder, parse_download_command
+from app.services.backtest_ratelimit import (
+    RateLimitBackoff,
+    is_rate_limit_error,
+    parse_retry_after_seconds,
+    release_global_download,
+    try_acquire_global_download,
+)
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Callable, Dict, Optional
@@ -455,9 +462,22 @@ def run_pipeline_async(job: BacktestJob, pipeline_fn):
     """Run a sequence of dynamically prepared subprocesses as one visible job."""
 
     def _worker():
+        # 阶段2：全局下载信号量（仅下载 job）——与实盘共用同一 IP 权重池，
+        # 任意时刻至多 DCATP_DOWNLOAD_JOBS（默认1）个下载 job 在跑。
+        _dl_slot = False
+        if job.kind == "download":
+            job.stage = "等待下载槽位（限频保护，与实盘共用 IP 权重池）"
+            _dl_slot = try_acquire_global_download()
+            if not _dl_slot and job.status != "cancelled":
+                job.status = "failed"
+                job.error = "等待下载槽位超时，已放弃以保护实盘权重池。"
+                job.finished_at = time.time()
+                _notify_job_finished(job)
+                return
         job.status = "running"
         job.stage = "准备下载任务"
         job.percent = 0
+        _backoff = RateLimitBackoff()
         env = os.environ.copy()
         env["PYTHONUNBUFFERED"] = "1"
         env["PYTHONUTF8"] = "1"
@@ -534,6 +554,14 @@ def run_pipeline_async(job: BacktestJob, pipeline_fn):
                 output.append(line)
                 if len(output) > 1000:
                     output = output[-500:]
+                # 阶段2：限频识别（熔断只记状态+退避等待，不自动重试已启子进程）
+                if _dl is not None and is_rate_limit_error(line):
+                    delay = _backoff.next_delay(parse_retry_after_seconds(line))
+                    job.append_log(f"\n[ratelimit] 检测到 429/418 限频（第 {_backoff.attempts} 次）"
+                                   f"{'，建议等待 ' + str(delay) + 's' if delay is not None else '，已超上限停止新分片'}\n")
+                    if _backoff.exhausted:
+                        proc.terminate()
+                        break
                 job.append_log(line)
                 job.elapsed = time.time() - job.started_at
                 if job.kind == "backtest":
@@ -607,6 +635,8 @@ def run_pipeline_async(job: BacktestJob, pipeline_fn):
             job.error = str(exc)
             job.append_log(f"\n[error] {exc}\n")
         finally:
+            if _dl_slot:
+                release_global_download()
             for path in job.cleanup_paths:
                 try:
                     path.unlink(missing_ok=True)

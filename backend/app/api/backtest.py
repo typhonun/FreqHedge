@@ -946,6 +946,22 @@ async def download_data_start(bot_id: int, req: DownloadDataRequest):
         }
 
     job = create_job(bot_id, kind="download")
+    # 阶段2：权重预算粗估提示（仅提示不拦截；下载与实盘共用同一 IP 权重池）
+    try:
+        from app.services.backtest_ratelimit import estimate_download_weight_hint
+        _hint = estimate_download_weight_hint(
+            len(pairs),
+            len(_download_window_ranges(download_timerange, req.timeframe)),
+            len(tf_list),
+        )
+        job.append_log(
+            f"[RateLimitHint] 预计请求规模 pairs={_hint['pairs_count']} "
+            f"windows={_hint['windows_count']} timeframes={_hint['timeframes_count']} "
+            f"estimated_requests~{_hint['estimated_requests']} level={_hint['level']}。"
+            f"{_hint['hint']}\n"
+        )
+    except Exception:
+        pass
     if hedge.get("missing_peer"):
         job.append_log(
             "[HedgeDraft] 草稿对冲未找到对侧机器人，按固定单币共享钱包回测口径下载"
