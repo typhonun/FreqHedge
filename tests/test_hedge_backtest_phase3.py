@@ -210,6 +210,133 @@ def test_prepare_hedge_joint_config_two_level_tp(monkeypatch, tmp_path):
     assert data["strategy"] == "HedgeGridBacktest"
 
 
+def test_hedge_summary_shows_max_pairs_and_two_level_tp():
+    from app.services.backtest_report import (
+        _build_strategy_config_summary,
+        _format_strategy_config_lines,
+    )
+
+    long_grid = _grid(hedge_side="long")
+    short_grid = _grid(
+        hedge_side="short",
+        hedge_portfolio_tp_enabled=True,
+        hedge_portfolio_tp_mode="amount",
+        hedge_portfolio_tp_amount=20.0,
+        hedge_portfolio_tp_switch=True,
+    )
+    long_bot = {
+        "capital": 1000, "leverage": 5, "maxOpenTrades": 3,
+        "tradingMode": "futures", "marginMode": "cross",
+        "pair": [{"name": "A/USDT:USDT"}],
+        "gridConfig": {"grid": long_grid},
+    }
+    short_bot = {**long_bot, "gridConfig": {"grid": short_grid}}
+    effective_config = {
+        "trading_mode": "futures", "margin_mode": "cross",
+        "dry_run_wallet": 2000, "leverage": 5, "stake_amount": 14.2,
+        "max_open_trades": 6, "position_stacking": True,
+        "strategy": "HedgeGridBacktest",
+        "exchange": {"pair_whitelist": ["A/USDT:USDT", "B/USDT:USDT", "C/USDT:USDT"]},
+        "custom_params": {
+            "hedge_combo": {
+                "target_profit": 0.0,
+                "combo_close_enabled": True,
+                "switch_enabled": True,
+                "max_pairs": 3,
+                "pair_tp_enabled": True,
+                "pair_tp_mode": "ratio",
+                "pair_tp_ratio": 2.0,
+                "pair_tp_amount": 10.0,
+                "pair_tp_switch": True,
+                "portfolio_tp_enabled": True,
+                "portfolio_tp_mode": "amount",
+                "portfolio_tp_ratio": 0.0,
+                "portfolio_tp_amount": 20.0,
+                "portfolio_tp_switch": True,
+            },
+            "hedge_legs": [
+                {"side": "long", "custom_params": {"config": {"grid": long_grid}},
+                 "config": {"max_open_trades": 3}},
+                {"side": "short", "custom_params": {"config": {"grid": short_grid}},
+                 "config": {"max_open_trades": 3}},
+            ],
+        },
+    }
+    hedge_meta = {
+        "target_profit": 0.0,
+        "combo_close_enabled": True,
+        "switch_enabled": True,
+        "max_pairs": 3,
+        "pair_tp_enabled": True,
+        "pair_tp_mode": "ratio",
+        "pair_tp_ratio": 2.0,
+        "pair_tp_amount": 10.0,
+        "pair_tp_switch": True,
+        "portfolio_tp_enabled": True,
+        "portfolio_tp_mode": "amount",
+        "portfolio_tp_ratio": 0.0,
+        "portfolio_tp_amount": 20.0,
+        "portfolio_tp_switch": True,
+    }
+    summary = _build_strategy_config_summary(
+        mode="hedge",
+        strategy="HedgeGridBacktest",
+        legs=[
+            {"side": "long", "label": "多", "bot": long_bot, "configured_grid": long_grid},
+            {"side": "short", "label": "空", "bot": short_bot, "configured_grid": short_grid},
+        ],
+        effective_config=effective_config,
+        hedge=hedge_meta,
+    )
+    groups = summary["groups"]
+    global_rows = {row["label"]: row for row in groups[0]["rows"]}
+
+    max_pairs = global_rows["最大对冲对数"]
+    assert max_pairs["configured"] == "多 3 / 空 3"
+    assert max_pairs["effective"] == "3"
+    assert "多/空两腿" in max_pairs["note"]
+
+    assert global_rows["单币对冲止盈"]["effective"] == "开启（2%）"
+    assert global_rows["单币止盈换币"]["effective"] == "启用"
+    assert global_rows["对冲组合止盈"]["effective"] == "开启（20 USDT）"
+    assert global_rows["对冲组合止盈换币"]["effective"] == "启用"
+
+    text = "\n".join(_format_strategy_config_lines(summary))
+    assert "最大对冲对数" in text
+    assert "单币对冲止盈" in text
+    assert "对冲组合止盈" in text
+
+
+def test_prepare_hedge_joint_config_max_pairs_follows_bot(monkeypatch, tmp_path):
+    from app.api import backtest as bt
+
+    # 腿配置缺失 max_open_trades 时，回退 hedge_meta.max_pairs（来自 bot.maxOpenTrades）
+    long_cfg = {
+        "dry_run_wallet": 500.0,
+        "custom_params": {"config": {"grid": _grid(hedge_side="long")}},
+    }
+    short_cfg = {
+        "dry_run_wallet": 500.0,
+        "custom_params": {"config": {"grid": _grid(hedge_side="short")}},
+    }
+    written = {}
+    monkeypatch.setattr(
+        bt.ConfigService, "read_json",
+        staticmethod(lambda p: long_cfg if "long" in str(p) else short_cfg),
+    )
+    monkeypatch.setattr(
+        bt.ConfigService, "write_json",
+        staticmethod(lambda p, d: written.update({"path": p, "data": d})),
+    )
+    bt._prepare_hedge_joint_config(
+        tmp_path / "long.json", tmp_path / "short.json",
+        {"max_pairs": 4, "combo_close_enabled": True, "switch_enabled": True,
+         "mode_label": "joint_switch"},
+        tmp_path / "report.json",
+    )
+    assert written["data"]["custom_params"]["hedge_combo"]["max_pairs"] == 4
+
+
 def test_load_hedge_combo_report_two_level_events(tmp_path):
     from app.api import backtest as bt
 

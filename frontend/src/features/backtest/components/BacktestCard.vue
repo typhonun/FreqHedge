@@ -280,23 +280,18 @@
           class="bt-hedge__alert"
         >
           <template #title>
-            {{ backtestResult.hedge.switch_enabled
-              ? '共享钱包双腿 + 联合止盈换币（仿真）'
-              : (backtestResult.hedge.combo_close_enabled
-                ? '共享钱包双腿 + 联合止盈平仓（不换币）'
-                : '共享钱包双腿固定单币') }}
+            {{ hedgeAlertTitle }}
           </template>
           <div class="bt-hedge__desc">
-            {{ backtestResult.hedge.switch_enabled
-              ? '单策略同时回测多空两腿，共享同一钱包/时钟/风险敞口；组合利润触达目标时强平全部持仓，双腿空仓后按历史扫描排名换币。'
-              : (backtestResult.hedge.combo_close_enabled
-                ? '单策略同时回测多空两腿，共享同一钱包/时钟/风险敞口；组合利润触达目标时强平全部持仓，按配置不换币。'
-                : '单策略同时回测多空两腿，共享同一钱包/时钟/风险敞口；未启用联合止盈，不模拟平仓换币。') }}
+            {{ hedgeAlertDesc }}
           </div>
-          <div v-if="backtestResult.hedge.group_name || backtestResult.hedge.pair || backtestResult.hedge.switch_enabled || backtestResult.hedge.pair_mode === 'switch_scan' || backtestResult.hedge.temporary" class="bt-hedge__meta">
+          <div class="bt-hedge__meta">
             <span v-if="backtestResult.hedge.temporary">草稿临时配置（未创建机器人）</span>
             <span v-if="backtestResult.hedge.group_name">对冲组：{{ backtestResult.hedge.group_name }}</span>
-            <span v-if="backtestResult.hedge.switch_enabled || backtestResult.hedge.pair_mode === 'switch_scan'">交易对：扫描换币</span>
+            <span v-if="backtestResult.hedge.max_pairs">最多对冲对数：{{ backtestResult.hedge.max_pairs }} 对</span>
+            <span v-if="hedgePairTpText">单币对冲止盈：{{ hedgePairTpText }}</span>
+            <span v-if="hedgePortfolioTpText">对冲组合止盈：{{ hedgePortfolioTpText }}</span>
+            <span v-if="backtestResult.hedge.switch_enabled || backtestResult.hedge.pair_mode === 'switch_scan'">交易对：扫描换币（持仓钉住）</span>
             <span v-else-if="backtestResult.hedge.pair">固定交易对：{{ backtestResult.hedge.pair }}</span>
           </div>
         </el-alert>
@@ -318,9 +313,12 @@
           class="bt-hedge__replay"
         >
           <div class="bt-hedge__replay-title">
-            {{ backtestResult.hedge.combo_replay.simulated ? '联合止盈仿真' : '联合止盈回放' }}：触发 {{ backtestResult.hedge.combo_replay.trigger_count || 0 }} 次
+            {{ backtestResult.hedge.combo_replay.simulated ? '两级止盈仿真' : '联合止盈回放' }}：
+            单对触发 {{ backtestResult.hedge.combo_replay.pair_trigger_count || 0 }} 次 /
+            组合触发 {{ backtestResult.hedge.combo_replay.portfolio_trigger_count || 0 }} 次
+            （合计 {{ backtestResult.hedge.combo_replay.trigger_count || 0 }} 次）
             <span class="bt-hedge__replay-target">
-              （目标 {{ backtestResult.hedge.combo_replay.target_profit }} USDT{{ backtestResult.hedge.combo_replay.simulated ? '' : '，已实现盈亏口径' }}）
+              （最多 {{ backtestResult.hedge.combo_replay.max_pairs || backtestResult.hedge.max_pairs || 1 }} 对{{ backtestResult.hedge.combo_replay.target_profit ? `，组合目标 ${backtestResult.hedge.combo_replay.target_profit} USDT` : '' }}{{ backtestResult.hedge.combo_replay.simulated ? '' : '，已实现盈亏口径' }}）
             </span>
           </div>
           <div
@@ -328,7 +326,7 @@
             class="bt-hedge__replay-empty"
           >
             {{ backtestResult.hedge.combo_replay.simulated
-              ? '回测区间内组合权益未达到目标，未触发联合止盈。'
+              ? '回测区间内单对/组合本轮净利未达到阈值，未触发两级止盈。'
               : '回放区间内组合已实现盈亏未达到目标，未触发联合止盈。' }}
           </div>
           <el-table
@@ -339,6 +337,18 @@
           >
             <el-table-column label="#" width="50" align="center">
               <template #default="{ row }">{{ row.index }}</template>
+            </el-table-column>
+            <el-table-column label="级别" width="80" align="center">
+              <template #default="{ row }">
+                <el-tag :type="row.level === 'pair' ? 'warning' : 'danger'" size="small">
+                  {{ row.level === 'pair' ? '单对' : (row.level === 'portfolio' ? '组合' : '组合') }}
+                </el-tag>
+              </template>
+            </el-table-column>
+            <el-table-column label="交易对" min-width="120">
+              <template #default="{ row }">
+                {{ row.pair || (row.round_pairs && (row.round_pairs.long || []).join(', ')) || '-' }}
+              </template>
             </el-table-column>
             <el-table-column label="触发时间(UTC)" min-width="160">
               <template #default="{ row }">{{ row.time }}</template>
@@ -352,18 +362,28 @@
             </el-table-column>
             <el-table-column label="多腿" min-width="140">
               <template #default="{ row }">
-                {{ (row.legs && row.legs.long && row.legs.long.current_pair) || '-' }}
-                <span class="bt-hedge__leg-state">
-                  {{ row.legs && row.legs.long && row.legs.long.flat ? '空仓' : '持仓' }}
-                </span>
+                <template v-if="row.level === 'pair'">
+                  <span class="bt-hedge__leg-state">该对双腿</span>
+                </template>
+                <template v-else>
+                  {{ (row.legs && row.legs.long && row.legs.long.current_pair) || '-' }}
+                  <span class="bt-hedge__leg-state">
+                    {{ row.legs && row.legs.long && row.legs.long.flat ? '空仓' : '持仓' }}
+                  </span>
+                </template>
               </template>
             </el-table-column>
             <el-table-column label="空腿" min-width="140">
               <template #default="{ row }">
-                {{ (row.legs && row.legs.short && row.legs.short.current_pair) || '-' }}
-                <span class="bt-hedge__leg-state">
-                  {{ row.legs && row.legs.short && row.legs.short.flat ? '空仓' : '持仓' }}
-                </span>
+                <template v-if="row.level === 'pair'">
+                  <span class="bt-hedge__leg-state">该对双腿</span>
+                </template>
+                <template v-else>
+                  {{ (row.legs && row.legs.short && row.legs.short.current_pair) || '-' }}
+                  <span class="bt-hedge__leg-state">
+                    {{ row.legs && row.legs.short && row.legs.short.flat ? '空仓' : '持仓' }}
+                  </span>
+                </template>
               </template>
             </el-table-column>
             <el-table-column label="换币条件" width="120" align="center">
@@ -706,6 +726,43 @@ const equityCurvePoints = bridge('equityCurvePoints')
 const hedgeLegTrades = (leg) => props.jobs.hedgeLegTrades(leg)
 const hedgeLegProfit = (leg) => props.jobs.hedgeLegProfit(leg)
 const hedgeLegProfitText = (leg) => props.jobs.hedgeLegProfitText(leg)
+const hedgeTpText = (enabled, mode, ratio, amount) => {
+  if (!enabled) return '关闭'
+  if (String(mode || 'amount') === 'ratio') return `开启（${Number(ratio || 0).toFixed(2)}%）`
+  return `开启（${Number(amount || 0).toFixed(2)} USDT）`
+}
+const hedgePairTpText = computed(() => {
+  const h = backtestResult.value?.hedge
+  if (!h) return ''
+  return hedgeTpText(h.pair_tp_enabled, h.pair_tp_mode, h.pair_tp_ratio, h.pair_tp_amount)
+    + (h.pair_tp_switch ? ' + 换币' : '')
+})
+const hedgePortfolioTpText = computed(() => {
+  const h = backtestResult.value?.hedge
+  if (!h) return ''
+  return hedgeTpText(
+    h.portfolio_tp_enabled, h.portfolio_tp_mode, h.portfolio_tp_ratio, h.portfolio_tp_amount
+  ) + (h.portfolio_tp_switch ? ' + 换币' : '')
+})
+const hedgeAlertTitle = computed(() => {
+  const h = backtestResult.value?.hedge
+  if (!h) return ''
+  const pairs = h.max_pairs ? `（最多 ${h.max_pairs} 对）` : ''
+  if (h.switch_enabled) return `共享钱包多对双腿${pairs} + 两级止盈 + 换币仿真`
+  if (h.combo_close_enabled) return `共享钱包多对双腿${pairs} + 两级止盈平仓（不换币）`
+  return `共享钱包双腿固定单币${pairs}`
+})
+const hedgeAlertDesc = computed(() => {
+  const h = backtestResult.value?.hedge
+  if (!h) return ''
+  if (h.switch_enabled) {
+    return '单策略同时回测多空两腿，共享同一钱包/时钟/风险敞口；单币/组合两级止盈按本轮增量触发强平，空仓后按历史对冲评分轮换交易对（持仓钉住）。'
+  }
+  if (h.combo_close_enabled) {
+    return '单策略同时回测多空两腿，共享同一钱包/时钟/风险敞口；单币/组合两级止盈按本轮增量触发强平，按配置不换币。'
+  }
+  return '单策略同时回测多空两腿，共享同一钱包/时钟/风险敞口；未启用两级止盈，不模拟平仓换币。'
+})
 // 策略配置已包含在下载的回测报告中，结果页不再重复展示（见 BacktestCard 模板）。
 const handleBacktest = () => props.jobs.handleBacktest()
 const handleCancelBacktest = () => props.jobs.handleCancelBacktest()

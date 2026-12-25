@@ -914,7 +914,7 @@ export function useBacktestJobs(deps) {
     if (labels.length) unsupported.push(`bot 级${labels.join('、')}`)
     if (comboUnsupported) unsupported.push('跨 bot 联合止盈')
     const note = hedgeComboSimulated
-      ? '对冲模式下该联合止盈会由 HedgeGridBacktest 按策略内仿真回放；换币是否执行取决于两腿的「联合止盈换币」开关。'
+      ? '对冲模式下会由 HedgeGridBacktest 按策略内仿真回放单币/组合两级止盈；换币是否执行取决于两腿的「单币止盈换币 / 对冲组合止盈换币」开关。'
       : ''
 
     try {
@@ -1012,11 +1012,12 @@ export function useBacktestJobs(deps) {
       if (data.hedge) {
         const hedge = data.hedge
         const tempLabel = hedge.temporary ? '（草稿临时配置，不创建机器人）' : ''
-        let message = `对冲回测已启动：共享钱包双腿固定单币${tempLabel}`
+        const pairsLabel = hedge.max_pairs ? `（最多 ${hedge.max_pairs} 对）` : ''
+        let message = `对冲回测已启动：共享钱包双腿固定单币${pairsLabel}${tempLabel}`
         if (hedge.switch_enabled) {
-          message = `对冲回测已启动：共享钱包双腿 + 联合止盈平仓 + 换币仿真${tempLabel}`
+          message = `对冲回测已启动：共享钱包多对双腿${pairsLabel} + 两级止盈平仓 + 换币仿真${tempLabel}`
         } else if (hedge.combo_close_enabled) {
-          message = `对冲回测已启动：共享钱包双腿 + 联合止盈平仓（不换币）${tempLabel}`
+          message = `对冲回测已启动：共享钱包多对双腿${pairsLabel} + 两级止盈平仓（不换币）${tempLabel}`
         }
         ElMessage.info({ message, duration: 6000 })
       }

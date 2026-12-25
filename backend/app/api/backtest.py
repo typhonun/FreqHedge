@@ -1268,8 +1268,10 @@ def _prepare_hedge_joint_config(
     config = ConfigService.read_json(long_path)
     short_config = ConfigService.read_json(short_path)
     try:
+        # max_pairs 跟随 bot 的 maxOpenTrades（每腿=交易对数）；配置缺失时回退 hedge_meta
         max_pairs = max(
             1,
+            int(hedge.get("max_pairs") or 1),
             int(config.get("max_open_trades") or 1),
             int(short_config.get("max_open_trades") or 1),
         )
@@ -1513,20 +1515,21 @@ def _finish_hedge_joint_result(
     switch_enabled = bool(hedge.get("switch_enabled"))
     combo_close_enabled = bool(hedge.get("combo_close_enabled"))
     mode_label = hedge.get("mode_label") or ("joint_switch" if switch_enabled else "fixed_shared")
+    max_pairs_note = f"最多 {hedge.get('max_pairs', 1)} 对"
     if switch_enabled:
         note = (
-            "单策略双向回测：多空两腿共享同一钱包/时钟/历史名单；"
-            "联合止盈为策略内仿真（权益触发→combo_tp 强平→空仓后换币）。"
+            f"单策略双向回测（{max_pairs_note}）：多空两腿共享同一钱包/时钟/历史名单；"
+            "两级止盈为策略内仿真（单对/组合本轮增量触发→强平→空仓后换币）。"
         )
     elif combo_close_enabled:
         note = (
-            "单策略双向回测：多空两腿共享同一钱包/时钟/固定交易对；"
-            "联合止盈为策略内仿真（权益触发→combo_tp 强平），按配置不换币。"
+            f"单策略双向回测（{max_pairs_note}）：多空两腿共享同一钱包/时钟/历史名单；"
+            "两级止盈为策略内仿真（单对/组合本轮增量触发→强平），按配置不换币。"
         )
     else:
         note = (
-            "单策略双向回测：多空两腿共享同一钱包/时钟/固定交易对；"
-            "未启用联合止盈，不模拟平仓换币。"
+            f"单策略双向回测（{max_pairs_note}）：多空两腿共享同一钱包/时钟/固定交易对；"
+            "未启用两级止盈，不模拟平仓换币。"
         )
     merge_meta = {
         "mode": mode_label,
@@ -1541,7 +1544,15 @@ def _finish_hedge_joint_result(
         "combo_close_enabled": combo_close_enabled,
         "max_pairs": hedge.get("max_pairs", 1),
         "pair_tp_enabled": hedge.get("pair_tp_enabled", False),
+        "pair_tp_mode": hedge.get("pair_tp_mode"),
+        "pair_tp_ratio": hedge.get("pair_tp_ratio", 0.0),
+        "pair_tp_amount": hedge.get("pair_tp_amount", 0.0),
+        "pair_tp_switch": hedge.get("pair_tp_switch", False),
         "portfolio_tp_enabled": hedge.get("portfolio_tp_enabled", False),
+        "portfolio_tp_mode": hedge.get("portfolio_tp_mode"),
+        "portfolio_tp_ratio": hedge.get("portfolio_tp_ratio", 0.0),
+        "portfolio_tp_amount": hedge.get("portfolio_tp_amount", 0.0),
+        "portfolio_tp_switch": hedge.get("portfolio_tp_switch", False),
         "target_profit": hedge.get("target_profit") if combo_close_enabled else 0.0,
         "shared_wallet": True,
         "temporary": bool(hedge.get("temporary")),
