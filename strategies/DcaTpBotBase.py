@@ -124,6 +124,13 @@ def pure_roi_target(levels, elapsed):
     return None, 0
 
 
+def pure_hedge_should_timed_scan(hedge_group, is_short) -> bool:
+    """对冲定时换币发起判定（纯函数）：仅主腿(long)单边发起，避免两腿重复请求。"""
+    if not hedge_group:
+        return True
+    return not bool(is_short)
+
+
 class DcaTpBotBase(IStrategy):
     """多空共用基类：所有逻辑都在这里，用 self._is_short 判方向"""
 
@@ -1039,8 +1046,10 @@ class DcaTpBotBase(IStrategy):
         try:
             if self._bot_id is None or not self._dynamic_whitelist_enabled():
                 return
-            # 对冲模式恢复定时换币（与单对止盈/组合止盈事件共同驱动）；
-            # 两腿共用组级扫描锁，避免并发扫描。
+            # 对冲模式定时换币仅由主腿(long)单边发起，避免两腿同时判断发请求；
+            # 事件驱动换币（单对/组合止盈）仍由后端 HedgeRiskService 统一触发。
+            if not pure_hedge_should_timed_scan(self._hedge_group(), self._is_short):
+                return
             interval_h = self._dynamic_whitelist_interval_hours()
             if interval_h <= 0:
                 return

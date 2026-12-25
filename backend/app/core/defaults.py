@@ -142,11 +142,11 @@ GRID_DEFAULTS = {
 
     # ★ 对冲专用止盈（与外部 combo 联合止盈解耦，Phase 0）
     # 单币对冲止盈：同一交易对多空两腿合并的本轮净利达标 → 平该对并可选换币
-    "hedge_pair_tp_enabled": False,
+    "hedge_pair_tp_enabled": True,      # 主推：单对止盈 + 定时换币
     "hedge_pair_tp_mode": "ratio",      # 'ratio'（相对该对分配资金%）| 'amount'（USDT）
     "hedge_pair_tp_ratio": 3.0,
     "hedge_pair_tp_amount": 10,
-    "hedge_pair_tp_switch": False,      # 单对止盈后是否换币
+    "hedge_pair_tp_switch": True,       # 单对止盈后是否换币
     # 对冲组合止盈：整组所有交易对合并的本轮净利达标 → 平全组并可选换币
     "hedge_portfolio_tp_enabled": False,
     "hedge_portfolio_tp_mode": "amount",  # 'ratio' | 'amount'

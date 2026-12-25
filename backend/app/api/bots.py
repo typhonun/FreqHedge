@@ -39,6 +39,8 @@ from app.services.bot_hedge import (
     _apply_swap_cost_gate,
     _swap_cooldown_blocked,
     _evolve_hedge_whitelist,
+    _update_hedge_scan_status,
+    _build_hedge_group_status,
     _pair_names_from_bot,
     _rollback_hedge_switch,
     _find_hedge_peer,
@@ -496,6 +498,13 @@ async def grid_runtime(bot_id: int, side: str = Query("long")):
     return {"active": True, **state}
 
 
+@router.get("/{bot_id}/hedge-group-status")
+async def hedge_group_status(bot_id: int):
+    """对冲组动态白名单可观测状态：白名单/上次扫描/钉住/新增/移除/拦截原因/换币时间。"""
+    bot = BotManager.get(bot_id)
+    return _build_hedge_group_status(bot)
+
+
 # =========================================================
 # 动态白名单相关 API
 # =========================================================
@@ -617,6 +626,11 @@ async def dynamic_whitelist_scan(bot_id: int, payload: DynamicWhitelistRequest):
                     "updated_at": now_ts,
                     "closed_pair": closed_pair,
                 })
+                _update_hedge_scan_status(
+                    hedge_group, "deferred_peer_holding",
+                    blocked_reason="peer_holding_pair",
+                    closed_pair=closed_pair, open_pairs=peer_open_pairs,
+                )
                 return {
                     "success": False,
                     "deferred": True,
@@ -693,6 +707,8 @@ async def dynamic_whitelist_scan(bot_id: int, payload: DynamicWhitelistRequest):
             raise HTTPException(400, "扫描器 TopN 配置范围为 0 至 2000")
 
         added_pairs = []
+        hedge_blocked_reason = ""
+        hedge_removed_pairs = []
         if is_hedge_grid:
             score_map = await asyncio.to_thread(
                 scanner.scan_hedge_scores,
@@ -722,6 +738,10 @@ async def dynamic_whitelist_scan(bot_id: int, payload: DynamicWhitelistRequest):
             )
             if not new_whitelist:
                 ConfigManager.set_bot_kv(lock_key, {"scanning": False, "updated_at": _time.time()})
+                _update_hedge_scan_status(
+                    hedge_group, "error", blocked_reason="no_candidate_pair",
+                    closed_pair=closed_pair, open_pairs=open_pairs,
+                )
                 _clear_hedge_pending(hedge_group, "no_candidate_pair", pair=closed_pair or None)
                 return {"success": False, "error": "未找到符合条件的交易对"}
 
@@ -738,23 +758,35 @@ async def dynamic_whitelist_scan(bot_id: int, payload: DynamicWhitelistRequest):
                 baseline, new_whitelist, added_pairs, score_map,
                 closed_pairs=closed_pairs, min_gain=min_gain,
             )
+            cost_gate_blocked = (
+                gated_wl != new_whitelist or gated_added != added_pairs
+            )
             cooldown_blocked = bool(
                 gated_added
                 and _swap_cooldown_blocked(hedge_group, cooldown_min, now_ts)
             )
             if cooldown_blocked:
                 gated_wl, gated_added = list(baseline), []
-            if gated_wl != new_whitelist or gated_added != added_pairs:
+            reasons = []
+            if cost_gate_blocked:
+                reasons.append("cost_gate")
+            if cooldown_blocked:
+                reasons.append("cooldown")
+            hedge_blocked_reason = "+".join(reasons)
+            if hedge_blocked_reason:
                 print(
-                    f"[API] 对冲换币被成本门/冷却拦截，原地重置 | "
-                    f"baseline={baseline} new={new_whitelist} -> keep={gated_wl} "
-                    f"min_gain={min_gain} cooldown_blocked={cooldown_blocked}"
+                    f"[API] 对冲换币被成本门/冷却拦截，原地重置 | group={hedge_group} | "
+                    f"baseline={baseline} new={new_whitelist} -> keep={gated_wl} | "
+                    f"min_gain={min_gain} blocked={hedge_blocked_reason}"
                 )
             new_whitelist, added_pairs = gated_wl, gated_added
+            hedge_removed_pairs = [p for p in baseline if p not in set(new_whitelist)]
             new_pair = added_pairs[0] if added_pairs else new_whitelist[0]
             print(
-                f"[API] 对冲多对扫描 | 新增={added_pairs} | "
-                f"交易对上限={whitelist_cap} | 白名单={new_whitelist}"
+                f"[API] 对冲多对扫描 | group={hedge_group} | 新增={added_pairs} | "
+                f"移除={hedge_removed_pairs} | 钉住(持仓)={sorted(open_pairs)} | "
+                f"交易对上限={whitelist_cap} | 白名单={new_whitelist} | "
+                f"拦截={hedge_blocked_reason or '无'}"
             )
         else:
             # scan() 一次分析全池，scores 覆盖该方向全部已打分候选（硬过滤后）
@@ -920,7 +952,13 @@ async def dynamic_whitelist_scan(bot_id: int, payload: DynamicWhitelistRequest):
                         "applied_at": _time.time(),
                     },
                 )
-                _set_hedge_group_whitelist(hedge_group, new_whitelist, source="dynamic_scan")
+                _set_hedge_group_whitelist(
+                    hedge_group, new_whitelist, source="dynamic_scan",
+                    open_pairs=open_pairs, added_pairs=added_pairs,
+                    removed_pairs=hedge_removed_pairs, closed_pair=closed_pair,
+                    blocked_reason=hedge_blocked_reason,
+                    last_scan_result="unchanged",
+                )
                 _clear_hedge_pending(hedge_group, "unchanged_switch_done", pair=closed_pair or None)
                 reset_pairs = [p for p in baseline if p not in set(new_whitelist)]
                 if closed_pair and closed_pair not in reset_pairs:
@@ -1018,7 +1056,12 @@ async def dynamic_whitelist_scan(bot_id: int, payload: DynamicWhitelistRequest):
                     f"side={peer_side} pairs={new_whitelist} "
                     f"restarted={restarted}/{peer_restarted}"
                 )
-                _set_hedge_group_whitelist(hedge_group, new_whitelist, source="dynamic_scan")
+                _set_hedge_group_whitelist(
+                    hedge_group, new_whitelist, source="dynamic_scan",
+                    open_pairs=open_pairs, added_pairs=added_pairs,
+                    removed_pairs=hedge_removed_pairs, closed_pair=closed_pair,
+                    blocked_reason="", last_scan_result="updated",
+                )
                 _clear_hedge_pending(hedge_group, "switch_done", pair=closed_pair or None)
                 reset_pairs = [p for p in baseline if p not in set(new_whitelist)]
                 if closed_pair and closed_pair not in reset_pairs:

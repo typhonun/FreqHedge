@@ -40,22 +40,68 @@ def _clear_hedge_pending(hedge_group: str, reason: str = "", pair: str | None = 
         print(f"[API] 清除对冲换币挂起标记失败 group={hedge_group}: {e}")
 
 
-def _set_hedge_group_whitelist(hedge_group: str, whitelist: list, source: str = "") -> None:
-    """写入对冲组白名单快照（两腿与后端唯一事实来源）。"""
+def _set_hedge_group_whitelist(
+    hedge_group: str,
+    whitelist: list,
+    source: str = "",
+    *,
+    open_pairs=None,
+    added_pairs=None,
+    removed_pairs=None,
+    closed_pair: str = "",
+    blocked_reason: str = "",
+    last_scan_result: str = "updated",
+) -> None:
+    """写入对冲组白名单快照与扫描可观测信息（两腿与后端唯一事实来源）。"""
     if not hedge_group:
         return
     try:
         import time as _time
+        now = _time.time()
         ConfigManager.set_bot_kv(
             f"hedge_group_whitelist_{hedge_group}",
             {
                 "whitelist": [str(p) for p in (whitelist or []) if p],
-                "updated_at": _time.time(),
+                "updated_at": now,
                 "source": source,
+                "last_scan_at": now,
+                "last_scan_result": last_scan_result or "updated",
+                "open_pairs": sorted(str(p) for p in (open_pairs or []) if p),
+                "added_pairs": [str(p) for p in (added_pairs or []) if p],
+                "removed_pairs": [str(p) for p in (removed_pairs or []) if p],
+                "closed_pair": str(closed_pair or ""),
+                "blocked_reason": str(blocked_reason or ""),
             },
         )
     except Exception as e:
         print(f"[API] 写入对冲组白名单快照失败 group={hedge_group}: {e}")
+
+
+def _update_hedge_scan_status(
+    hedge_group: str,
+    result: str,
+    *,
+    blocked_reason: str = "",
+    closed_pair: str = "",
+    open_pairs=None,
+) -> None:
+    """在未改变白名单的路径（挂起/失败/拦截）上只更新扫描状态字段。"""
+    if not hedge_group:
+        return
+    try:
+        import time as _time
+        key = f"hedge_group_whitelist_{hedge_group}"
+        snap = ConfigManager.get_bot_kv(key)
+        snap = dict(snap) if isinstance(snap, dict) else {}
+        snap.setdefault("whitelist", [])
+        snap["last_scan_at"] = _time.time()
+        snap["last_scan_result"] = str(result or "")
+        snap["blocked_reason"] = str(blocked_reason or "")
+        snap["closed_pair"] = str(closed_pair or "")
+        snap["open_pairs"] = sorted(str(p) for p in (open_pairs or snap.get("open_pairs") or []) if p)
+        ConfigManager.set_bot_kv(key, snap)
+    except Exception as e:
+        print(f"[API] 更新对冲扫描状态失败 group={hedge_group}: {e}")
 
 
 def _get_hedge_group_whitelist(hedge_group: str) -> list:
@@ -68,6 +114,44 @@ def _get_hedge_group_whitelist(hedge_group: str) -> list:
     except Exception:
         pass
     return []
+
+
+def _build_hedge_group_status(bot: dict) -> dict:
+    """汇总对冲组动态白名单可观测状态（供 API 端点与测试复用）。"""
+    if not isinstance(bot, dict):
+        return {"available": False, "error": "bot not found"}
+    grid = ((bot.get("gridConfig") or {}).get("grid") or {})
+    if not grid.get("hedge_mode"):
+        return {"available": False, "reason": "not_hedge"}
+    group = str(grid.get("hedge_group") or f"bot_{bot.get('id')}")
+    snap = ConfigManager.get_bot_kv(f"hedge_group_whitelist_{group}")
+    snap = snap if isinstance(snap, dict) else {}
+    lock = ConfigManager.get_bot_kv(f"hedge_group_scan_lock_{group}")
+    lock = lock if isinstance(lock, dict) else {}
+    meta = ConfigManager.get_bot_kv(f"hedge_swap_meta_{group}")
+    meta = meta if isinstance(meta, dict) else {}
+    try:
+        max_pairs = max(1, int(bot.get("maxOpenTrades") or 1))
+    except (TypeError, ValueError):
+        max_pairs = 1
+    return {
+        "available": True,
+        "group": group,
+        "side": str(grid.get("hedge_side") or ""),
+        "max_pairs": max_pairs,
+        "whitelist": list(snap.get("whitelist") or []),
+        "open_pairs": list(snap.get("open_pairs") or []),
+        "added_pairs": list(snap.get("added_pairs") or []),
+        "removed_pairs": list(snap.get("removed_pairs") or []),
+        "closed_pair": snap.get("closed_pair") or "",
+        "blocked_reason": snap.get("blocked_reason") or "",
+        "last_scan_result": snap.get("last_scan_result") or "",
+        "last_scan_at": snap.get("last_scan_at") or snap.get("updated_at") or 0,
+        "source": snap.get("source") or "",
+        "scanning": bool(lock.get("scanning")),
+        "scan_started_at": lock.get("started_at") or 0,
+        "last_swap_at": meta.get("last_swap_at") or 0,
+    }
 
 
 def _clear_removed_pair_runtime(removed_pairs: list, leg_refs: list) -> None:

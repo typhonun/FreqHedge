@@ -632,6 +632,47 @@
           </el-form-item>
         </div>
 
+        <!-- 对冲组动态白名单可观测状态（编辑已有对冲机器人时展示） -->
+        <div v-if="isScanner && isHedgeMode && hedgeStatus" class="hedge-status-box">
+          <div class="hedge-status-row">
+            <span class="hedge-status-label">组白名单 ({{ hedgeStatus.whitelist.length }}/{{ hedgeStatus.max_pairs }})</span>
+            <span class="hedge-status-value">
+              <template v-if="hedgeStatus.whitelist.length">
+                <el-tag
+                  v-for="p in hedgeStatus.whitelist"
+                  :key="p"
+                  size="small"
+                  :type="hedgeStatus.open_pairs.includes(p) ? 'success' : 'info'"
+                  style="margin: 0 4px 4px 0;"
+                >{{ p }}</el-tag>
+              </template>
+              <span v-else class="text-secondary">尚未扫描</span>
+            </span>
+          </div>
+          <div class="hedge-status-row">
+            <span class="hedge-status-label">上次扫描</span>
+            <span class="hedge-status-value">
+              {{ hedgeStatus.last_scan_at ? formatHedgeTime(hedgeStatus.last_scan_at) : '—' }}
+              <span v-if="hedgeStatus.scanning" class="text-warning">（扫描中…）</span>
+              <span v-if="hedgeScanResultText" class="text-secondary"> · {{ hedgeScanResultText }}</span>
+              <span v-if="hedgeBlockedText" class="text-warning"> · 拦截: {{ hedgeBlockedText }}</span>
+            </span>
+          </div>
+          <div class="hedge-status-row">
+            <span class="hedge-status-label">本次变更</span>
+            <span class="hedge-status-value">
+              <span v-if="hedgeStatus.added_pairs.length">新增: {{ hedgeStatus.added_pairs.join(', ') }}</span>
+              <span v-else class="text-secondary">无新增</span>
+              <span v-if="hedgeStatus.removed_pairs.length"> · 移除: {{ hedgeStatus.removed_pairs.join(', ') }}</span>
+              <span v-if="hedgeStatus.open_pairs.length"> · 钉住(持仓): {{ hedgeStatus.open_pairs.join(', ') }}</span>
+            </span>
+          </div>
+          <div v-if="hedgeStatus.last_swap_at" class="hedge-status-row">
+            <span class="hedge-status-label">上次换币</span>
+            <span class="hedge-status-value">{{ formatHedgeTime(hedgeStatus.last_swap_at) }}</span>
+          </div>
+        </div>
+
         <!-- 行3b（对冲）：换币成本门/冷却 + 单腿护栏 -->
         <div v-if="isScanner && isHedgeMode" class="form-row">
           <el-form-item label="换币最小评分增益" class="form-item-half">
@@ -982,6 +1023,63 @@ const runtimeGrid = ref({ active: false })
 const manualPreviewOverride = ref(false)
 const runtimeSyncReady = ref(false)
 let runtimeGridTimer = null
+
+// ==========================================
+// 对冲组动态白名单可观测状态
+// ==========================================
+const hedgeStatus = ref(null)
+let hedgeStatusTimer = null
+const HEDGE_SCAN_RESULT_TEXT = {
+  updated: '已更新',
+  unchanged: '无变化',
+  deferred_peer_holding: '对侧仍持有待移除对，已挂起',
+  error: '失败',
+}
+const HEDGE_BLOCKED_TEXT = {
+  cost_gate: '成本门未通过（评分增益不足）',
+  cooldown: '换币冷却中',
+  'cost_gate+cooldown': '成本门未通过 + 冷却中',
+  peer_holding_pair: '对侧仍持有该交易对',
+  no_candidate_pair: '无合格候选',
+}
+const hedgeScanResultText = computed(() => {
+  const v = hedgeStatus.value?.last_scan_result
+  if (!v) return ''
+  return HEDGE_SCAN_RESULT_TEXT[v] || v
+})
+const hedgeBlockedText = computed(() => {
+  const v = hedgeStatus.value?.blocked_reason
+  if (!v) return ''
+  return HEDGE_BLOCKED_TEXT[v] || v
+})
+const formatHedgeTime = (ts) => {
+  const n = Number(ts)
+  if (!Number.isFinite(n) || n <= 0) return '—'
+  const ms = n > 1e12 ? n : n * 1000
+  try {
+    return new Date(ms).toLocaleString('zh-CN', { hour12: false })
+  } catch {
+    return new Date(ms).toISOString()
+  }
+}
+const loadHedgeStatus = async () => {
+  if (
+    !isHedgeMode.value ||
+    !props.botId ||
+    Number(props.botId) === 0 ||
+    String(props.botId).trim() === ''
+  ) {
+    hedgeStatus.value = null
+    return
+  }
+  try {
+    const { data } = await axios.get(`${API}/bots/${props.botId}/hedge-group-status`)
+    hedgeStatus.value = data?.available ? data : null
+  } catch (e) {
+    if (e?.response?.status !== 404) console.warn('[loadHedgeStatus] failed', e)
+    hedgeStatus.value = null
+  }
+}
 
 const perGrid = computed(() => {
   const c = props.config?.grid || {}
@@ -1363,13 +1461,17 @@ onMounted(async () => {
   await initDefaultRange()
   await refreshCurrentPrice()
   await refreshRuntimeGrid()
+  await loadHedgeStatus()
   runtimeSyncReady.value = true
   priceRefreshTimer = setInterval(refreshCurrentPrice, PRICE_REFRESH_INTERVAL)
   runtimeGridTimer = setInterval(refreshRuntimeGrid, PRICE_REFRESH_INTERVAL)
+  hedgeStatusTimer = setInterval(loadHedgeStatus, PRICE_REFRESH_INTERVAL)
 })
 
 // 交易对/机器人/方向变化时重新拉取 tick 精度
 watch([() => props.pair, () => props.botId, () => props.direction], loadPricePrecision)
+// 对冲模式/机器人变化时刷新组白名单状态
+watch([() => props.botId, isHedgeMode], loadHedgeStatus)
 
 onBeforeUnmount(() => {
   if (priceRefreshTimer) {
@@ -1379,6 +1481,10 @@ onBeforeUnmount(() => {
   if (runtimeGridTimer) {
     clearInterval(runtimeGridTimer)
     runtimeGridTimer = null
+  }
+  if (hedgeStatusTimer) {
+    clearInterval(hedgeStatusTimer)
+    hedgeStatusTimer = null
   }
   priceRequestId += 1
 })
@@ -1621,11 +1727,11 @@ watch(
         delete g.hedge_joint_switch
       }
       if (g.hedge_portfolio_tp_switch == null) g.hedge_portfolio_tp_switch = false
-      if (g.hedge_pair_tp_enabled == null) g.hedge_pair_tp_enabled = false
+      if (g.hedge_pair_tp_enabled == null) g.hedge_pair_tp_enabled = true
       if (!g.hedge_pair_tp_mode) g.hedge_pair_tp_mode = 'ratio'
       if (g.hedge_pair_tp_ratio == null) g.hedge_pair_tp_ratio = 3.0
       if (g.hedge_pair_tp_amount == null) g.hedge_pair_tp_amount = 10
-      if (g.hedge_pair_tp_switch == null) g.hedge_pair_tp_switch = false
+      if (g.hedge_pair_tp_switch == null) g.hedge_pair_tp_switch = true
       if (g.hedge_portfolio_tp_enabled == null) g.hedge_portfolio_tp_enabled = false
       if (!g.hedge_portfolio_tp_mode) g.hedge_portfolio_tp_mode = 'amount'
       if (g.hedge_portfolio_tp_ratio == null) g.hedge_portfolio_tp_ratio = 3.0
@@ -1998,5 +2104,32 @@ const pairTpHintText = computed(() => {
 .unit-text {
   font-size: 12px;
   color: var(--el-text-color-secondary);
+}
+
+.hedge-status-box {
+  background: var(--el-fill-color-extra-light);
+  border: 1px dashed var(--el-border-color-lighter);
+  border-radius: 6px;
+  padding: 8px 12px;
+  margin-bottom: 10px;
+  font-size: 12px;
+}
+
+.hedge-status-row {
+  display: flex;
+  align-items: flex-start;
+  gap: 8px;
+  line-height: 1.7;
+}
+
+.hedge-status-label {
+  flex: 0 0 130px;
+  color: var(--el-text-color-secondary);
+}
+
+.hedge-status-value {
+  flex: 1;
+  color: var(--el-text-color-regular);
+  word-break: break-all;
 }
 </style>
