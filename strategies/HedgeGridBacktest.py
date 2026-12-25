@@ -1301,9 +1301,11 @@ class HedgeGridBacktest(GridBotBase):
             counterpart_open = has_short if counterpart == "short" else has_long
             counterpart_ok = True
             if not counterpart_open:
+                probe_kwargs = dict(kwargs)
+                probe_kwargs["_hedge_probe"] = True
                 counterpart_ok = self._leg_for_side(counterpart).confirm_trade_entry(
                     pair, order_type, amount, rate, time_in_force, current_time,
-                    entry_tag, counterpart, **kwargs,
+                    entry_tag, counterpart, **probe_kwargs,
                 )
             if not pure_hedge_paired_entry_allowed(
                 True, counterpart_open, counterpart_ok

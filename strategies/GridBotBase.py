@@ -298,6 +298,39 @@ def pure_hedge_leg_guard_cfg(grid):
     }
 
 
+def pure_hedge_immediate_reentry_enabled(grid):
+    """对冲一腿 grid_reduce_full 完全平仓后是否立即重开（纯函数）。"""
+    if not isinstance(grid, dict) or not bool(grid.get("hedge_mode")):
+        return False
+    return bool(grid.get("restart_after_all_tp", False))
+
+
+def pure_grid_time_stop_cfg(grid, guard):
+    """时间止损配置解析（纯函数）：输出独立 source 标签便于报告区分。"""
+    ts = grid.get("time_stop", {}) if isinstance(grid, dict) else {}
+    if isinstance(ts, dict) and bool(ts.get("enable", False)):
+        try:
+            hours = float(ts.get("timeout_hours", 0.0) or 0.0)
+        except (TypeError, ValueError):
+            hours = 0.0
+        if hours > 0 and np.isfinite(hours):
+            rule = str(ts.get("slot_rule", "oldest") or "oldest").strip().lower()
+            if rule not in ("max_loss", "oldest"):
+                rule = "oldest"
+            return {
+                "timeout_hours": hours,
+                "slot_rule": rule,
+                "source": "grid_time_stop",
+            }
+    if guard and guard.get("adverse_max_hold_hours", 0) > 0:
+        return {
+            "timeout_hours": guard["adverse_max_hold_hours"],
+            "slot_rule": "max_loss",
+            "source": "hedge_adverse_timeout",
+        }
+    return {}
+
+
 def pure_hedge_entry_filter_bypass(grid):
     """对冲成对开仓模式：跳过腿方向性入场过滤（纯函数）。"""
     if not isinstance(grid, dict) or not bool(grid.get("hedge_mode")):
@@ -390,6 +423,8 @@ class GridBotBase(DcaTpBotBase):
         self._reduce_stale_count = {}  # {trade_id: int} 减仓单连续无订单回调的K线数
         self._pending_add = {}  # {trade_id: {"idx": list, "timestamp": float}}
         self._full_reduce_retry_after = {}  # {trade_id: unix timestamp}
+        self._hedge_reentry_pending = {}  # {pair: {"ts": unix}} 对冲一腿 grid_reduce_full 后立即重开标记
+        self._time_stop_active = {}  # {trade_id: "grid_time_stop" | "hedge_adverse_timeout"}
         self._margin_limit_active = {}  # {pair: set(['pair','total'])} 保证金占用限制命中状态（用于限频日志）
         self._whitelist_entry_block_logged = set()
         self._stale_data_logged = {}  # {(pair, bucket): True} 行情过期限频日志
@@ -3515,6 +3550,48 @@ class GridBotBase(DcaTpBotBase):
         """
         return pure_hedge_entry_filter_bypass(self._grid_cfg())
 
+    def _hedge_immediate_reentry_enabled(self) -> bool:
+        """对冲一腿 grid_reduce_full 完全平仓后是否立即重开（依赖网格平仓后入场开关）。"""
+        return pure_hedge_immediate_reentry_enabled(self._grid_cfg())
+
+    def _mark_hedge_reentry(self, pair, current_time=None):
+        if not self._hedge_immediate_reentry_enabled() or not pair:
+            return
+        try:
+            ts = current_time.timestamp() if hasattr(current_time, "timestamp") else time.time()
+        except Exception:
+            ts = time.time()
+        self._hedge_reentry_pending[str(pair)] = {"ts": float(ts)}
+
+    def _hedge_reentry_pending_for(self, pair, current_time=None) -> bool:
+        pair_key = str(pair or "")
+        info = self._hedge_reentry_pending.get(pair_key)
+        if not info:
+            return False
+        try:
+            now = (
+                current_time.timestamp()
+                if (current_time is not None and hasattr(current_time, "timestamp"))
+                else time.time()
+            )
+        except Exception:
+            now = time.time()
+        ts = float((info or {}).get("ts") or 0.0)
+        if ts <= 0 or now - ts > 1800:
+            self._hedge_reentry_pending.pop(pair_key, None)
+            return False
+        return True
+
+    def _clear_hedge_reentry(self, pair):
+        self._hedge_reentry_pending.pop(str(pair or ""), None)
+
+    def _current_full_reduce_reason(self, trade) -> str:
+        """整笔平仓原因：时间止损/对冲逆势护栏输出独立标签，便于报告区分。"""
+        source = self._time_stop_active.get(getattr(trade, "id", None))
+        if source in ("grid_time_stop", "hedge_adverse_timeout"):
+            return source
+        return "grid_reduce_full"
+
     def _hedge_exposure_blocks_add(self, trade) -> bool:
         """对冲净敞口带门禁：单对超重侧（含单腿裸仓）禁止继续加仓。
 
@@ -3555,25 +3632,7 @@ class GridBotBase(DcaTpBotBase):
 
     def _grid_time_stop_cfg(self) -> dict:
         """解析 grid.time_stop 配置；未启用时对冲逆势时长护栏可作为兜底。"""
-        g = self._grid_cfg()
-        ts = g.get("time_stop", {}) if isinstance(g, dict) else {}
-        if isinstance(ts, dict) and bool(ts.get("enable", False)):
-            try:
-                hours = float(ts.get("timeout_hours", 0.0) or 0.0)
-            except (TypeError, ValueError):
-                hours = 0.0
-            if hours > 0 and np.isfinite(hours):
-                rule = str(ts.get("slot_rule", "oldest") or "oldest").strip().lower()
-                if rule not in ("max_loss", "oldest"):
-                    rule = "oldest"
-                return {"timeout_hours": hours, "slot_rule": rule}
-        guard = self._hedge_leg_guard_cfg()
-        if guard and guard.get("adverse_max_hold_hours", 0) > 0:
-            return {
-                "timeout_hours": guard["adverse_max_hold_hours"],
-                "slot_rule": "max_loss",
-            }
-        return {}
+        return pure_grid_time_stop_cfg(self._grid_cfg(), self._hedge_leg_guard_cfg())
 
     def _grid_timeout_release_slot(self, trade, positions, rate: float, current_time):
         """长时间无成交时选出一格释放；返回 (idx, entry, slot) 或 None。
@@ -3658,11 +3717,19 @@ class GridBotBase(DcaTpBotBase):
             trade, positions, executable_price, step, lower=lower, upper=upper
         )
         if to_close:
+            self._time_stop_active.pop(getattr(trade, "id", None), None)
             return to_close
         ts_slot = self._grid_timeout_release_slot(
             trade, positions, executable_price, current_time
         )
-        return [ts_slot] if ts_slot is not None else []
+        if ts_slot is not None:
+            ts_cfg = self._grid_time_stop_cfg() or {}
+            self._time_stop_active[getattr(trade, "id", None)] = str(
+                ts_cfg.get("source") or "grid_time_stop"
+            )
+            return [ts_slot]
+        self._time_stop_active.pop(getattr(trade, "id", None), None)
+        return []
 
     def _select_eligible_reduce_slots(self, trade, positions, executable_price: float,
                                       step: float | None = None,
@@ -3794,12 +3861,27 @@ class GridBotBase(DcaTpBotBase):
                     & (dataframe['close'] >= lower)
                     & (dataframe['close'] <= upper)
             )
+            signal_mask = in_range
+            if self._is_backtesting() and self._hedge_immediate_reentry_enabled():
+                # 回测向量化：有效区间内全K线给信号，由 confirm_trade_entry 校验
+                # 价格是否在区间内，或是否存在 grid_reduce_full 后的立即重开标记。
+                signal_mask = valid_bounds
             if self._is_short:
-                dataframe.loc[in_range, col_short] = 1
-                dataframe.loc[in_range, "enter_tag"] = "grid_immediate"
+                dataframe.loc[signal_mask, col_short] = 1
+                dataframe.loc[signal_mask, "enter_tag"] = "grid_immediate"
             else:
-                dataframe.loc[in_range, col_long] = 1
-                dataframe.loc[in_range, "enter_tag"] = "grid_immediate"
+                dataframe.loc[signal_mask, col_long] = 1
+                dataframe.loc[signal_mask, "enter_tag"] = "grid_immediate"
+            # 实盘：对冲一腿 grid_reduce_full 完全平仓后，若启用网格平仓后入场则下一根K线立即重开
+            if pair and not self._is_backtesting() and self._hedge_immediate_reentry_enabled():
+                last_date = dataframe.iloc[-1].get("date") if len(dataframe) else None
+                if self._hedge_reentry_pending_for(pair, last_date):
+                    last_idx = dataframe.index[-1]
+                    if self._is_short:
+                        dataframe.loc[last_idx, col_short] = 1
+                    else:
+                        dataframe.loc[last_idx, col_long] = 1
+                    dataframe.loc[last_idx, "enter_tag"] = "grid_hedge_reentry"
             return dataframe
 
         count = self._cfg_int(g, "grid_count", 0)
@@ -3954,6 +4036,21 @@ class GridBotBase(DcaTpBotBase):
             if self._data_is_stale(pair, current_time):
                 return False
 
+            hedge_immediate = self._hedge_immediate_reentry_enabled()
+            hedge_reentry = bool(
+                hedge_immediate and self._hedge_reentry_pending_for(pair, current_time)
+            )
+            if self._is_backtesting() and hedge_immediate and not hedge_reentry:
+                # 回测全K线信号由 confirm 做区间门禁；立即重开标记可绕过区间限制
+                bounds = self._historical_bounds_at(pair, current_time)
+                if bounds:
+                    try:
+                        _lo, _hi = float(bounds[0]), float(bounds[1])
+                        if not (_lo <= float(rate) <= _hi):
+                            return False
+                    except (TypeError, ValueError, IndexError):
+                        pass
+
             historical_bounds = self._historical_bounds_at(pair, current_time)
             lower, upper = historical_bounds or self._runtime_grid_bounds(pair)
             if upper <= 0 or lower <= 0:
@@ -4088,7 +4185,10 @@ class GridBotBase(DcaTpBotBase):
                 return False
             self._trend_entry_block_logged.discard(f"elastic_block_{pair}")
 
-            self._last_candle_str[pair] = candle_str
+            if not kwargs.get("_hedge_probe"):
+                self._last_candle_str[pair] = candle_str
+                if hedge_reentry:
+                    self._clear_hedge_reentry(pair)
             return True
         except Exception:
             return False
@@ -4663,7 +4763,7 @@ class GridBotBase(DcaTpBotBase):
                         f"格位数={len(positions)}"
                     )
                     return self._request_full_exit(
-                        trade, "grid_reduce_full", current_time,
+                        trade, self._current_full_reduce_reason(trade), current_time,
                         executable_price, trade_stake, kwargs,
                     )
 
@@ -4679,7 +4779,7 @@ class GridBotBase(DcaTpBotBase):
                     self._set(trade, "grid_deferred_reduce", [])
                     self._set(trade, "grid_cleanup_pending", True)
                     return self._request_full_exit(
-                        trade, "grid_reduce_full", current_time,
+                        trade, self._current_full_reduce_reason(trade), current_time,
                         executable_price, trade_stake, kwargs,
                     )
 
@@ -4744,7 +4844,7 @@ class GridBotBase(DcaTpBotBase):
                             f"格位数={len(positions)}"
                         )
                         return self._request_full_exit(
-                            trade, "grid_reduce_full", current_time,
+                            trade, self._current_full_reduce_reason(trade), current_time,
                             executable_price, trade_stake, kwargs,
                         )
 
@@ -5262,9 +5362,16 @@ class GridBotBase(DcaTpBotBase):
                 )
 
             # ---- C. 减仓成交 ----
-            elif reason.startswith("grid_reduce_full") or reason.startswith("grid_reduce_tail_cleanup"):
+            elif (
+                    reason.startswith("grid_reduce_full")
+                    or reason.startswith("grid_reduce_tail_cleanup")
+                    or reason.startswith("grid_time_stop")
+                    or reason.startswith("hedge_adverse_timeout")
+            ):
                 filled_price = entry_price
                 is_tail_cleanup = reason.startswith("grid_reduce_tail_cleanup")
+                is_time_stop_exit = reason.startswith("grid_time_stop") or reason.startswith("hedge_adverse_timeout")
+                self._time_stop_active.pop(getattr(trade, "id", None), None)
                 self._clear_full_reduce_retry(trade)
                 self._clear_full_exit_fallback(trade)
                 self._set(trade, "grid_pending_reduce", [])
@@ -5321,6 +5428,10 @@ class GridBotBase(DcaTpBotBase):
 
                 if is_flat:
                     _g = self._grid_cfg()
+                    # 对冲：一腿 grid_reduce_full 完全平仓后，若启用网格平仓后入场则立即重开该腿；
+                    # 未启用则等待网格触发。时间止损/护栏退出不触发立即重开。
+                    if not is_time_stop_exit and self._hedge_immediate_reentry_enabled():
+                        self._mark_hedge_reentry(trade.pair, current_time)
                     if self._whitelist_refresh_on_close_enabled():
                         logger.info(
                             f"{GRID_TAG} 🏁 {'尾仓清理' if is_tail_cleanup else '碎片尾仓整笔平仓'}后已 flat，"
@@ -5343,8 +5454,13 @@ class GridBotBase(DcaTpBotBase):
                     message="网格尾仓清理" if is_tail_cleanup else "尾仓全平",
                     candle_time=current_time
                 )
-                cleanup_desc = "最后一格尾仓清理" if is_tail_cleanup else "碎片尾仓整笔平仓"
-                logger.info(f"{GRID_TAG} ✖ {cleanup_desc}成交 | 价格={entry_price:.4f}")
+                cleanup_desc = (
+                    "逆势时间止损平仓" if is_time_stop_exit
+                    else ("最后一格尾仓清理" if is_tail_cleanup else "碎片尾仓整笔平仓")
+                )
+                logger.info(
+                    f"{GRID_TAG} ✖ {cleanup_desc}成交 | 价格={entry_price:.4f} | reason={reason}"
+                )
 
             elif reason.startswith("grid_reduce_multi"):
                 self._clear_full_reduce_retry(trade)
@@ -5805,7 +5921,10 @@ class GridBotBase(DcaTpBotBase):
             self._set(trade, "grid_deferred_reduce", [])
         self._clear_full_exit_fallback(trade)
         reason = str(getattr(order, "ft_order_tag", None) or "").strip().lower()
-        if reason.startswith(("grid_reduce_full", "grid_reduce_tail_cleanup", "grid_reduce_cleanup")):
+        if reason.startswith((
+            "grid_reduce_full", "grid_reduce_tail_cleanup", "grid_reduce_cleanup",
+            "grid_time_stop", "hedge_adverse_timeout",
+        )):
             self._schedule_full_reduce_retry(trade, current_time, 60)
         else:
             self._clear_full_reduce_retry(trade)
@@ -5825,7 +5944,10 @@ class GridBotBase(DcaTpBotBase):
             self._set(trade, "grid_deferred_reduce", [])
         self._clear_full_exit_fallback(trade)
         reason = str(getattr(order, "ft_order_tag", None) or "").strip().lower()
-        if reason.startswith(("grid_reduce_full", "grid_reduce_tail_cleanup", "grid_reduce_cleanup")):
+        if reason.startswith((
+            "grid_reduce_full", "grid_reduce_tail_cleanup", "grid_reduce_cleanup",
+            "grid_time_stop", "hedge_adverse_timeout",
+        )):
             self._schedule_full_reduce_retry(trade, current_time, 60)
         else:
             self._clear_full_reduce_retry(trade)

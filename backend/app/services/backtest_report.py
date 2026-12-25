@@ -2849,16 +2849,24 @@ def _build_strategy_config_summary(
                 "note": "超带禁止超重侧继续加仓（单腿状态敞口=1）",
             },
             {
-                "label": "联合止盈目标 (USDT)",
+                "label": "旧联合止盈目标 (USDT)",
                 "configured": _cfg_value(hedge.get("target_profit")),
                 "effective": _cfg_value(combo.get("target_profit", hedge.get("target_profit"))),
                 "note": "旧外部 combo 目标（组合止盈金额兜底）",
             },
             {
-                "label": "联合止盈平仓",
-                "configured": _cfg_bool_text(hedge.get("combo_close_enabled")),
-                "effective": _cfg_bool_text(combo.get("combo_close_enabled", hedge.get("combo_close_enabled"))),
-                "note": "",
+                "label": "单币对冲止盈平仓",
+                "configured": _cfg_bool_text(_leg_grid_value("hedge_pair_tp_enabled")),
+                "effective": _cfg_bool_text(hedge.get("pair_tp_enabled")),
+                "note": "仅双腿同时持仓且本轮净利达标时平该对",
+            },
+            {
+                "label": "对冲组合止盈平仓",
+                "configured": _cfg_bool_text(
+                    _leg_grid_value("hedge_portfolio_tp_enabled")
+                ),
+                "effective": _cfg_bool_text(hedge.get("portfolio_tp_enabled")),
+                "note": "整组本轮净利达标时全平",
             },
             {
                 "label": "对冲组合止盈换币",
@@ -3030,7 +3038,8 @@ def _build_backtest_report_text(job) -> str:
             f"成对开仓: {'开启' if hedge_meta.get('require_paired_entry', True) else '关闭'}；"
             f"超时换出: {'开启' if hedge_meta.get('naked_remove_on_timeout', True) else '关闭'}；"
             f"净敞口带: {_report_number(hedge_meta.get('net_exposure_band'), 2)}",
-            f"- 联合止盈平仓: {'已启用' if combo_close_enabled else '未启用'}",
+            f"- 单币对冲止盈平仓: {'已启用' if pair_tp_enabled else '未启用'}",
+            f"- 对冲组合止盈平仓: {'已启用' if portfolio_tp_enabled else '未启用'}",
             f"- 临时配置回测: {'是（草稿配置，未创建机器人）' if hedge_meta.get('temporary') else '否'}",
             f"- 对冲组: {hedge_meta.get('group_name') or hedge_meta.get('group_id') or '-'}",
             (
@@ -3121,6 +3130,7 @@ def _build_backtest_report_text(job) -> str:
         _normalized_exit_rows(strategy, parsed),
         "退出原因",
     )
+    lines.append("- 说明: force_exit 为回测结束时未平仓位的强制平仓（非策略主动退出）")
     left_open_rows = _normalized_left_open_rows(strategy)
     if left_open_rows:
         _append_group_stats(

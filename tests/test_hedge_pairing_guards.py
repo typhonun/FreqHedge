@@ -297,6 +297,30 @@ def test_pure_hedge_entry_filter_bypass_and_paired_entry():
     assert paired(True, False, False) is False  # 对侧不可入场 → 拒绝单腿
 
 
+def test_pure_hedge_immediate_reentry_and_time_stop_source():
+    reentry = _load_ast_fn(
+        ROOT / "strategies" / "GridBotBase.py",
+        "pure_hedge_immediate_reentry_enabled",
+    )
+    assert reentry({"hedge_mode": True, "restart_after_all_tp": True}) is True
+    assert reentry({"hedge_mode": True, "restart_after_all_tp": False}) is False
+    assert reentry({"hedge_mode": False, "restart_after_all_tp": True}) is False
+
+    ts = _load_ast_fn(
+        ROOT / "strategies" / "GridBotBase.py",
+        "pure_grid_time_stop_cfg",
+    )
+    # 显式 time_stop → grid_time_stop
+    cfg = ts({"time_stop": {"enable": True, "timeout_hours": 6, "slot_rule": "oldest"}}, {})
+    assert cfg["source"] == "grid_time_stop"
+    assert cfg["timeout_hours"] == 6.0
+    # 仅对冲逆势护栏 → hedge_adverse_timeout
+    cfg2 = ts({"time_stop": {"enable": False}}, {"adverse_max_hold_hours": 48.0})
+    assert cfg2["source"] == "hedge_adverse_timeout"
+    assert cfg2["slot_rule"] == "max_loss"
+    assert ts({}, {}) == {}
+
+
 def test_pure_hedge_naked_cooldown_active():
     bt_fn = _load_ast_fn(
         ROOT / "strategies" / "HedgeGridBacktest.py",
@@ -504,3 +528,6 @@ def test_report_hedge_optimal_score_and_portfolio_switch_semantics():
     text = "\n".join(_format_strategy_config_lines(summary))
     assert "对冲组合止盈换币: 未启用" in text
     assert "对冲组合止损: 开启（8%）" in text
+    assert "单币对冲止盈平仓: 启用" in text
+    assert "对冲组合止盈平仓: 未启用" in text
+    assert "联合止盈平仓" not in text

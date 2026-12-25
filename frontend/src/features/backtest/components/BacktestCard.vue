@@ -802,6 +802,12 @@ const exitReasonLabel = (reason) => {
   if (s === 'grid_stop_lower') return '网格跌破下沿'
   if (s === 'grid_stop_upper') return '网格涨破上沿'
   if (s === 'grid_pair_tp') return '单币止盈全平'
+  if (s === 'grid_reduce_full') return '网格止盈全平'
+  if (s === 'grid_reduce_tail_cleanup') return '尾仓清理'
+  if (s === 'grid_time_stop') return '网格时间止损'
+  if (s === 'hedge_adverse_timeout') return '对冲逆势时间止损'
+  if (s === 'hedge_leg_guard_loss') return '对冲单腿浮亏止损'
+  if (s === 'force_exit') return '回测结束强平'
   if (s.startsWith('grid_reduce_lv')) return `网格减仓 格${s.slice(14)}`
   if (s.startsWith('grid_add_lv')) return `网格加仓 格${s.slice(11)}`
   if (s.startsWith('grid_tp_lv')) return `网格止盈 格${s.slice(10)}`
