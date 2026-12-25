@@ -158,6 +158,114 @@ def test_hedge_optimal_min_score_defaults_synced():
     assert GRID_DEFAULTS["scanner_accumulate"] is False
 
 
+def test_temp_hedge_scanner_and_combo_meta():
+    from app.api import backtest as bt
+
+    grid = {
+        "hedge_mode": True,
+        "hedge_group": "g1",
+        "dynamic_whitelist": True,
+        "scanner_accumulate": True,
+        "hedge_optimal_min_score": 68.0,
+        "hedge_pair_tp_enabled": True,
+        "hedge_pair_tp_mode": "ratio",
+        "hedge_pair_tp_ratio": 2.5,
+        "hedge_pair_tp_switch": True,
+        "hedge_portfolio_tp_enabled": True,
+        "hedge_portfolio_tp_mode": "amount",
+        "hedge_portfolio_tp_amount": 30.0,
+        "hedge_portfolio_tp_switch": False,
+    }
+    assert bt._temp_hedge_scanner_enabled(grid) is True
+    assert bt._temp_hedge_scanner_enabled({"hedge_mode": False}) is False
+
+    first_leg = {
+        "pairs": ["A/USDT:USDT", "B/USDT:USDT"],
+        "max_pairs": 2,
+        "scanner_enabled": True,
+        "bot": {
+            "id": 1, "strategyType": "grid", "tradingMode": "futures",
+            "gridConfig": {"grid": grid},
+        },
+    }
+    meta = bt._temp_hedge_combo_meta(first_leg)
+    assert meta["max_pairs"] == 2
+    assert meta["scanner_enabled"] is True
+    assert meta["pair"] == "A/USDT:USDT"
+    assert meta["pairs"] == ["A/USDT:USDT", "B/USDT:USDT"]
+    assert meta["pair_tp_enabled"] is True
+    assert meta["pair_tp_mode"] == "ratio"
+    assert meta["pair_tp_ratio"] == 2.5
+    assert meta["pair_tp_switch"] is True
+    assert meta["portfolio_tp_enabled"] is True
+    assert meta["portfolio_tp_amount"] == 30.0
+    assert meta["portfolio_tp_switch"] is False
+    assert meta["combo_close_enabled"] is True
+    assert meta["switch_enabled"] is True  # pair switch 开启
+    assert meta["mode_label"] == "joint_switch"
+    assert meta["group_name"] == "g1"
+
+
+def test_harden_temp_hedge_config_scanner_vs_fixed():
+    from app.api import backtest as bt
+
+    def _cfg():
+        return {
+            "exchange": {"pair_whitelist": []},
+            "custom_params": {"config": {"grid": {
+                "hedge_mode": True, "dynamic_whitelist": True,
+                "scanner_enabled": True, "pair_tp_enabled": True,
+            }}},
+            "pairlists": [{"method": "StaticPairList"}],
+        }
+
+    cfg_scanner = _cfg()
+    bt._harden_temp_hedge_config(
+        cfg_scanner, "A/USDT:USDT", scanner_enabled=True, pairs=["A/USDT:USDT"]
+    )
+    g = cfg_scanner["custom_params"]["config"]["grid"]
+    assert cfg_scanner["exchange"]["pair_whitelist"] == ["A/USDT:USDT"]
+    assert g["hedge_mode"] is True
+    assert g["dynamic_whitelist"] is True
+    assert g["scanner_enabled"] is True
+    assert g["pair_tp_enabled"] is False
+
+    cfg_fixed = _cfg()
+    bt._harden_temp_hedge_config(cfg_fixed, "A/USDT:USDT", scanner_enabled=False)
+    g2 = cfg_fixed["custom_params"]["config"]["grid"]
+    assert cfg_fixed["exchange"]["pair_whitelist"] == ["A/USDT:USDT"]
+    assert g2["hedge_mode"] is False
+    assert g2["dynamic_whitelist"] is False
+    assert g2["scanner_enabled"] is False
+
+
+def test_hedge_plan_missing_peer_scanner_enabled(monkeypatch):
+    from app.services import backtest_config
+
+    bot = {
+        "id": 1,
+        "pair": [],
+        "maxOpenTrades": 3,
+        "gridConfig": {"grid": {
+            "hedge_mode": True,
+            "hedge_group": "g1",
+            "hedge_side": "long",
+            "dynamic_whitelist": True,
+            "scanner_accumulate": True,
+        }},
+    }
+    monkeypatch.setattr(
+        "app.services.bot_manager.BotManager.list_all",
+        classmethod(lambda cls, **kw: []),
+    )
+    plan = backtest_config._hedge_backtest_plan(bot, 1)
+    assert plan["mode"] == "single"
+    hedge = plan["hedge"]
+    assert hedge["missing_peer"] is True
+    assert hedge["scanner_enabled"] is True
+    assert hedge["pairs"] == []
+
+
 def test_prepare_hedge_joint_config_passes_accumulate_and_hedge_score(monkeypatch, tmp_path):
     from app.api import backtest as bt
 

@@ -940,7 +940,7 @@ export function useBacktestJobs(deps) {
       ElMessage.warning('暂不支持 spot 回测，请切换为合约模式后再试')
       return
     }
-    if (!getBotBaseInfo()?.pair?.length && getPairSelectMode() !== 'scanner') {
+    if (!getBotBaseInfo()?.pair?.length && !['scanner', 'hedge'].includes(getPairSelectMode())) {
       ElMessage.warning('请先选择交易对')
       return
     }
@@ -1160,7 +1160,7 @@ export function useBacktestJobs(deps) {
       ElMessage.warning('暂不支持 spot 回测，请切换为合约模式后再试')
       return
     }
-    if (!getBotBaseInfo()?.pair?.length && getPairSelectMode() !== 'scanner') {
+    if (!getBotBaseInfo()?.pair?.length && !['scanner', 'hedge'].includes(getPairSelectMode())) {
       ElMessage.warning('请先选择交易对')
       return
     }

@@ -34,7 +34,9 @@ from app.services.backtest_config import (
     _combo_profit_groups,
     _download_timeframes,
     _extend_timerange_start,
+    _fetch_circulating_supplies,
     _filter_download_pairs,
+    _pair_mcap_supplies,
     _get_htf_timeframes,
     _get_exchange_account,
     _grid_grid_config,
@@ -610,11 +612,16 @@ async def download_data_start(bot_id: int, req: DownloadDataRequest):
         if not hedge_fixed_pair:
             raise HTTPException(400, "对冲固定单币回测缺少可用交易对。")
     elif hedge.get("missing_peer"):
-        hedge_fixed_pair = hedge.get("pair") or (
-            (_bot_pairs(bot) or [None])[0]
-        )
-        if not hedge_fixed_pair:
-            raise HTTPException(400, "对冲草稿回测缺少可用交易对，请先选择币种。")
+        # 草稿对冲：动态白名单/最优筛选允许空白名单，走全市场扫描下载 + manifest；
+        # 仅非扫描模式才回退固定单对。
+        if hedge.get("scanner_enabled"):
+            hedge_fixed_pair = None
+        else:
+            hedge_fixed_pair = hedge.get("pair") or (
+                (_bot_pairs(bot) or [None])[0]
+            )
+            if not hedge_fixed_pair:
+                raise HTTPException(400, "对冲草稿回测缺少可用交易对，请先选择币种。")
 
     config_path = _prepare_backtest_config(
         bot,
@@ -1811,28 +1818,52 @@ def _normalize_temp_hedge_legs(raw_legs) -> list[dict]:
     return legs
 
 
-def _harden_temp_hedge_config(cfg: dict, pair: str) -> dict:
+def _harden_temp_hedge_config(
+    cfg: dict,
+    pair: str | None,
+    *,
+    scanner_enabled: bool = False,
+    pairs=None,
+) -> dict:
     exchange = cfg.setdefault("exchange", {})
-    exchange["pair_whitelist"] = [pair]
+    exchange["pair_whitelist"] = list(pairs or ([pair] if pair else []))
     exchange["key"] = ""
     exchange["secret"] = ""
     exchange.pop("password", None)
     custom = cfg.setdefault("custom_params", {})
-    custom.pop("historical_scanner_universe", None)
-    custom.pop("historical_scanner_snapshots", None)
-    custom.pop("historical_mcap_supplies", None)
+    if not scanner_enabled:
+        custom.pop("historical_scanner_universe", None)
+        custom.pop("historical_scanner_snapshots", None)
+        custom.pop("historical_mcap_supplies", None)
     inner = custom.get("config") if isinstance(custom.get("config"), dict) else {}
     candidates = [inner.get("grid"), custom.get("grid")]
     for grid_cfg in candidates:
         if isinstance(grid_cfg, dict):
-            grid_cfg["scanner_enabled"] = False
-            grid_cfg["dynamic_whitelist"] = False
-            grid_cfg["hedge_mode"] = False
+            if scanner_enabled:
+                grid_cfg["hedge_mode"] = True
+                grid_cfg["dynamic_whitelist"] = True
+                grid_cfg["scanner_enabled"] = True
+            else:
+                grid_cfg["scanner_enabled"] = False
+                grid_cfg["dynamic_whitelist"] = False
+                grid_cfg["hedge_mode"] = False
             grid_cfg["pair_tp_enabled"] = False
     for pairlist in cfg.get("pairlists", []):
         if isinstance(pairlist, dict) and pairlist.get("method") == "StaticPairList":
             pairlist["allow_inactive"] = True
     return cfg
+
+
+def _temp_hedge_scanner_enabled(grid: dict) -> bool:
+    if not isinstance(grid, dict):
+        return False
+    return bool(
+        grid.get("dynamic_whitelist")
+        or grid.get("scanner_accumulate")
+        or grid.get("scanner_enabled")
+        or grid.get("smart_range_mode")
+        or grid.get("hedge_mode")
+    )
 
 
 def _build_temp_hedge_leg(leg: dict, bot_id: int, timeframe: str, out_dir: Path) -> dict:
@@ -1844,23 +1875,30 @@ def _build_temp_hedge_leg(leg: dict, bot_id: int, timeframe: str, out_dir: Path)
         for item in (base.get("pair") or [])
     ]
     pairs = [pair for pair in pairs if isinstance(pair, str) and pair]
-    if not pairs:
-        raise HTTPException(400, "对冲临时回测缺少交易对，请先选择对冲币种。")
-    pair = pairs[0]
-    base["pair"] = [pair]
-    base["strategyType"] = "grid"
-    base["pairSelectionMode"] = "hedge"
-    base["enableLong"] = side == "long"
-    base["enableShort"] = side == "short"
-    base["maxOpenTrades"] = 1
-    base["hedgeMode"] = True
-    base["tradingMode"] = "futures"
 
     grid_payload = copy.deepcopy(data.get("gridConfig") or {})
     grid = grid_payload.get("grid") if isinstance(grid_payload.get("grid"), dict) else grid_payload
     if not isinstance(grid, dict):
         raise HTTPException(400, "对冲临时回测缺少网格配置。")
     configured_grid = copy.deepcopy(grid)
+    scanner_enabled = _temp_hedge_scanner_enabled(grid)
+
+    if not pairs and not scanner_enabled:
+        raise HTTPException(400, "对冲临时回测缺少交易对，请先选择对冲币种。")
+    pair = pairs[0] if pairs else None
+    try:
+        max_pairs = max(1, int(base.get("maxOpenTrades") or 1))
+    except (TypeError, ValueError):
+        max_pairs = 1
+    base["pair"] = list(pairs)
+    base["strategyType"] = "grid"
+    base["pairSelectionMode"] = "hedge"
+    base["enableLong"] = side == "long"
+    base["enableShort"] = side == "short"
+    base["maxOpenTrades"] = max_pairs
+    base["hedgeMode"] = True
+    base["tradingMode"] = "futures"
+
     grid["hedge_mode"] = True
     grid["hedge_side"] = side
     grid["dynamic_whitelist"] = True
@@ -1879,22 +1917,141 @@ def _build_temp_hedge_leg(leg: dict, bot_id: int, timeframe: str, out_dir: Path)
         db_file=out_dir / f"temp_{side}.sqlite",
     )
     cfg["timeframe"] = timeframe
-    _harden_temp_hedge_config(cfg, pair)
+    _harden_temp_hedge_config(
+        cfg, pair, scanner_enabled=scanner_enabled, pairs=pairs,
+    )
     ConfigService.write_json(out_path, cfg)
     return {
         "bot_id": bot_id,
         "side": side,
         "pair": pair,
+        "pairs": list(pairs),
+        "max_pairs": max_pairs,
+        "scanner_enabled": scanner_enabled,
         "label": f"{base.get('name') or 'hedge-temp'}-{side}",
         "bot": {
+            "id": bot_id,
             "name": base.get("name") or f"hedge-temp-{side}",
             "strategyType": "grid",
+            "pair": list(pairs),
+            "maxOpenTrades": max_pairs,
+            "tradingMode": "futures",
+            "gridConfig": {"grid": copy.deepcopy(grid)},
         },
         "config_path": out_path,
         "configured_grid": configured_grid,
         "cleanup_config": True,
         "cleanup_paths": [out_path, out_dir / f"temp_{side}.sqlite"],
         "excluded_pairs": [],
+        "temporary": True,
+    }
+
+
+def _apply_manifest_to_hedge_temp_config(
+    config_path: Path, manifest: dict, bot: dict, side: str
+) -> None:
+    """把历史扫描 manifest 注入草稿对冲临时腿配置（等价 _prepare_backtest_config 的 manifest 分支）。"""
+    cfg = ConfigService.read_json(config_path)
+    exchange = cfg.setdefault("exchange", {})
+    exchange["pair_whitelist"] = list(manifest.get("selected_union") or [])
+    custom = cfg.setdefault("custom_params", {})
+    custom["historical_scanner_universe"] = manifest.get("candidate_pairs") or []
+    custom["historical_scanner_snapshots"] = manifest.get("snapshot_path")
+    settings = _scanner_filter_settings(bot, side)
+    if settings and settings.get("mcap_top_n", 0) > 0:
+        supply_pairs = manifest.get("candidate_pairs") or []
+        frozen = manifest.get("mcap_supplies") or {}
+        if isinstance(frozen, dict) and frozen:
+            custom["historical_mcap_supplies"] = {
+                pair: frozen[pair] for pair in supply_pairs if pair in frozen
+            }
+        else:
+            supplies = _fetch_circulating_supplies()
+            custom["historical_mcap_supplies"] = (
+                _pair_mcap_supplies(supply_pairs, supplies) if supplies else {}
+            )
+    else:
+        custom.pop("historical_mcap_supplies", None)
+    for pairlist in cfg.get("pairlists", []):
+        if isinstance(pairlist, dict) and pairlist.get("method") == "StaticPairList":
+            pairlist["allow_inactive"] = True
+    ConfigService.write_json(config_path, cfg)
+
+
+def _temp_hedge_combo_meta(first_leg: dict) -> dict:
+    """从草稿对冲网格配置构造两级止盈/换币回测元数据（与实盘字段同口径）。"""
+    grid = _grid_grid_config(first_leg.get("bot") or {})
+    try:
+        pair_tp_enabled = bool(grid.get("hedge_pair_tp_enabled"))
+        pair_tp_mode = str(grid.get("hedge_pair_tp_mode") or "ratio").lower()
+        pair_tp_ratio = float(grid.get("hedge_pair_tp_ratio") or 0.0)
+        pair_tp_amount = float(grid.get("hedge_pair_tp_amount") or 0.0)
+        pair_tp_switch = bool(grid.get("hedge_pair_tp_switch", False))
+        portfolio_tp_enabled = bool(grid.get("hedge_portfolio_tp_enabled"))
+        portfolio_tp_mode = str(grid.get("hedge_portfolio_tp_mode") or "amount").lower()
+        portfolio_tp_ratio = float(grid.get("hedge_portfolio_tp_ratio") or 0.0)
+        portfolio_tp_amount = float(grid.get("hedge_portfolio_tp_amount") or 0.0)
+        portfolio_tp_switch = bool(
+            grid.get("hedge_portfolio_tp_switch", grid.get("hedge_joint_switch", False))
+        )
+    except (TypeError, ValueError):
+        pair_tp_enabled = portfolio_tp_enabled = False
+        pair_tp_mode = portfolio_tp_mode = "amount"
+        pair_tp_ratio = pair_tp_amount = 0.0
+        portfolio_tp_ratio = portfolio_tp_amount = 0.0
+        pair_tp_switch = portfolio_tp_switch = False
+    pair_close_enabled = bool(
+        pair_tp_enabled
+        and (
+            (pair_tp_mode == "ratio" and pair_tp_ratio > 0)
+            or (pair_tp_mode != "ratio" and pair_tp_amount > 0)
+        )
+    )
+    portfolio_close_enabled = bool(
+        portfolio_tp_enabled
+        and (
+            (portfolio_tp_mode == "ratio" and portfolio_tp_ratio > 0)
+            or (portfolio_tp_mode != "ratio" and portfolio_tp_amount > 0)
+        )
+    )
+    combo_close_enabled = bool(pair_close_enabled or portfolio_close_enabled)
+    switch_enabled = bool(
+        (pair_close_enabled and pair_tp_switch)
+        or (portfolio_close_enabled and portfolio_tp_switch)
+    )
+    if switch_enabled:
+        mode_label = "joint_switch"
+    elif combo_close_enabled:
+        mode_label = "combo_close_only"
+    else:
+        mode_label = "fixed_shared"
+    pairs = list(first_leg.get("pairs") or [])
+    max_pairs = max(1, int(first_leg.get("max_pairs") or 1))
+    return {
+        "pair": pairs[0] if pairs else None,
+        "pairs": pairs,
+        "max_pairs": max_pairs,
+        "scanner_enabled": bool(first_leg.get("scanner_enabled")),
+        "mode_label": mode_label,
+        "switch_enabled": switch_enabled,
+        "combo_close_enabled": combo_close_enabled,
+        "target_profit": (
+            portfolio_tp_amount
+            if portfolio_close_enabled and portfolio_tp_mode != "ratio"
+            else 0.0
+        ),
+        "group_name": grid.get("hedge_group") or None,
+        "pair_tp_enabled": pair_close_enabled,
+        "pair_tp_mode": pair_tp_mode,
+        "pair_tp_ratio": pair_tp_ratio,
+        "pair_tp_amount": pair_tp_amount,
+        "pair_tp_switch": pair_tp_switch,
+        "portfolio_tp_enabled": portfolio_close_enabled,
+        "portfolio_tp_mode": portfolio_tp_mode,
+        "portfolio_tp_ratio": portfolio_tp_ratio,
+        "portfolio_tp_amount": portfolio_tp_amount,
+        "portfolio_tp_switch": portfolio_tp_switch,
+        "shared_wallet": True,
         "temporary": True,
     }
 
@@ -1908,43 +2065,53 @@ def _start_temp_hedge_backtest(bot_id: int, req: BacktestRequest, raw_legs, time
             dir=str(FREQTRADE_DIR / "user_data" / "backtest_results"),
         )
     )
-    prepared = []
-    for leg in legs:
-        prepared_leg = _build_temp_hedge_leg(leg, bot_id, timeframe, out_dir)
-        config_path, leg_excluded, leg_cleanup = _preflight_backtest_config(
-            prepared_leg["config_path"], timerange=timerange, timeframe=timeframe
-        )
-        prepared_leg["config_path"] = config_path
-        prepared_leg["excluded_pairs"] = leg_excluded
-        prepared_leg["cleanup_paths"] = list(
-            dict.fromkeys(
-                [*(prepared_leg.get("cleanup_paths") or []), *leg_cleanup, config_path]
+    try:
+        prepared = [
+            _build_temp_hedge_leg(leg, bot_id, timeframe, out_dir) for leg in legs
+        ]
+        scanner_enabled = any(leg.get("scanner_enabled") for leg in prepared)
+        manifest = None
+        if scanner_enabled:
+            for leg in prepared:
+                manifest = _load_scanner_manifest(
+                    leg["bot"], leg["bot_id"], leg["side"], timerange, timeframe
+                )
+                if manifest is not None:
+                    break
+            if manifest is None:
+                raise HTTPException(
+                    400,
+                    "对冲多对/最优筛选回测需要先完成两阶段历史筛选数据下载，"
+                    "请重新点击「下载数据」。",
+                )
+        for leg in prepared:
+            if scanner_enabled:
+                _apply_manifest_to_hedge_temp_config(
+                    leg["config_path"], manifest, leg["bot"], leg["side"]
+                )
+            config_path, leg_excluded, leg_cleanup = _preflight_backtest_config(
+                leg["config_path"], timerange=timerange, timeframe=timeframe
             )
+            leg["config_path"] = config_path
+            leg["excluded_pairs"] = leg_excluded
+            leg["cleanup_paths"] = list(
+                dict.fromkeys(
+                    [*(leg.get("cleanup_paths") or []), *leg_cleanup, config_path]
+                )
+            )
+        if not scanner_enabled and prepared[0].get("pair") != prepared[1].get("pair"):
+            raise HTTPException(400, "对冲临时回测的两条腿必须使用同一交易对")
+        hedge_meta = _temp_hedge_combo_meta(prepared[0])
+        hedge_meta["legs"] = prepared
+        return _start_hedge_backtest(
+            bot_id,
+            req,
+            {"mode": "joint" if scanner_enabled else "fixed", "hedge": hedge_meta},
+            timerange,
         )
-        prepared.append(prepared_leg)
-    if prepared[0].get("pair") != prepared[1].get("pair"):
+    except Exception:
         shutil.rmtree(out_dir, ignore_errors=True)
-        raise HTTPException(400, "对冲临时回测的两条腿必须使用同一交易对")
-    hedge_meta = {
-        "pair": prepared[0].get("pair"),
-        "pairs": [prepared[0].get("pair")] if prepared[0].get("pair") else [],
-        "max_pairs": 1,
-        "scanner_enabled": False,
-        "mode_label": "fixed_shared",
-        "switch_enabled": False,
-        "combo_close_enabled": False,
-        "target_profit": 0.0,
-        "pair_tp_enabled": False,
-        "pair_tp_switch": False,
-        "portfolio_tp_enabled": False,
-        "portfolio_tp_switch": False,
-        "shared_wallet": True,
-        "temporary": True,
-        "legs": prepared,
-    }
-    return _start_hedge_backtest(
-        bot_id, req, {"mode": "fixed", "hedge": hedge_meta}, timerange
-    )
+        raise
 
 
 

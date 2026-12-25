@@ -397,7 +397,8 @@ export function useBotSaveFlow(deps) {
       ElMessage.warning('请输入机器人名称')
       return false
     }
-    if (!botBaseInfo.value.pair?.length && pairSelectMode.value !== 'scanner') {
+    // 多因子 / 对冲（动态白名单）均允许空白名单启动，由扫描器逐步填充
+    if (!botBaseInfo.value.pair?.length && !['scanner', 'hedge'].includes(pairSelectMode.value)) {
       ElMessage.warning('请至少选择一个交易对')
       return false
     }
