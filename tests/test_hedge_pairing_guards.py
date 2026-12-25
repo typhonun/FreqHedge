@@ -287,6 +287,17 @@ def test_pure_hedge_entry_filter_bypass_and_paired_entry():
     assert bypass({"hedge_mode": True, "hedge_require_paired_entry": False}) is False
     assert bypass({"hedge_mode": False, "hedge_require_paired_entry": True}) is False
 
+    range_ok = _load_ast_fn(
+        ROOT / "strategies" / "GridBotBase.py", "pure_hedge_entry_range_ok"
+    )
+    # 立即重开标记允许区间外重开
+    assert range_ok(True, 10.0, 20.0, 25.0) is True
+    assert range_ok(True, 0.0, 0.0, 25.0) is True
+    # 无标记时必须在区间内
+    assert range_ok(False, 10.0, 20.0, 15.0) is True
+    assert range_ok(False, 10.0, 20.0, 25.0) is False
+    assert range_ok(False, 0.0, 20.0, 15.0) is False
+
     paired = _load_ast_fn(
         ROOT / "strategies" / "HedgeGridBacktest.py",
         "pure_hedge_paired_entry_allowed",

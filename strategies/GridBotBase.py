@@ -338,6 +338,21 @@ def pure_hedge_entry_filter_bypass(grid):
     return bool(grid.get("hedge_require_paired_entry", True))
 
 
+def pure_hedge_entry_range_ok(hedge_reentry, lower, upper, rate):
+    """对冲入场区间门禁（纯函数）：立即重开标记可绕过网格区间限制。"""
+    if hedge_reentry:
+        return True
+    try:
+        lo = float(lower or 0.0)
+        hi = float(upper or 0.0)
+        px = float(rate or 0.0)
+    except (TypeError, ValueError):
+        return False
+    if lo <= 0 or hi <= 0 or hi < lo:
+        return False
+    return lo <= px <= hi
+
+
 def pure_hedge_exposure_blocks_add(band, side, info):
     """净敞口带门禁（纯函数）：ratio > band 且本腿为超重侧 → 禁止继续加仓。"""
     try:
@@ -3863,9 +3878,15 @@ class GridBotBase(DcaTpBotBase):
             )
             signal_mask = in_range
             if self._is_backtesting() and self._hedge_immediate_reentry_enabled():
-                # 回测向量化：有效区间内全K线给信号，由 confirm_trade_entry 校验
-                # 价格是否在区间内，或是否存在 grid_reduce_full 后的立即重开标记。
-                signal_mask = valid_bounds
+                # 回测向量化：区间内多空都发信号（由 confirm 校验区间/立即重开标记）；
+                # 区间外只发顺势一侧（下破只发空、上破只发多），保证平仓腿在区间外
+                # 重开时不会因同根双方向调度被顺延，能在下一根 K 线立即入场。
+                below = valid_bounds & (dataframe['close'] < lower)
+                above = valid_bounds & (dataframe['close'] > upper)
+                if self._is_short:
+                    signal_mask = in_range | below
+                else:
+                    signal_mask = in_range | above
             if self._is_short:
                 dataframe.loc[signal_mask, col_short] = 1
                 dataframe.loc[signal_mask, "enter_tag"] = "grid_immediate"
@@ -4040,20 +4061,12 @@ class GridBotBase(DcaTpBotBase):
             hedge_reentry = bool(
                 hedge_immediate and self._hedge_reentry_pending_for(pair, current_time)
             )
-            if self._is_backtesting() and hedge_immediate and not hedge_reentry:
-                # 回测全K线信号由 confirm 做区间门禁；立即重开标记可绕过区间限制
-                bounds = self._historical_bounds_at(pair, current_time)
-                if bounds:
-                    try:
-                        _lo, _hi = float(bounds[0]), float(bounds[1])
-                        if not (_lo <= float(rate) <= _hi):
-                            return False
-                    except (TypeError, ValueError, IndexError):
-                        pass
 
             historical_bounds = self._historical_bounds_at(pair, current_time)
             lower, upper = historical_bounds or self._runtime_grid_bounds(pair)
-            if upper <= 0 or lower <= 0:
+            # 一腿 grid_reduce_full 后的立即重开标记：允许在网格区间外直接重开
+            # （否则价格离开区间后该腿会长期无法重开，形成单腿裸奔）
+            if not pure_hedge_entry_range_ok(hedge_reentry, lower, upper, rate):
                 return False
 
             try:
@@ -4065,9 +4078,6 @@ class GridBotBase(DcaTpBotBase):
                 for t in open_trades
             )
             if same_side_open:
-                return False
-
-            if rate < lower or rate > upper:
                 return False
 
             # ★★★ 新增：最小名义价值预校验
