@@ -3,7 +3,7 @@
 from fastapi import HTTPException
 
 from app.core.config_manager import ConfigManager
-from app.core.defaults import normalize_grid_trend_filter
+from app.core.defaults import normalize_grid_trend_filter, normalize_hedge_tp_config
 from app.services.bot_manager import BotManager
 from app.services.exchange_service import ExchangeService
 
@@ -75,6 +75,7 @@ def _normalize_grid_trend_filter(data: dict) -> dict:
     grid = ((data.get("gridConfig") or {}).get("grid") or {})
     if isinstance(grid, dict):
         normalize_grid_trend_filter(grid)
+        normalize_hedge_tp_config(grid)
     return data
 
 
@@ -129,7 +130,14 @@ def _normalize_manual_grid_config(data: dict) -> dict:
     grid["total_margin_limit_enable"] = False
     grid["hedge_mode"] = False
     grid.pop("smart_range_mode", None)
-    for key in ("hedge_side", "hedge_group", "hedge_peer_id", "hedge_joint_switch"):
+    for key in (
+        "hedge_side", "hedge_group", "hedge_peer_id", "hedge_joint_switch",
+        "hedge_pair_tp_enabled", "hedge_pair_tp_mode", "hedge_pair_tp_ratio",
+        "hedge_pair_tp_amount", "hedge_pair_tp_switch",
+        "hedge_portfolio_tp_enabled", "hedge_portfolio_tp_mode",
+        "hedge_portfolio_tp_ratio", "hedge_portfolio_tp_amount",
+        "hedge_portfolio_tp_switch",
+    ):
         grid.pop(key, None)
     return data
 
@@ -159,9 +167,21 @@ def _clear_manual_grid_kv(bot_id: int, data: dict, previous_bot: dict | None = N
         )
 
     if group:
-        key = f"hedge_pending_switch_{group}"
-        ConfigManager.set_bot_kv(key, None)
-        cleared.append(key)
+        for key in (
+            f"hedge_pending_switch_{group}",
+            f"hedge_group_lock_{group}",
+            f"hedge_portfolio_round_{group}",
+        ):
+            ConfigManager.set_bot_kv(key, None)
+            cleared.append(key)
+        cleared.append(
+            f"hedge_pair_round_{group}_*("
+            f"{ConfigManager.delete_bot_kv_like(f'hedge_pair_round_{group}_%')})"
+        )
+        cleared.append(
+            f"hedge_pair_lock_{group}_*("
+            f"{ConfigManager.delete_bot_kv_like(f'hedge_pair_lock_{group}_%')})"
+        )
 
     print(f"[manual-grid] 已清理动态白名单/换币运行态 bot={bot_id}: {cleared}")
 

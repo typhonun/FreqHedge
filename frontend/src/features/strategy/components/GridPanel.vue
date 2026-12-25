@@ -540,12 +540,12 @@
           </el-form-item>
         </div>
 
-        <!-- 行3（对冲）：联合止盈换币 -->
+        <!-- 行3（对冲）：对冲组合止盈换币 -->
         <div v-if="isScanner && isHedgeMode" class="form-row">
-          <el-form-item label="联合止盈换币" class="form-item-half">
+          <el-form-item label="对冲组合止盈换币" class="form-item-half">
             <div class="input-with-icon">
-              <el-switch v-model="config.grid.hedge_joint_switch" />
-              <el-tooltip placement="top" effect="dark" content="开启：组合风控「联合止盈」达标统一平仓后，重新扫描并同步切换对冲币；关闭：不自动换币">
+              <el-switch v-model="config.grid.hedge_portfolio_tp_switch" />
+              <el-tooltip placement="top" effect="dark" content="开启：对冲组合止盈达标统一平仓后，重新扫描并同步切换对冲币；关闭：不自动换币。与外部「联合止盈风控」解耦，仅作用于本对冲组">
                 <el-icon class="section-label__info"><InfoFilled /></el-icon>
               </el-tooltip>
             </div>
@@ -1483,7 +1483,23 @@ watch(
       g.dynamic_whitelist = true
       g.pair_tp_enabled = false
       g.total_margin_limit_enable = false
-      if (g.hedge_joint_switch == null) g.hedge_joint_switch = false
+      // 旧配置迁移：hedge_joint_switch -> hedge_portfolio_tp_switch
+      if (g.hedge_joint_switch != null) {
+        if (g.hedge_portfolio_tp_switch == null) {
+          g.hedge_portfolio_tp_switch = !!g.hedge_joint_switch
+        }
+        delete g.hedge_joint_switch
+      }
+      if (g.hedge_portfolio_tp_switch == null) g.hedge_portfolio_tp_switch = false
+      if (g.hedge_pair_tp_enabled == null) g.hedge_pair_tp_enabled = false
+      if (!g.hedge_pair_tp_mode) g.hedge_pair_tp_mode = 'ratio'
+      if (g.hedge_pair_tp_ratio == null) g.hedge_pair_tp_ratio = 3.0
+      if (g.hedge_pair_tp_amount == null) g.hedge_pair_tp_amount = 10
+      if (g.hedge_pair_tp_switch == null) g.hedge_pair_tp_switch = false
+      if (g.hedge_portfolio_tp_enabled == null) g.hedge_portfolio_tp_enabled = false
+      if (!g.hedge_portfolio_tp_mode) g.hedge_portfolio_tp_mode = 'amount'
+      if (g.hedge_portfolio_tp_ratio == null) g.hedge_portfolio_tp_ratio = 3.0
+      if (g.hedge_portfolio_tp_amount == null) g.hedge_portfolio_tp_amount = 10
     }
   },
   { immediate: true }
@@ -1577,7 +1593,7 @@ const pairTpHintText = computed(() => {
     ? amountPerGrid * count
     : Number(props.capital || 0)
   const suffix = props.isScanner && g.dynamic_whitelist
-    ? (g.hedge_mode ? '，联合止盈后自动扫描换币' : '，平仓或定时自动扫描换币')
+    ? (g.hedge_mode ? '，对冲组合止盈后自动扫描换币' : '，平仓或定时自动扫描换币')
     : ''
   if (g.pair_tp_mode === 'ratio' && cap > 0) {
     const estUsdt = (cap * Number(g.pair_tp_ratio || 0)) / 100

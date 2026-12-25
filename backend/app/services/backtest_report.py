@@ -2184,6 +2184,11 @@ _GRID_KEY_HINTS = {
     "scanner_volume_top_n", "scanner_mcap_top_n", "scanner_target_long",
     "scanner_target_short", "scanner_accumulate", "scanner_optimal_min_score",
     "dynamic_whitelist", "hedge_joint_switch",
+    "hedge_pair_tp_enabled", "hedge_pair_tp_mode", "hedge_pair_tp_ratio",
+    "hedge_pair_tp_amount", "hedge_pair_tp_switch",
+    "hedge_portfolio_tp_enabled", "hedge_portfolio_tp_mode",
+    "hedge_portfolio_tp_ratio", "hedge_portfolio_tp_amount",
+    "hedge_portfolio_tp_switch",
 }
 
 
@@ -2426,7 +2431,10 @@ def _cfg_grid_rows(configured_grid: dict, effective_grid: dict) -> list[dict]:
         row("最优筛选", lambda g: _cfg_bool_text(_cfg_get(g, "scanner_accumulate"))),
         row("最优入选分", lambda g: _cfg_value(_cfg_get(g, "scanner_optimal_min_score"))),
         row("动态白名单", lambda g: _cfg_bool_text(_cfg_get(g, "dynamic_whitelist"))),
-        row("联合止盈换币", lambda g: _cfg_bool_text(_cfg_get(g, "hedge_joint_switch"))),
+        row("对冲组合止盈换币", lambda g: _cfg_bool_text(
+            g.get("hedge_portfolio_tp_switch", g.get("hedge_joint_switch"))
+            if isinstance(g, dict) else None
+        )),
     ]
 
 
@@ -2648,8 +2656,13 @@ def _build_strategy_config_summary(
 
     if mode == "hedge":
         configured_switch = configured_join(
-            lambda leg: (leg.get("configured_grid") or {}).get("hedge_joint_switch")
-            if isinstance(leg.get("configured_grid"), dict) else None
+            lambda leg: (
+                (leg.get("configured_grid") or {}).get(
+                    "hedge_portfolio_tp_switch",
+                    (leg.get("configured_grid") or {}).get("hedge_joint_switch"),
+                )
+                if isinstance(leg.get("configured_grid"), dict) else None
+            )
         )
         rows.extend([
             {
@@ -2665,7 +2678,7 @@ def _build_strategy_config_summary(
                 "note": "",
             },
             {
-                "label": "联合止盈换币",
+                "label": "对冲组合止盈换币",
                 "configured": configured_switch,
                 "effective": _cfg_bool_text(combo.get("switch_enabled", hedge.get("switch_enabled"))),
                 "note": "需两腿同时开启且组合止盈目标 > 0",

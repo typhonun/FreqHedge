@@ -41,6 +41,21 @@ def normalize_grid_trend_filter(grid: dict) -> bool:
     return normalize_trend_filter(trend_filter)
 
 
+def normalize_hedge_tp_config(grid: dict) -> None:
+    """对冲止盈配置改名迁移：hedge_joint_switch -> hedge_portfolio_tp_switch。
+
+    旧配置若只写了 hedge_joint_switch，则迁移到新键；两键同时存在以新键为准。
+    新键为「对冲组合止盈换币」开关，与外部 combo 联合止盈解耦。
+    """
+    if not isinstance(grid, dict):
+        return
+    if "hedge_joint_switch" in grid:
+        legacy = bool(grid.get("hedge_joint_switch"))
+        if grid.get("hedge_portfolio_tp_switch") is None:
+            grid["hedge_portfolio_tp_switch"] = legacy
+        grid.pop("hedge_joint_switch", None)
+
+
 BOT_DEFAULTS = {
     "capital": 1000,
     "stakeAmount": 50,
@@ -124,7 +139,20 @@ GRID_DEFAULTS = {
     "hedge_side": "",        # 'long' | 'short'（本机器人方向）
     "hedge_group": "",       # 对冲组名（主配置名称）
     "hedge_peer_id": None,   # 对侧机器人 bot_id
-    "hedge_joint_switch": False,  # 联合止盈后默认不自动换币
+
+    # ★ 对冲专用止盈（与外部 combo 联合止盈解耦，Phase 0）
+    # 单币对冲止盈：同一交易对多空两腿合并的本轮净利达标 → 平该对并可选换币
+    "hedge_pair_tp_enabled": False,
+    "hedge_pair_tp_mode": "ratio",      # 'ratio'（相对该对分配资金%）| 'amount'（USDT）
+    "hedge_pair_tp_ratio": 3.0,
+    "hedge_pair_tp_amount": 10,
+    "hedge_pair_tp_switch": False,      # 单对止盈后是否换币
+    # 对冲组合止盈：整组所有交易对合并的本轮净利达标 → 平全组并可选换币
+    "hedge_portfolio_tp_enabled": False,
+    "hedge_portfolio_tp_mode": "amount",  # 'ratio' | 'amount'
+    "hedge_portfolio_tp_ratio": 3.0,
+    "hedge_portfolio_tp_amount": 10,
+    "hedge_portfolio_tp_switch": False,   # 原 hedge_joint_switch（联合止盈换币）
 
     # ★ 保证金占用风控（可选启用；超限停止加仓/开新仓）
     "pair_margin_limit_enable": False,   # 单交易对最大保证金占用率开关

@@ -211,8 +211,15 @@ export function useBotSaveFlow(deps) {
       strategyConfig.grid.dynamic_whitelist = true
       strategyConfig.grid.pair_tp_enabled = false
       strategyConfig.grid.total_margin_limit_enable = false
-      if (strategyConfig.grid.hedge_joint_switch == null) {
-        strategyConfig.grid.hedge_joint_switch = false
+      // 旧配置迁移：hedge_joint_switch -> hedge_portfolio_tp_switch
+      if (strategyConfig.grid.hedge_joint_switch != null) {
+        if (strategyConfig.grid.hedge_portfolio_tp_switch == null) {
+          strategyConfig.grid.hedge_portfolio_tp_switch = !!strategyConfig.grid.hedge_joint_switch
+        }
+        delete strategyConfig.grid.hedge_joint_switch
+      }
+      if (strategyConfig.grid.hedge_portfolio_tp_switch == null) {
+        strategyConfig.grid.hedge_portfolio_tp_switch = false
       }
     }
 
@@ -222,6 +229,16 @@ export function useBotSaveFlow(deps) {
       delete strategyConfig.grid.hedge_group
       delete strategyConfig.grid.hedge_peer_id
       delete strategyConfig.grid.hedge_joint_switch
+      delete strategyConfig.grid.hedge_portfolio_tp_switch
+      delete strategyConfig.grid.hedge_pair_tp_enabled
+      delete strategyConfig.grid.hedge_pair_tp_mode
+      delete strategyConfig.grid.hedge_pair_tp_ratio
+      delete strategyConfig.grid.hedge_pair_tp_amount
+      delete strategyConfig.grid.hedge_pair_tp_switch
+      delete strategyConfig.grid.hedge_portfolio_tp_enabled
+      delete strategyConfig.grid.hedge_portfolio_tp_mode
+      delete strategyConfig.grid.hedge_portfolio_tp_ratio
+      delete strategyConfig.grid.hedge_portfolio_tp_amount
     }
 
     let stakeAmount = Number(botBaseInfo.value.stakeAmount) || 0
@@ -307,7 +324,13 @@ export function useBotSaveFlow(deps) {
       g.dynamic_whitelist = true
       g.pair_tp_enabled = false
       g.total_margin_limit_enable = false
-      if (g.hedge_joint_switch == null) g.hedge_joint_switch = false
+      if (g.hedge_joint_switch != null) {
+        if (g.hedge_portfolio_tp_switch == null) {
+          g.hedge_portfolio_tp_switch = !!g.hedge_joint_switch
+        }
+        delete g.hedge_joint_switch
+      }
+      if (g.hedge_portfolio_tp_switch == null) g.hedge_portfolio_tp_switch = false
       g.smart_range_mode = g.smart_range_mode || 'moderate'
       g.lower_price = 0
       g.upper_price = 0

@@ -13,7 +13,12 @@ from config.settings import (
     RPC_WS_TOKEN,
     CONFIG_TEMPLATE,
 )
-from app.core.defaults import BOT_DEFAULTS, RISK_DEFAULTS, normalize_grid_trend_filter
+from app.core.defaults import (
+    BOT_DEFAULTS,
+    RISK_DEFAULTS,
+    normalize_grid_trend_filter,
+    normalize_hedge_tp_config,
+)
 from app.core.crypto import decrypt_account
 from app.core.strategy_registry import get_strategy, strategy_class
 
@@ -380,6 +385,7 @@ class ConfigService:
             grid_params = (strategy_params or {}).get("grid") if isinstance(strategy_params, dict) else None
             if isinstance(grid_params, dict):
                 normalize_grid_trend_filter(grid_params)
+                normalize_hedge_tp_config(grid_params)
             # 弹性仓位仅对多因子（扫描）模式开放；手动/对冲模式强制关闭（前端也会隐藏）
             pair_sel = str(base.get("pairSelectionMode", "") or "").lower()
             grid_params = (strategy_params or {}).get("grid") if isinstance(strategy_params, dict) else None

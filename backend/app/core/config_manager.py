@@ -16,6 +16,11 @@ class ConfigManager:
     _BOT_KV_SKIP_CACHE_PREFIXES = (
         "grid_prefetch_range_",
         "combo_exit_reason_",
+        "hedge_exit_reason_",
+        "hedge_pair_round_",
+        "hedge_portfolio_round_",
+        "hedge_pair_lock_",
+        "hedge_group_lock_",
         "grid_whitelist_scan_lock_",
         "grid_whitelist_state_",
         "grid_whitelist_pending_",

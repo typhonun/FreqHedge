@@ -1382,20 +1382,27 @@ class GridBotBase(DcaTpBotBase):
         if bot_id is None or trade_id is None:
             return None
 
-        key = f"combo_exit_reason_{bot_id}_{trade_id}"
+        keys = (
+            f"hedge_exit_reason_{bot_id}_{trade_id}",
+            f"combo_exit_reason_{bot_id}_{trade_id}",
+        )
         try:
             from core.config_manager import ConfigManager
 
-            marker = ConfigManager.get_bot_kv(key)
-            if not isinstance(marker, dict):
-                return None
-            reason = str(marker.get("reason") or "")
-            set_at = float(marker.get("set_at") or 0)
-            if not reason.startswith("combo_") or time.time() - set_at > 600:
-                return None
-            return reason
+            for key in keys:
+                marker = ConfigManager.get_bot_kv(key)
+                if not isinstance(marker, dict):
+                    continue
+                reason = str(marker.get("reason") or "")
+                set_at = float(marker.get("set_at") or 0)
+                if not (
+                    reason.startswith("combo_") or reason.startswith("hedge_")
+                ) or time.time() - set_at > 600:
+                    continue
+                return reason
+            return None
         except Exception:
-            logger.exception(f"{GRID_TAG} 读取联合止盈平仓原因失败 | trade_id={trade_id}")
+            logger.exception(f"{GRID_TAG} 读取对冲止盈平仓原因失败 | trade_id={trade_id}")
             return None
 
     def _clear_combo_exit_reason(self, trade_id):
@@ -1405,9 +1412,13 @@ class GridBotBase(DcaTpBotBase):
         try:
             from core.config_manager import ConfigManager
 
-            ConfigManager.set_bot_kv(f"combo_exit_reason_{bot_id}_{trade_id}", None)
+            for key in (
+                f"hedge_exit_reason_{bot_id}_{trade_id}",
+                f"combo_exit_reason_{bot_id}_{trade_id}",
+            ):
+                ConfigManager.set_bot_kv(key, None)
         except Exception:
-            logger.exception(f"{GRID_TAG} 清理联合止盈平仓原因失败 | trade_id={trade_id}")
+            logger.exception(f"{GRID_TAG} 清理对冲止盈平仓原因失败 | trade_id={trade_id}")
 
     def _dynamic_whitelist_enabled(self) -> bool:
         """网格策略：多因子模式下读取 grid.dynamic_whitelist（DCA 走 pair_switch 配置）"""

@@ -488,6 +488,23 @@ class RiskService:
                 logger.error(f"[Risk] record_event 失败: {e}")
 
     @classmethod
+    def _group_has_hedge_bot(cls, bot_ids) -> bool:
+        """组内是否包含 grid hedge_mode 机器人（对冲机器人由 HedgeRiskService 接管）。"""
+        from app.services.bot_manager import BotManager
+
+        for bot_id in bot_ids or []:
+            try:
+                bot = BotManager.get(int(bot_id))
+            except (TypeError, ValueError):
+                continue
+            if not bot:
+                continue
+            grid = ((bot.get("gridConfig") or {}).get("grid") or {})
+            if grid.get("hedge_mode"):
+                return True
+        return False
+
+    @classmethod
     def _hedge_combo_switches(cls, bot_ids):
         from app.services.bot_manager import BotManager
 
@@ -505,9 +522,13 @@ class RiskService:
                 continue
             hedge_group = str(grid.get("hedge_group") or f"bot_{bot_id}")
             hedge_side = str(grid.get("hedge_side") or "long").lower()
-            if not grid.get("hedge_joint_switch", False):
+            switch_on = grid.get(
+                "hedge_portfolio_tp_switch",
+                grid.get("hedge_joint_switch", False),
+            )
+            if not switch_on:
                 logger.info(
-                    f"[Combo] 对冲组 {hedge_group} 机器人 {bot_id} 关闭了联合止盈换币，跳过"
+                    f"[Combo] 对冲组 {hedge_group} 机器人 {bot_id} 关闭了对冲组合止盈换币，跳过"
                 )
                 continue
             hedge_bots.setdefault(hedge_group, {})[hedge_side] = {
@@ -644,6 +665,15 @@ class RiskService:
             if not group.get("enabled") or not group.get("bot_ids"):
                 continue
 
+            # 对冲机器人已由对冲专用止盈服务接管（本轮增量、per-pair/portfolio），
+            # 外部 combo 不再处理含对冲机器人的组合，避免双重平仓与累计口径问题。
+            if cls._group_has_hedge_bot(group.get("bot_ids")):
+                logger.info(
+                    f"[Combo] 组合【{group.get('name')}】含对冲机器人，"
+                    "已由对冲专用止盈服务接管，跳过"
+                )
+                continue
+
             total_profit = 0.0
             for bid in group.get("bot_ids"):
                 try:
@@ -733,11 +763,18 @@ class RiskService:
                         logger.error(f"[Risk] bot={bot['id']} 检查失败: {e}")
                         traceback.print_exc()
 
-                # 2. ★ 新增：联合风控巡检
+                # 2. ★ 新增：联合风控巡检（非对冲组合）
                 try:
                     cls.check_combo_profit()
                 except Exception as e:
                     logger.error(f"[Risk] 联合风控检查失败: {e}")
+
+                # 3. ★ 新增：对冲专用止盈巡检（per-pair / portfolio，本轮增量）
+                try:
+                    from app.services.hedge_risk_service import HedgeRiskService
+                    HedgeRiskService.check_all()
+                except Exception as e:
+                    logger.error(f"[Risk] 对冲专用止盈检查失败: {e}")
 
             except Exception as e:
                 logger.error(f"风险监控错误: {e}")

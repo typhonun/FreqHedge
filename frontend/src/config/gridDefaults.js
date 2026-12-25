@@ -44,7 +44,17 @@ export const GRID_DEFAULTS = Object.freeze({
   hedge_side: '',        // 'long' | 'short'（本机器人方向）
   hedge_group: '',       // 对冲组名（主配置名称）
   hedge_peer_id: null,   // 对侧机器人 bot_id
-  hedge_joint_switch: false, // 联合止盈后默认不自动换币
+  // ★ 对冲专用止盈（与外部 combo 联合止盈解耦）
+  hedge_pair_tp_enabled: false,   // 单币对冲止盈：同交易对多空合并本轮净利达标
+  hedge_pair_tp_mode: 'ratio',    // 'ratio' | 'amount'
+  hedge_pair_tp_ratio: 3.0,
+  hedge_pair_tp_amount: 10,
+  hedge_pair_tp_switch: false,    // 单对止盈后是否换币
+  hedge_portfolio_tp_enabled: false, // 对冲组合止盈：整组合并本轮净利达标
+  hedge_portfolio_tp_mode: 'amount',
+  hedge_portfolio_tp_ratio: 3.0,
+  hedge_portfolio_tp_amount: 10,
+  hedge_portfolio_tp_switch: false, // 原 hedge_joint_switch（对冲组合止盈换币）
 
   // ★ 保证金占用风控（可选启用；超限停止加仓/开新仓）
   pair_margin_limit_enable: false,  // 单交易对最大保证金占用率开关

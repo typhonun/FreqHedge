@@ -842,6 +842,15 @@ def _hedge_peer_bot(bot: dict, bot_id: int) -> tuple[int | None, dict | None]:
     return None, None
 
 
+def _hedge_switch_flag(grid: dict) -> bool:
+    """对冲组合止盈换币开关：新键优先，兼容旧 hedge_joint_switch。"""
+    if not isinstance(grid, dict):
+        return False
+    if grid.get("hedge_portfolio_tp_switch") is not None:
+        return bool(grid.get("hedge_portfolio_tp_switch"))
+    return bool(grid.get("hedge_joint_switch", False))
+
+
 def _hedge_backtest_plan(bot: dict, bot_id: int) -> dict:
     """返回对冲回测/下载计划；非对冲返回 mode=single。"""
     grid = _grid_grid_config(bot)
@@ -855,7 +864,7 @@ def _hedge_backtest_plan(bot: dict, bot_id: int) -> dict:
             "hedge": {
                 "bot_id": bot_id,
                 "side": grid.get("hedge_side") or "long",
-                "joint_switch": bool(grid.get("hedge_joint_switch", False)),
+                "joint_switch": _hedge_switch_flag(grid),
                 "pair": pairs[0] if pairs else None,
                 "missing_peer": True,
             },
@@ -868,7 +877,7 @@ def _hedge_backtest_plan(bot: dict, bot_id: int) -> dict:
         {"bot_id": peer_id, "bot": peer, "side": peer_side, "label": f"{peer.get('name') or peer_id}-{peer_side}"},
     ]
     both_switch = all(
-        bool((_grid_grid_config(leg["bot"]).get("hedge_joint_switch", False)))
+        _hedge_switch_flag(_grid_grid_config(leg["bot"]))
         for leg in legs
     )
     combo_group = _combo_group_for_bot_ids({leg["bot_id"] for leg in legs})
