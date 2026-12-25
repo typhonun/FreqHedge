@@ -74,9 +74,9 @@ from HistoricalScanner import (
     append_snapshot,
     evolve_whitelist,
     historical_direction_scores,
+    historical_hedge_scores,
     historical_funding_rates,
     load_snapshot_cache,
-    select_historical_candidates,
 )
 import logging
 
@@ -863,14 +863,15 @@ class DcaTpBotBase(IStrategy):
         snapshot_time = now.floor("4h") if has_precomputed else now
         snapshot_timestamp = snapshot_time.isoformat()
         accumulate = self._historical_accumulate_enabled()
-        use_scores = not hedge
+        # 对冲模式与实盘对齐：同样保存全池对冲评分表，由 evolve_whitelist 做多对轮换
+        use_scores = True
         cached = self._historical_snapshot_cache.get(snapshot_timestamp)
-        # 非对冲（普通/最优）缓存为全池 scores dict；对冲固定单币，缓存为 pairs list
+        # 新缓存为全池 scores dict；兼容旧对冲 pairs list 缓存
         if cached is not None and (
             (use_scores and isinstance(cached, dict))
             or (hedge and isinstance(cached, list))
         ):
-            if use_scores:
+            if use_scores and isinstance(cached, dict):
                 score_map = {
                     str(sym): float(score)
                     for sym, score in cached.items()
@@ -899,16 +900,27 @@ class DcaTpBotBase(IStrategy):
             # 非对冲：普通/最优筛选都保存全池分数表，白名单由策略侧按
             # 实盘同口径逐轮逐步累积演化（持仓钉住、每轮限量新增/替换）
             keep = max(8, self._historical_whitelist_cap() * 2)
-            scores = historical_direction_scores(
-                frames,
-                now,
-                volume_top_n=volume_top_n,
-                direction=direction,
-                funding_rates=rates,
-                mcap_top_n=mcap_top_n,
-                mcap_supplies=mcap_supplies or None,
-                keep=keep,
-            )
+            if hedge:
+                scores = historical_hedge_scores(
+                    frames,
+                    now,
+                    volume_top_n=volume_top_n,
+                    funding_rates=rates,
+                    mcap_top_n=mcap_top_n,
+                    mcap_supplies=mcap_supplies or None,
+                    keep=keep,
+                )
+            else:
+                scores = historical_direction_scores(
+                    frames,
+                    now,
+                    volume_top_n=volume_top_n,
+                    direction=direction,
+                    funding_rates=rates,
+                    mcap_top_n=mcap_top_n,
+                    mcap_supplies=mcap_supplies or None,
+                    keep=keep,
+                )
             self._historical_universe_scores = scores
             closed_pairs = set(self._historical_universe_pending_closed or set())
             self._historical_universe_whitelist = set(
@@ -934,38 +946,6 @@ class DcaTpBotBase(IStrategy):
                 f"whitelist={len(self._historical_universe_whitelist)}"
             )
             return
-        target = self._historical_target_count()
-        selected = select_historical_candidates(
-            frames,
-            now,
-            volume_top_n=volume_top_n,
-            target_count=target,
-            direction=direction,
-            hedge=hedge,
-            funding_rates=rates,
-            mcap_top_n=mcap_top_n,
-            mcap_supplies=mcap_supplies or None,
-        )
-        self._historical_universe_scores = None
-        self._historical_universe_whitelist = set(selected)
-        self._historical_universe_ranked = list(selected)
-        self._historical_snapshot_cache[snapshot_timestamp] = selected
-        if self._historical_snapshot_cache_path is not None:
-            try:
-                append_snapshot(
-                    self._historical_snapshot_cache_path,
-                    snapshot_timestamp,
-                    selected,
-                )
-            except OSError as exc:
-                logger.warning(f"[HistoricalScanner] 快照缓存写入失败: {exc}")
-        self._historical_universe_last_scan = now
-        self._historical_universe_pending_at = None
-        self._historical_universe_pending_closed = set()
-        logger.info(
-            f"[HistoricalScanner] snapshot={now.isoformat()} "
-            f"selected={len(self._historical_universe_whitelist)}"
-        )
 
     def _schedule_historical_whitelist_refresh(self, current_time, closed_pair: str = "") -> None:
         if not self._historical_scanner_enabled() or current_time is None:

@@ -1,14 +1,16 @@
 # freqtrade/user_data/strategies/HedgeGridBacktest.py
 """
-对冲联合止盈回测策略（方案A：单策略实例同时管理多空两条腿）。
+对冲两级止盈回测策略（方案A：单策略实例同时管理多空两条腿，支持多交易对）。
 
-实盘模型不变：线上仍是「名称-多」「名称-空」两个独立 bot + 后端 combo 风控。
-本策略仅用于 joint 回测：内部持有 GridBotLong / GridBotShort 两个引擎实例，
+实盘模型不变：线上仍是「名称-多」「名称-空」两个独立 bot + 后端 HedgeRiskService。
+本策略仅用于回测：内部持有 GridBotLong / GridBotShort 两个引擎实例，
 把 freqtrade 的单策略回调按 trade.is_short 路由到对应引擎，从而在一次
-backtest 中真实模拟：
-  - 组合利润（两腿浮盈+已实现）达到 target_profit → combo_tp 强平全部持仓
-  - 双腿共享同一个 active_pair（对冲强制单币）；combo 全平后立即刷新历史
-    扫描快照并同步切换两腿，刚平仓的交易对若仍排名靠前也可入选
+backtest 中真实模拟（与实盘 Phase 0-2 对齐）：
+  - 本轮增量口径：按交易对聚合「已平仓累计已实现 + 持仓浮盈」，与轮次基线相减
+  - 单币对冲止盈（per-pair）：该对多空合并本轮净利达标 → 强平该对，可选换币
+  - 对冲组合止盈（per-portfolio）：全部交易对合并本轮净利达标 → 强平全组，可选换币
+  - 多对并行：历史对冲评分表经 evolve_whitelist 演化（持仓钉住、空位替换），
+    容量 = max_pairs（= 每腿 max_open_trades）
   - 触发事件写入 custom_params.hedge_combo.report_path 供后端合并展示
 
 已知近似：
@@ -68,6 +70,35 @@ def _schedule_same_bar_signals(long_want, short_want):
         elif want_short:
             out_short[idx] = 1
     return out_long, out_short
+
+
+def pure_hedge_threshold_hit(mode, threshold, profit, budget=0.0):
+    """止盈阈值判定（纯函数）：amount 直接比净利；ratio 相对预算百分比。"""
+    try:
+        threshold = float(threshold or 0.0)
+    except (TypeError, ValueError):
+        threshold = 0.0
+    if threshold <= 0:
+        return False
+    try:
+        profit = float(profit or 0.0)
+    except (TypeError, ValueError):
+        return False
+    if str(mode or "amount").lower() == "ratio":
+        try:
+            budget = float(budget or 0.0)
+        except (TypeError, ValueError):
+            budget = 0.0
+        return budget > 0 and (profit / budget * 100.0) >= threshold
+    return profit >= threshold
+
+
+def pure_hedge_pair_round_profit(equity, baseline):
+    """本轮净利 = 当前累计权益 - 本轮基线（纯函数）。"""
+    try:
+        return float(equity or 0.0) - float(baseline or 0.0)
+    except (TypeError, ValueError):
+        return 0.0
 
 
 class _HedgeLegWallets:
@@ -168,29 +199,88 @@ class HedgeGridBacktest(GridBotBase):
             self._combo_target = 0.0
         self._combo_report_path = combo.get("report_path") or ""
         self._combo_group_name = combo.get("group_name") or ""
+        try:
+            self._max_pairs = max(1, int(combo.get("max_pairs") or 1))
+        except (TypeError, ValueError):
+            self._max_pairs = 1
+
+        # 单币对冲止盈（per-pair）
+        self._pair_tp_enabled = bool(combo.get("pair_tp_enabled", False))
+        self._pair_tp_mode = str(combo.get("pair_tp_mode") or "ratio").lower()
+        self._pair_tp_ratio = self._safe_float(combo.get("pair_tp_ratio"))
+        self._pair_tp_amount = self._safe_float(combo.get("pair_tp_amount"))
+        self._pair_tp_switch = bool(combo.get("pair_tp_switch", False))
+
+        # 对冲组合止盈（per-portfolio；兼容旧 target_profit 作为金额目标）
+        legacy_target = self._combo_target
+        self._portfolio_tp_enabled = bool(
+            combo.get("portfolio_tp_enabled", legacy_target > 0)
+        )
+        if self._portfolio_tp_enabled:
+            if legacy_target > 0 and not combo.get("portfolio_tp_enabled"):
+                self._portfolio_tp_mode = "amount"
+                self._portfolio_tp_amount = legacy_target
+            else:
+                self._portfolio_tp_mode = str(
+                    combo.get("portfolio_tp_mode") or "amount"
+                ).lower()
+                self._portfolio_tp_amount = self._safe_float(
+                    combo.get("portfolio_tp_amount")
+                )
+            self._portfolio_tp_ratio = self._safe_float(combo.get("portfolio_tp_ratio"))
+        else:
+            self._portfolio_tp_mode = "amount"
+            self._portfolio_tp_amount = 0.0
+            self._portfolio_tp_ratio = 0.0
+        self._portfolio_tp_switch = bool(
+            combo.get(
+                "portfolio_tp_switch",
+                combo.get("switch_enabled", legacy_target > 0),
+            )
+        )
         self._combo_close_enabled = bool(
-            combo.get("combo_close_enabled", self._combo_target > 0)
+            self._portfolio_tp_enabled
+            or self._pair_tp_enabled
+            or combo.get("combo_close_enabled", legacy_target > 0)
         )
         self._combo_switch_enabled = bool(
-            combo.get("switch_enabled", self._combo_target > 0)
+            self._portfolio_tp_switch or self._pair_tp_switch
         )
-        if not self._combo_close_enabled:
-            self._combo_target = 0.0
 
-        # 组合权益状态机：IDLE -> FLUSH(强平中) -> 已重置基线
-        self._combo_baseline = 0.0
-        self._combo_force_exit = False
-        self._combo_trigger_time = None
-        self._combo_trigger_equity = 0.0
-        self._combo_pending_pairs = set()
-        self._combo_banned_pairs = set()
-        self._combo_ban_snapshot = None
+        # 状态机：IDLE -> FLUSH(强平中) -> 已重置基线
+        self._portfolio_baseline = 0.0
+        self._portfolio_force_exit = False
+        self._combo_baseline = 0.0  # 兼容旧字段
+        self._combo_force_exit = False  # 兼容旧字段
+        self._pair_force_exit = set()
+        self._pair_pending_events = {}
+        self._pair_baseline = {}
+        self._pair_closed_profit = {}
         self._combo_active_pair = None
         self._combo_events = []
         self._last_rate = {}
         # 已平仓盈亏增量累计（LocalTrade.bt_trades 只在平仓时追加，避免每根K线全量遍历）
         self._combo_closed_profit = 0.0
         self._combo_closed_idx = 0
+
+    @staticmethod
+    def _safe_float(value):
+        try:
+            return float(value or 0.0)
+        except (TypeError, ValueError):
+            return 0.0
+
+    def _total_wallet(self) -> float:
+        try:
+            return float((self.config or {}).get("dry_run_wallet", 0.0) or 0.0)
+        except (TypeError, ValueError):
+            return 0.0
+
+    def _pair_budget(self) -> float:
+        return self._total_wallet() / max(1, self._max_pairs)
+
+    def _portfolio_budget(self) -> float:
+        return self._total_wallet()
 
     # ============================================================
     # 腿引擎管理
@@ -229,13 +319,14 @@ class HedgeGridBacktest(GridBotBase):
                 for _key, _value in overrides.items():
                     leg_config[_key] = copy.deepcopy(_value)
                 if "max_open_trades" not in overrides:
-                    leg_config["max_open_trades"] = 1
+                    leg_config["max_open_trades"] = max(1, self._max_pairs)
             else:
-                leg_config["max_open_trades"] = 1
+                leg_config["max_open_trades"] = max(1, self._max_pairs)
             engine = cls(config=leg_config)
             engine.dp = getattr(self, "dp", None)
             engine.wallets = _HedgeLegWallets(engine, getattr(self, "wallets", None))
-            engine._historical_active_pair = getattr(self, "_combo_active_pair", None)
+            # 多对模式：入场由组白名单/固定交易对集合约束，不再钉住单一 active_pair
+            engine._historical_active_pair = None
             self._hedge_legs[side] = engine
         if "long" not in self._hedge_legs:
             raise RuntimeError("HedgeGridBacktest 缺少 long 腿配置")
@@ -244,7 +335,8 @@ class HedgeGridBacktest(GridBotBase):
         self._hedge_legs_ready = True
         logger.info(
             f"[HedgeGrid] 腿引擎就绪 | legs={sorted(self._hedge_legs)} "
-            f"identical_params={self._legs_identical} target={self._combo_target}"
+            f"identical_params={self._legs_identical} max_pairs={self._max_pairs} "
+            f"pair_tp={self._pair_tp_enabled} portfolio_tp={self._portfolio_tp_enabled}"
         )
 
     def _leg_for_side(self, side) -> GridBotBase:
@@ -256,10 +348,10 @@ class HedgeGridBacktest(GridBotBase):
         return self._leg_for_side("short" if getattr(trade, "is_short", False) else "long")
 
     # ============================================================
-    # 组合权益（对齐实盘 PositionService：浮盈 + 本轮已实现）
+    # 权益聚合（对齐实盘 HedgeRiskService：本轮增量 + per-pair / portfolio）
     # ============================================================
-    def _combo_equity(self) -> float:
-        # 已平仓部分：增量累计 realized_profit（含全部分批减仓）
+    def _scan_closed_trades(self):
+        """增量累计已平仓盈亏，按交易对分别记账。"""
         try:
             closed_trades = LocalTrade.bt_trades
         except Exception:
@@ -269,28 +361,54 @@ class HedgeGridBacktest(GridBotBase):
             trade = closed_trades[idx]
             idx += 1
             try:
+                pair = str(getattr(trade, "pair", "") or "")
                 realized = getattr(trade, "realized_profit", 0.0) or 0.0
                 if not realized:
                     realized = getattr(trade, "close_profit_abs", 0.0) or 0.0
-                self._combo_closed_profit += realized
+                if pair:
+                    self._pair_closed_profit[pair] = (
+                        self._pair_closed_profit.get(pair, 0.0) + float(realized or 0.0)
+                    )
+                    self._combo_closed_profit += float(realized or 0.0)
             except Exception:
                 continue
         self._combo_closed_idx = idx
 
-        # 持仓部分：浮盈 + 已实现（calculate_profit.total_profit 口径）
-        float_total = 0.0
+    def _hedge_accounting(self):
+        """返回 (equity_by_pair, open_pairs, open_count_by_pair)。
+
+        equity_by_pair = 该对已平仓累计已实现 + 该对持仓 total_profit（浮盈+持仓已实现），
+        与实盘 HedgeRiskService 的分对聚合口径一致。
+        """
+        self._scan_closed_trades()
+        open_map = {}
+        open_counts = {}
         try:
             open_trades = Trade.get_trades_proxy(is_open=True)
         except Exception:
             open_trades = []
         for trade in open_trades or []:
             try:
-                rate = self._last_rate.get(trade.pair) or getattr(trade, "open_rate", 0.0) or 0.0
-                if rate:
-                    float_total += trade.calculate_profit(rate).total_profit
+                pair = str(getattr(trade, "pair", "") or "")
+                if not pair:
+                    continue
+                open_counts[pair] = open_counts.get(pair, 0) + 1
+                rate = self._last_rate.get(pair) or getattr(trade, "open_rate", 0.0) or 0.0
+                value = trade.calculate_profit(rate).total_profit if rate else 0.0
+                open_map[pair] = open_map.get(pair, 0.0) + float(value or 0.0)
             except Exception:
                 continue
-        return self._combo_closed_profit + float_total
+        pairs = set(self._pair_closed_profit) | set(open_map) | set(self._pair_baseline)
+        equity_map = {
+            pair: self._pair_closed_profit.get(pair, 0.0) + open_map.get(pair, 0.0)
+            for pair in pairs
+        }
+        return equity_map, set(open_counts.keys()), open_counts
+
+    def _combo_equity(self) -> float:
+        """兼容旧接口：组合总权益（所有交易对合计）。"""
+        equity_map, _, _ = self._hedge_accounting()
+        return sum(equity_map.values())
 
     def _combo_open_trades(self):
         try:
@@ -322,15 +440,10 @@ class HedgeGridBacktest(GridBotBase):
             "_historical_universe_last_scan",
             "_historical_universe_pending_at",
             "_historical_snapshot_cache",
+            "_historical_universe_scores",
         ):
             if hasattr(long_engine, attr):
                 setattr(short_engine, attr, getattr(long_engine, attr))
-
-    def _sync_active_pair_to_legs(self):
-        if not getattr(self, "_hedge_legs_ready", False):
-            return
-        for engine in self._hedge_legs.values():
-            engine._historical_active_pair = self._combo_active_pair
 
     def _combo_active_candidate_from_snapshot(self):
         ranked = self._combo_ranked_pairs()
@@ -341,65 +454,86 @@ class HedgeGridBacktest(GridBotBase):
             return str(sorted(whitelist)[0])
         return None
 
-    def _combo_fixed_pair_from_config(self):
+    def _combo_fixed_pairs_from_config(self):
         exchange = (self.config or {}).get("exchange") or {}
         whitelist = exchange.get("pair_whitelist") if isinstance(exchange, dict) else []
-        if isinstance(whitelist, list) and whitelist:
-            first = whitelist[0]
-            return str(first.get("name") if isinstance(first, dict) else first) or None
-        return None
+        pairs = []
+        for item in whitelist or []:
+            name = item.get("name") if isinstance(item, dict) else item
+            if name:
+                pairs.append(str(name))
+        return pairs
 
-    def _combo_refresh_active_pair(self, current_time, force: bool = False):
-        """换币模式下立即刷新一帧历史扫描快照并更新共同 active_pair。
+    def _combo_fixed_pair_from_config(self):
+        pairs = self._combo_fixed_pairs_from_config()
+        return pairs[0] if pairs else None
 
-        刷新不等待定时周期：通过 pending_at=now + last_scan=None 强制
-        _update_historical_universe 在当前K线重算/读取当前 4h 快照。
-        刚平仓的交易对若仍排名第一，也可继续被选为 active_pair。
-        """
-        if not self._combo_switch_enabled:
-            return self._combo_active_pair
+    def _pair_allowed(self, pair) -> bool:
+        """多对入场约束：白名单（或固定交易对集合）内均允许，不再钉住单对。"""
+        whitelist = self._combo_current_whitelist()
+        if whitelist:
+            return str(pair) in {str(p) for p in whitelist}
+        fixed = set(self._combo_fixed_pairs_from_config())
+        return not fixed or str(pair) in fixed
+
+    def _refresh_universe(self, current_time, closed_pairs=None):
+        """立即刷新一帧历史扫描快照（持仓钉住、closed_pairs 被替换/移除）。"""
         self._ensure_legs()
         long_engine = self._hedge_legs["long"]
         try:
             if long_engine._historical_scanner_enabled():
-                if force:
-                    try:
-                        ts = pd.Timestamp(current_time)
-                        if ts.tzinfo is None:
-                            ts = ts.tz_localize("UTC")
-                        else:
-                            ts = ts.tz_convert("UTC")
-                        long_engine._historical_universe_pending_at = ts
-                        long_engine._historical_universe_last_scan = None
-                    except Exception:
-                        pass
+                try:
+                    ts = pd.Timestamp(current_time)
+                    if ts.tzinfo is None:
+                        ts = ts.tz_localize("UTC")
+                    else:
+                        ts = ts.tz_convert("UTC")
+                    long_engine._historical_universe_pending_at = ts
+                    long_engine._historical_universe_last_scan = None
+                    long_engine._historical_universe_pending_closed = set(closed_pairs or set())
+                except Exception:
+                    pass
                 long_engine._update_historical_universe(current_time)
         except Exception as exc:
-            logger.warning(f"[HedgeGrid] combo 后立即刷新历史快照失败: {exc}")
+            logger.warning(f"[HedgeGrid] 刷新历史扫描快照失败: {exc}")
         self._mirror_long_universe_to_short()
         candidate = self._combo_active_candidate_from_snapshot()
         if candidate:
             self._combo_active_pair = candidate
-        self._sync_active_pair_to_legs()
-        return self._combo_active_pair
+        return candidate
 
     def _combo_write_report(self):
-        if not self._combo_report_path or self._combo_target <= 0:
+        if not self._combo_report_path:
             return
+        pair_events = [e for e in self._combo_events if e.get("level") == "pair"]
+        portfolio_events = [e for e in self._combo_events if e.get("level") == "portfolio"]
         payload = {
             "target_profit": self._combo_target,
             "group_name": self._combo_group_name,
-            "baseline": round(self._combo_baseline, 4),
+            "baseline": round(self._portfolio_baseline, 4),
             "trigger_count": len(self._combo_events),
+            "pair_trigger_count": len(pair_events),
+            "portfolio_trigger_count": len(portfolio_events),
             "events": self._combo_events,
             "combo_close_enabled": self._combo_close_enabled,
             "switch_enabled": self._combo_switch_enabled,
+            "max_pairs": self._max_pairs,
+            "pair_tp_enabled": self._pair_tp_enabled,
+            "pair_tp_mode": self._pair_tp_mode,
+            "pair_tp_ratio": self._pair_tp_ratio,
+            "pair_tp_amount": self._pair_tp_amount,
+            "pair_tp_switch": self._pair_tp_switch,
+            "portfolio_tp_enabled": self._portfolio_tp_enabled,
+            "portfolio_tp_mode": self._portfolio_tp_mode,
+            "portfolio_tp_ratio": self._portfolio_tp_ratio,
+            "portfolio_tp_amount": self._portfolio_tp_amount,
+            "portfolio_tp_switch": self._portfolio_tp_switch,
             "live_semantics": [
-                "仿真口径：组合权益=已平仓已实现+持仓浮盈，触发后重置基线可反复触发；",
-                "实盘 combo_tp 为一次性触发（组启用标志触发后自动关闭，需手动重开）；",
-                "实盘利润口径为 PositionService 浮盈+已实现汇总，手续费/资金费计入方式不同；",
+                "回测与实盘对齐：本轮增量口径（当前累计权益-本轮基线），触发后重置基线可循环触发；",
+                "两级止盈：单币对冲止盈(per-pair)与对冲组合止盈(portfolio)，各自独立阈值与换币开关；",
+                "多对并行：白名单由历史对冲评分表 evolve_whitelist 演化，持仓钉住、空位替换；",
                 "回测强平以 custom_exit 市价单近似，实盘为真实市价单；",
-                "回测换币使用历史扫描快照排名，实盘为实时扫描+机器人重启。",
+                "回测换币使用历史扫描快照排名，实盘为热更新白名单（软轮换，失败回退重启）。",
             ],
         }
         try:
@@ -411,121 +545,243 @@ class HedgeGridBacktest(GridBotBase):
         except Exception as exc:
             logger.warning(f"[HedgeGrid] combo 报告写入失败: {exc}")
 
+    def _reset_all_baselines(self, equity_map):
+        self._portfolio_baseline = sum(equity_map.values())
+        self._combo_baseline = self._portfolio_baseline
+        for pair in set(self._pair_baseline) | set(self._pair_closed_profit):
+            self._pair_baseline[pair] = self._pair_closed_profit.get(pair, 0.0)
+
+    def _pair_round_profit(self, pair, equity_map):
+        if pair not in self._pair_baseline:
+            self._pair_baseline[pair] = self._pair_closed_profit.get(pair, 0.0)
+        return pure_hedge_pair_round_profit(
+            equity_map.get(pair, 0.0), self._pair_baseline[pair]
+        )
+
+    def _event_timestamp(self, current_time):
+        return (
+            int(current_time.timestamp() * 1000)
+            if hasattr(current_time, "timestamp")
+            else int(current_time)
+        )
+
+    def _trigger_pair_tp(self, pair, current_time, equity_map, open_counts, round_profit):
+        open_count = open_counts.get(pair, 0)
+        event = {
+            "index": len(self._combo_events) + 1,
+            "level": "pair",
+            "pair": pair,
+            "timestamp": self._event_timestamp(current_time),
+            "time": str(current_time),
+            "round_profit": round(round_profit, 4),
+            "equity": round(equity_map.get(pair, 0.0), 4),
+            "target": (
+                self._pair_tp_ratio if self._pair_tp_mode == "ratio"
+                else self._pair_tp_amount
+            ),
+            "mode": self._pair_tp_mode,
+            "both_flat": open_count == 0,
+            "force_close_count": open_count,
+            "switch_enabled": self._pair_tp_switch,
+            "simulated": True,
+        }
+        self._combo_events.append(event)
+        if open_count > 0:
+            self._pair_force_exit.add(pair)
+            self._pair_pending_events[pair] = event
+            logger.warning(
+                f"[HedgeGrid] 🎯 单币对冲止盈触发 | pair={pair} "
+                f"本轮利润={round_profit:.2f} 强平 {open_count} 笔"
+            )
+        else:
+            self._pair_baseline[pair] = self._pair_closed_profit.get(pair, 0.0)
+            switch_pair = (
+                self._refresh_universe(current_time, closed_pairs={pair})
+                if self._pair_tp_switch else None
+            )
+            event.update({
+                "flat_at": str(current_time),
+                "flat_equity": round(equity_map.get(pair, 0.0), 4),
+                "both_flat": True,
+                "switch_pair": switch_pair,
+            })
+        self._combo_write_report()
+
+    def _finalize_pair_exit(self, pair, current_time, equity_map):
+        self._pair_baseline[pair] = self._pair_closed_profit.get(pair, 0.0)
+        switch_pair = None
+        if self._pair_tp_switch:
+            switch_pair = self._refresh_universe(current_time, closed_pairs={pair})
+        event = self._pair_pending_events.pop(pair, None)
+        if event is not None:
+            event.update({
+                "flat_at": str(current_time),
+                "flat_equity": round(equity_map.get(pair, 0.0), 4),
+                "both_flat": True,
+                "switch_pair": switch_pair,
+                "simulated": True,
+            })
+        logger.info(
+            f"[HedgeGrid] 单币对冲止盈平仓完成 | pair={pair} "
+            f"换币={'开启' if self._pair_tp_switch else '关闭'} -> {switch_pair}"
+        )
+        self._combo_write_report()
+
+    def _trigger_portfolio_tp(self, current_time, equity_map, open_pairs,
+                              open_counts, round_profit):
+        open_trades = self._combo_open_trades()
+        per_leg = {}
+        for trade in open_trades or []:
+            side = "short" if getattr(trade, "is_short", False) else "long"
+            per_leg.setdefault(side, []).append(trade.pair)
+        event = {
+            "index": len(self._combo_events) + 1,
+            "level": "portfolio",
+            "timestamp": self._event_timestamp(current_time),
+            "time": str(current_time),
+            "round_profit": round(round_profit, 4),
+            "equity": round(sum(equity_map.values()), 4),
+            "target_profit": self._portfolio_tp_amount if self._portfolio_tp_mode != "ratio"
+            else self._portfolio_tp_ratio,
+            "mode": self._portfolio_tp_mode,
+            "both_flat": not open_pairs,
+            "force_close_count": sum(open_counts.values()),
+            "legs": {
+                side: {
+                    "flat": side not in per_leg,
+                    "open_count": len(pairs),
+                    "open_pairs": pairs,
+                    "current_pair": pairs[0] if pairs else None,
+                }
+                for side, pairs in (
+                    ("long", per_leg.get("long", [])),
+                    ("short", per_leg.get("short", [])),
+                )
+            },
+            "round_pairs": {
+                "long": sorted(set(per_leg.get("long", []))),
+                "short": sorted(set(per_leg.get("short", []))),
+            },
+            "switch_enabled": self._portfolio_tp_switch,
+            "simulated": True,
+        }
+        self._combo_events.append(event)
+        if open_pairs:
+            self._portfolio_force_exit = True
+            self._combo_force_exit = True
+            # 组合级平仓优先：清空进行中的单对强平标记
+            self._pair_force_exit.clear()
+            self._pair_pending_events.clear()
+            logger.warning(
+                f"[HedgeGrid] 🎯 对冲组合止盈触发 | 本轮利润={round_profit:.2f} "
+                f"强平 {sum(open_counts.values())} 笔"
+            )
+        else:
+            self._reset_all_baselines(equity_map)
+            switch_pair = (
+                self._refresh_universe(current_time, closed_pairs=set())
+                if self._portfolio_tp_switch else None
+            )
+            event.update({
+                "flat_at": str(current_time),
+                "flat_equity": round(sum(equity_map.values()), 4),
+                "both_flat": True,
+                "switch_pair": switch_pair,
+            })
+        self._combo_write_report()
+
+    def _finalize_portfolio_exit(self, current_time, equity_map):
+        self._reset_all_baselines(equity_map)
+        switch_pair = None
+        if self._portfolio_tp_switch:
+            switch_pair = self._refresh_universe(current_time, closed_pairs=set())
+        if self._combo_events:
+            self._combo_events[-1].update({
+                "flat_at": str(current_time),
+                "flat_equity": round(sum(equity_map.values()), 4),
+                "both_flat": True,
+                "switch_pair": switch_pair,
+                "simulated": True,
+            })
+        self._portfolio_force_exit = False
+        self._combo_force_exit = False
+        self._pair_force_exit.clear()
+        self._pair_pending_events.clear()
+        logger.info(
+            f"[HedgeGrid] 对冲组合止盈平仓完成 | 组合权益={sum(equity_map.values()):.2f} "
+            f"换币={'开启' if self._portfolio_tp_switch else '关闭'} -> {switch_pair}"
+        )
+        self._combo_write_report()
+
     def _combo_tick(self, current_time):
-        """每根主K线检查一次联合止盈状态机。"""
-        if self._combo_target <= 0:
+        """每根主K线检查两级止盈状态机（portfolio 优先于 per-pair）。"""
+        if not (
+            self._portfolio_tp_enabled
+            or self._pair_tp_enabled
+            or self._combo_target > 0
+        ):
             return
         self._ensure_legs()
+        equity_map, open_pairs, open_counts = self._hedge_accounting()
 
-        equity = self._combo_equity()
-
-        if self._combo_force_exit:
-            open_trades = self._combo_open_trades()
-            if not open_trades:
-                # 双腿 flat：换币开启时立即刷新快照并切换共同 active_pair；
-                # 刚平仓交易对若仍排名第一也可继续入选，不再封禁。
-                if self._combo_switch_enabled:
-                    new_pair = self._combo_refresh_active_pair(current_time, force=True)
-                    banned = set()
-                else:
-                    banned = set()
-                    new_pair = self._combo_active_pair
-                event = {
-                    **(self._combo_events[-1] if self._combo_events else {}),
-                    "flat_at": str(current_time),
-                    "flat_equity": round(equity, 4),
-                    "both_flat": True,
-                    "switch_pair": new_pair,
-                    "switch_enabled": self._combo_switch_enabled,
-                    "banned_pairs": sorted(banned),
-                    "simulated": True,
-                }
-                if self._combo_events:
-                    self._combo_events[-1] = event
-                self._combo_baseline = equity
-                self._combo_banned_pairs = set()
-                self._combo_ban_snapshot = None
-                self._combo_pending_pairs = set()
-                self._combo_force_exit = False
-                logger.info(
-                    f"[HedgeGrid] 联合止盈平仓完成 | 组合权益={equity:.2f} "
-                    f"换币={'开启' if self._combo_switch_enabled else '关闭'} "
-                    f"共同交易对={new_pair}"
-                )
-                self._combo_write_report()
+        # 0) 组合强平确认
+        if self._portfolio_force_exit:
+            if not open_pairs:
+                self._finalize_portfolio_exit(current_time, equity_map)
             return
 
-        if equity - self._combo_baseline >= self._combo_target:
-            open_trades = self._combo_open_trades()
-            self._combo_pending_pairs = {t.pair for t in open_trades}
-            per_leg = {}
-            for t in open_trades:
-                side = "short" if getattr(t, "is_short", False) else "long"
-                per_leg.setdefault(side, []).append(t.pair)
-            event = {
-                "index": len(self._combo_events) + 1,
-                "timestamp": int(current_time.timestamp() * 1000)
-                if hasattr(current_time, "timestamp")
-                else int(current_time),
-                "time": str(current_time),
-                "round_profit": round(equity - self._combo_baseline, 4),
-                "equity": round(equity, 4),
-                "target_profit": self._combo_target,
-                "both_flat": not open_trades,
-                "force_close_count": len(open_trades),
-                "legs": {
-                    side: {
-                        "flat": side not in per_leg,
-                        "open_count": len(pairs),
-                        "open_pairs": pairs,
-                        "current_pair": pairs[0] if pairs else None,
-                    }
-                    for side, pairs in (
-                        ("long", per_leg.get("long", [])),
-                        ("short", per_leg.get("short", [])),
+        # 1) 单对强平确认（可能多对并发）
+        finalized_any = False
+        if self._pair_force_exit:
+            for pair in list(self._pair_force_exit):
+                if pair not in open_pairs:
+                    self._finalize_pair_exit(pair, current_time, equity_map)
+                    self._pair_force_exit.discard(pair)
+                    finalized_any = True
+        if finalized_any:
+            # 本根刚完成单对平仓/基线重置，下一根再评估，避免使用过期 open_pairs
+            return
+
+        # 自然平仓 / 已平仓交易对：重置该对基线
+        for pair in list(self._pair_baseline):
+            if pair not in open_pairs and pair not in self._pair_force_exit:
+                self._pair_baseline[pair] = self._pair_closed_profit.get(pair, 0.0)
+
+        # 2) 组合止盈（优先）
+        total_equity = sum(equity_map.values())
+        portfolio_round = pure_hedge_pair_round_profit(
+            total_equity, self._portfolio_baseline
+        )
+        if self._portfolio_tp_enabled and pure_hedge_threshold_hit(
+            self._portfolio_tp_mode,
+            self._portfolio_tp_ratio if self._portfolio_tp_mode == "ratio"
+            else self._portfolio_tp_amount,
+            portfolio_round,
+            self._portfolio_budget(),
+        ):
+            self._trigger_portfolio_tp(
+                current_time, equity_map, open_pairs, open_counts, portfolio_round
+            )
+            return
+
+        # 3) 单币对冲止盈（每根最多触发一个，保证事件顺序稳定）
+        if self._pair_tp_enabled:
+            pair_budget = self._pair_budget()
+            pair_threshold = (
+                self._pair_tp_ratio if self._pair_tp_mode == "ratio"
+                else self._pair_tp_amount
+            )
+            for pair in sorted(open_pairs):
+                if pair in self._pair_force_exit:
+                    continue
+                round_profit = self._pair_round_profit(pair, equity_map)
+                if pure_hedge_threshold_hit(
+                    self._pair_tp_mode, pair_threshold, round_profit, pair_budget
+                ):
+                    self._trigger_pair_tp(
+                        pair, current_time, equity_map, open_counts, round_profit
                     )
-                },
-                "round_pairs": {
-                    "long": sorted(set(per_leg.get("long", []))),
-                    "short": sorted(set(per_leg.get("short", []))),
-                },
-                "simulated": True,
-            }
-            self._combo_events.append(event)
-            if open_trades:
-                self._combo_force_exit = True
-                self._combo_trigger_time = current_time
-                self._combo_trigger_equity = equity
-                logger.warning(
-                    f"[HedgeGrid] 🎯 联合止盈触发 | 组合本轮利润="
-                    f"{equity - self._combo_baseline:.2f} >= {self._combo_target} "
-                    f"强平 {len(open_trades)} 笔"
-                )
-            else:
-                # 恰好双腿已空仓：换币开启时立即刷新并切换，关闭时只重置基线
-                self._combo_baseline = equity
-                if self._combo_switch_enabled:
-                    self._combo_banned_pairs = set()
-                    self._combo_ban_snapshot = None
-                    new_pair = self._combo_refresh_active_pair(current_time, force=True)
-                else:
-                    self._combo_banned_pairs = set()
-                    self._combo_ban_snapshot = None
-                    new_pair = self._combo_active_pair
-                self._combo_events[-1].update(
-                    {
-                        "flat_at": str(current_time),
-                        "switch_pair": new_pair,
-                        "switch_enabled": self._combo_switch_enabled,
-                        "simulated": True,
-                    }
-                )
-                logger.info(
-                    f"[HedgeGrid] 联合止盈触发且双腿已空仓，"
-                    f"换币={'开启' if self._combo_switch_enabled else '关闭'} "
-                    f"-> {new_pair}"
-                )
-            self._combo_write_report()
+                    break
 
     # ============================================================
     # freqtrade 回调：初始化与委托
@@ -549,18 +805,13 @@ class HedgeGridBacktest(GridBotBase):
         except Exception as exc:
             logger.warning(f"[HedgeGrid] long 引擎 bot_loop_start 异常: {exc}")
         self._mirror_long_universe_to_short()
-        # 维护两腿共同 active_pair：持仓期间钉住旧币，双腿空仓时跟随
-        # 历史快照首位切换；固定模式则钉住配置中的固定交易对。
-        if self._combo_switch_enabled:
-            if self._combo_active_pair is None:
+        # 多对模式：入场由组白名单/固定交易对集合约束，不再钉住单一 active_pair。
+        # 仅保留 _combo_active_pair 作为报告兼容字段（快照首位）。
+        if self._combo_active_pair is None:
+            if self._combo_switch_enabled or self._combo_target > 0:
                 self._combo_active_pair = self._combo_active_candidate_from_snapshot()
-            elif not self._combo_open_trades():
-                candidate = self._combo_active_candidate_from_snapshot()
-                if candidate:
-                    self._combo_active_pair = candidate
-        elif self._combo_active_pair is None:
-            self._combo_active_pair = self._combo_fixed_pair_from_config()
-        self._sync_active_pair_to_legs()
+            else:
+                self._combo_active_pair = self._combo_fixed_pair_from_config()
         self._combo_tick(current_time)
 
     def informative_pairs(self):
@@ -680,9 +931,11 @@ class HedgeGridBacktest(GridBotBase):
     def confirm_trade_entry(self, pair, order_type, amount, rate, time_in_force,
                             current_time, entry_tag, side, **kwargs):
         self._ensure_legs()
-        if self._combo_force_exit:
+        if self._portfolio_force_exit or self._combo_force_exit:
             return False
-        if self._combo_active_pair and str(pair) != str(self._combo_active_pair):
+        if str(pair) in self._pair_force_exit:
+            return False
+        if not self._pair_allowed(pair):
             return False
         return self._leg_for_side(side).confirm_trade_entry(
             pair, order_type, amount, rate, time_in_force, current_time,
@@ -707,7 +960,9 @@ class HedgeGridBacktest(GridBotBase):
             self._last_rate[trade.pair] = float(current_rate)
         except (TypeError, ValueError):
             pass
-        if self._combo_force_exit:
+        if self._portfolio_force_exit or self._combo_force_exit:
+            return None
+        if str(getattr(trade, "pair", "")) in self._pair_force_exit:
             return None
         return self._leg_for_trade(trade).adjust_trade_position(
             trade, current_time, current_rate, current_profit, **kwargs
@@ -719,8 +974,10 @@ class HedgeGridBacktest(GridBotBase):
             self._last_rate[pair] = float(current_rate)
         except (TypeError, ValueError):
             pass
-        if self._combo_force_exit:
+        if self._portfolio_force_exit or self._combo_force_exit:
             return "combo_tp"
+        if str(pair) in self._pair_force_exit:
+            return "hedge_pair_tp"
         return self._leg_for_trade(trade).custom_exit(
             pair, trade, current_time, current_rate, current_profit, **kwargs
         )

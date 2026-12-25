@@ -1247,15 +1247,34 @@ def _hedge_leg_top_level_overrides(config: dict) -> dict:
     }
 
 
+def _leg_grid_params_from_custom(custom: dict) -> dict:
+    """从腿 custom_params 提取网格参数（兼容 config.grid 与顶层 grid 两种布局）。"""
+    if not isinstance(custom, dict):
+        return {}
+    strategy_cfg = custom.get("config")
+    grid = strategy_cfg.get("grid") if isinstance(strategy_cfg, dict) else None
+    if not isinstance(grid, dict):
+        grid = custom.get("grid")
+    return grid if isinstance(grid, dict) else {}
+
+
 def _prepare_hedge_joint_config(
     long_path: Path, short_path: Path, hedge: dict, report_path: Path
 ) -> Path:
-    """以多腿扫描器配置为底，注入两腿 custom_params 与 combo 参数，生成 HedgeGridBacktest 合并配置。
+    """以多腿扫描器配置为底，注入两腿 custom_params 与两级止盈参数，生成 HedgeGridBacktest 合并配置。
     两腿的顶层参数（stake_amount/leverage/max_open_trades 等）按腿保存在
     hedge_legs[].config 中，由 HedgeGridBacktest 应用到对应腿引擎；
     合并配置顶层仅保留共享钱包与全局持仓上限。"""
     config = ConfigService.read_json(long_path)
     short_config = ConfigService.read_json(short_path)
+    try:
+        max_pairs = max(
+            1,
+            int(config.get("max_open_trades") or 1),
+            int(short_config.get("max_open_trades") or 1),
+        )
+    except (TypeError, ValueError):
+        max_pairs = 1
     custom = config.setdefault("custom_params", {})
     long_custom = copy.deepcopy(custom)
     short_custom = copy.deepcopy(short_config.get("custom_params") or {})
@@ -1271,19 +1290,85 @@ def _prepare_hedge_joint_config(
             "config": _hedge_leg_top_level_overrides(short_config),
         },
     ]
+    long_grid = _leg_grid_params_from_custom(long_custom)
+    short_grid = _leg_grid_params_from_custom(short_custom)
+
+    def _both_flag(key: str, legacy: str | None = None) -> bool:
+        values = []
+        for g in (long_grid, short_grid):
+            if g.get(key) is not None:
+                values.append(bool(g.get(key)))
+            elif legacy and g.get(legacy) is not None:
+                values.append(bool(g.get(legacy)))
+            else:
+                values.append(False)
+        return len(values) == 2 and all(values)
+
+    def _first_value(key: str, default=None):
+        for g in (long_grid, short_grid):
+            if g.get(key) is not None:
+                return g.get(key)
+        return default
+
+    def _num(key: str) -> float:
+        try:
+            return float(_first_value(key, 0.0) or 0.0)
+        except (TypeError, ValueError):
+            return 0.0
+
     try:
         target_profit = float(hedge.get("target_profit") or 0.0)
     except (TypeError, ValueError):
         target_profit = 0.0
     if not hedge.get("combo_close_enabled", target_profit > 0):
         target_profit = 0.0
+
+    pair_tp_enabled = _both_flag("hedge_pair_tp_enabled")
+    pair_tp_mode = str(_first_value("hedge_pair_tp_mode", "ratio") or "ratio").lower()
+    pair_tp_ratio = _num("hedge_pair_tp_ratio")
+    pair_tp_amount = _num("hedge_pair_tp_amount")
+    pair_tp_switch = _both_flag("hedge_pair_tp_switch")
+
+    portfolio_tp_enabled = _both_flag("hedge_portfolio_tp_enabled")
+    portfolio_tp_mode = str(
+        _first_value("hedge_portfolio_tp_mode", "amount") or "amount"
+    ).lower()
+    portfolio_tp_ratio = _num("hedge_portfolio_tp_ratio")
+    portfolio_tp_amount = _num("hedge_portfolio_tp_amount")
+    portfolio_tp_switch = _both_flag(
+        "hedge_portfolio_tp_switch", legacy="hedge_joint_switch"
+    )
+    # 旧外部 combo 目标作为组合止盈金额兜底（单对向后兼容）
+    if not portfolio_tp_enabled and target_profit > 0:
+        portfolio_tp_enabled = True
+        portfolio_tp_mode = "amount"
+        portfolio_tp_amount = target_profit
+
     custom["hedge_combo"] = {
         "target_profit": target_profit,
         "group_name": hedge.get("group_name"),
         "report_path": str(report_path),
-        "combo_close_enabled": bool(hedge.get("combo_close_enabled", target_profit > 0)),
-        "switch_enabled": bool(hedge.get("switch_enabled", False)),
+        "combo_close_enabled": bool(
+            hedge.get("combo_close_enabled", target_profit > 0)
+            or pair_tp_enabled
+            or portfolio_tp_enabled
+        ),
+        "switch_enabled": bool(
+            (portfolio_tp_enabled and portfolio_tp_switch)
+            or (pair_tp_enabled and pair_tp_switch)
+        ),
         "mode_label": hedge.get("mode_label") or "fixed_shared",
+        "max_pairs": max_pairs,
+        "pair_tp_enabled": pair_tp_enabled,
+        "pair_tp_mode": pair_tp_mode,
+        "pair_tp_ratio": pair_tp_ratio,
+        "pair_tp_amount": pair_tp_amount,
+        "pair_tp_switch": pair_tp_switch,
+        "portfolio_tp_enabled": portfolio_tp_enabled,
+        "portfolio_tp_mode": portfolio_tp_mode,
+        "portfolio_tp_ratio": portfolio_tp_ratio,
+        "portfolio_tp_amount": portfolio_tp_amount,
+        "portfolio_tp_switch": portfolio_tp_switch,
     }
     try:
         config["max_open_trades"] = int(config.get("max_open_trades") or 1) + int(
@@ -1356,22 +1441,42 @@ def _load_hedge_combo_report(report_path) -> dict | None:
             "回测强平以 custom_exit 市价单近似，实盘为真实市价单；",
             "回测换币使用历史扫描快照排名，实盘为实时扫描+机器人重启。",
         ]
+    pair_tp_enabled = bool(data.get("pair_tp_enabled", False))
+    portfolio_tp_enabled = bool(data.get("portfolio_tp_enabled", False))
+    pair_events = [e for e in events if e.get("level") == "pair"]
+    portfolio_events = [e for e in events if e.get("level") == "portfolio"]
     if switch_enabled:
         note = (
-            "策略内联合止盈仿真：组合权益（两腿浮盈+已实现）触达目标时 combo_tp 强平，"
-            "双腿空仓后按历史扫描排名换币；强平以市价单近似。"
+            "策略内两级止盈仿真：单币对冲止盈(per-pair)与对冲组合止盈(portfolio)各自"
+            "按本轮增量触发并强平，空仓后按历史对冲评分 evolve_whitelist 轮换；"
+            "强平以市价单近似。"
         )
     elif combo_close_enabled:
         note = (
-            "策略内联合止盈仿真：组合权益触达目标时 combo_tp 强平双腿；"
-            "按配置不换币，平仓后继续在原交易对等待重新开仓。"
+            "策略内两级止盈仿真：达阈值时强平对应仓位；按配置不换币，"
+            "平仓后继续在原交易对等待重新开仓。"
         )
     else:
-        note = "联合止盈未启用，未触发平仓换币。"
+        note = "两级止盈未启用，未触发平仓换币。"
     return {
         "target_profit": _safe_float(data.get("target_profit"), 0.0),
         "group_name": data.get("group_name"),
         "trigger_count": _safe_int(data.get("trigger_count"), len(events)),
+        "pair_trigger_count": _safe_int(data.get("pair_trigger_count"), len(pair_events)),
+        "portfolio_trigger_count": _safe_int(
+            data.get("portfolio_trigger_count"), len(portfolio_events)
+        ),
+        "max_pairs": _safe_int(data.get("max_pairs"), 1),
+        "pair_tp_enabled": pair_tp_enabled,
+        "pair_tp_mode": data.get("pair_tp_mode"),
+        "pair_tp_ratio": _safe_float(data.get("pair_tp_ratio"), 0.0),
+        "pair_tp_amount": _safe_float(data.get("pair_tp_amount"), 0.0),
+        "pair_tp_switch": bool(data.get("pair_tp_switch", False)),
+        "portfolio_tp_enabled": portfolio_tp_enabled,
+        "portfolio_tp_mode": data.get("portfolio_tp_mode"),
+        "portfolio_tp_ratio": _safe_float(data.get("portfolio_tp_ratio"), 0.0),
+        "portfolio_tp_amount": _safe_float(data.get("portfolio_tp_amount"), 0.0),
+        "portfolio_tp_switch": bool(data.get("portfolio_tp_switch", False)),
         "switch_enabled": switch_enabled,
         "combo_close_enabled": combo_close_enabled,
         "events": events,
@@ -1434,6 +1539,9 @@ def _finish_hedge_joint_result(
         "joint_switch": switch_enabled,
         "switch_enabled": switch_enabled,
         "combo_close_enabled": combo_close_enabled,
+        "max_pairs": hedge.get("max_pairs", 1),
+        "pair_tp_enabled": hedge.get("pair_tp_enabled", False),
+        "portfolio_tp_enabled": hedge.get("portfolio_tp_enabled", False),
         "target_profit": hedge.get("target_profit") if combo_close_enabled else 0.0,
         "shared_wallet": True,
         "temporary": bool(hedge.get("temporary")),
@@ -1480,13 +1588,14 @@ def _start_hedge_backtest(bot_id: int, req: BacktestRequest, plan: dict, timeran
         raise HTTPException(400, "对冲回测需要同时存在多、空两条腿机器人。")
     switch_enabled = bool(hedge.get("switch_enabled"))
     combo_close_enabled = bool(hedge.get("combo_close_enabled"))
+    need_scanner = bool(hedge.get("scanner_enabled", switch_enabled))
     mode_label = hedge.get("mode_label") or (
         "joint_switch" if switch_enabled else "fixed_shared"
     )
-    mode = "joint" if switch_enabled else "fixed"
+    mode = "joint" if (need_scanner or switch_enabled) else "fixed"
     timeframe = req.timeframe or "30m"
     manifest = None
-    if switch_enabled:
+    if need_scanner:
         for leg in legs:
             manifest = _load_scanner_manifest(
                 leg["bot"], leg["bot_id"], leg["side"], timerange, timeframe
@@ -1496,7 +1605,7 @@ def _start_hedge_backtest(bot_id: int, req: BacktestRequest, plan: dict, timeran
         if manifest is None:
             raise HTTPException(
                 400,
-                "联合止盈换币回测需要先完成两阶段历史筛选数据下载，请重新点击「下载数据」。",
+                "对冲多对/止盈换币回测需要先完成两阶段历史筛选数据下载，请重新点击「下载数据」。",
             )
 
     prepared = []
@@ -1516,15 +1625,18 @@ def _start_hedge_backtest(bot_id: int, req: BacktestRequest, plan: dict, timeran
             )
             excluded_pairs.extend(leg_excluded)
             continue
-        if switch_enabled:
+        if need_scanner:
             kwargs = {
                 "scanner_manifest": manifest,
                 "require_scanner_manifest": True,
             }
         else:
+            pairs = list(hedge.get("pairs") or [])
             pair = hedge.get("pair")
+            if not pairs and pair:
+                pairs = [pair]
             kwargs = {
-                "force_fixed_pairs": [pair] if pair else [],
+                "force_fixed_pairs": pairs,
                 "disable_scanner": True,
             }
         config_path = _prepare_backtest_config(
@@ -1804,10 +1916,17 @@ def _start_temp_hedge_backtest(bot_id: int, req: BacktestRequest, raw_legs, time
         raise HTTPException(400, "对冲临时回测的两条腿必须使用同一交易对")
     hedge_meta = {
         "pair": prepared[0].get("pair"),
+        "pairs": [prepared[0].get("pair")] if prepared[0].get("pair") else [],
+        "max_pairs": 1,
+        "scanner_enabled": False,
         "mode_label": "fixed_shared",
         "switch_enabled": False,
         "combo_close_enabled": False,
         "target_profit": 0.0,
+        "pair_tp_enabled": False,
+        "pair_tp_switch": False,
+        "portfolio_tp_enabled": False,
+        "portfolio_tp_switch": False,
         "shared_wallet": True,
         "temporary": True,
         "legs": prepared,

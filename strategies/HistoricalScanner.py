@@ -876,3 +876,34 @@ def historical_direction_scores(
     if keep is not None and keep > 0:
         scores = dict(list(scores.items())[:keep])
     return scores
+
+
+def historical_hedge_scores(
+    frames: dict[str, pd.DataFrame],
+    as_of,
+    volume_top_n: int,
+    funding_rates: dict[str, float] | None = None,
+    mcap_top_n: int = 0,
+    mcap_supplies: dict[str, float] | None = None,
+    prepared: dict[str, dict] | None = None,
+    keep: int | None = None,
+) -> dict[str, float]:
+    """对冲模式用：返回 {symbol: score} 全池方向中性评分表。
+
+    与实盘 GridScanner.scan_hedge_scores 同口径，供回测侧 evolve_whitelist
+    做多对轮换（持仓钉住、空位替换、容量=max_open_trades）。
+    """
+    pool = _build_candidate_pool(
+        frames, as_of, volume_top_n, funding_rates,
+        mcap_top_n, mcap_supplies, prepared,
+    )
+    ranked = []
+    for candidate in pool:
+        score = _hedge_score(candidate)
+        if score is not None:
+            ranked.append((candidate["symbol"], float(score)))
+    ranked.sort(key=lambda item: (-item[1], item[0]))
+    scores = {symbol: score for symbol, score in ranked}
+    if keep is not None and keep > 0:
+        scores = dict(list(scores.items())[:keep])
+    return scores

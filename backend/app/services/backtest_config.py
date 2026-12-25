@@ -866,6 +866,9 @@ def _hedge_backtest_plan(bot: dict, bot_id: int) -> dict:
                 "side": grid.get("hedge_side") or "long",
                 "joint_switch": _hedge_switch_flag(grid),
                 "pair": pairs[0] if pairs else None,
+                "pairs": pairs,
+                "max_pairs": 1,
+                "scanner_enabled": bool(grid.get("dynamic_whitelist")),
                 "missing_peer": True,
             },
         }
@@ -876,33 +879,118 @@ def _hedge_backtest_plan(bot: dict, bot_id: int) -> dict:
         {"bot_id": bot_id, "bot": bot, "side": my_side, "label": f"{bot.get('name') or bot_id}-{my_side}"},
         {"bot_id": peer_id, "bot": peer, "side": peer_side, "label": f"{peer.get('name') or peer_id}-{peer_side}"},
     ]
-    both_switch = all(
-        _hedge_switch_flag(_grid_grid_config(leg["bot"]))
-        for leg in legs
+    long_grid = _grid_grid_config(legs[0]["bot"])
+    short_grid = _grid_grid_config(legs[1]["bot"])
+
+    def _both_flag(key: str, legacy: str | None = None) -> bool:
+        values = []
+        for g in (long_grid, short_grid):
+            if g.get(key) is not None:
+                values.append(bool(g.get(key)))
+            elif legacy and g.get(legacy) is not None:
+                values.append(bool(g.get(legacy)))
+            else:
+                values.append(False)
+        return len(values) == 2 and all(values)
+
+    def _first_value(key: str, default=None):
+        for g in (long_grid, short_grid):
+            if g.get(key) is not None:
+                return g.get(key)
+        return default
+
+    both_switch = _both_flag("hedge_portfolio_tp_switch", legacy="hedge_joint_switch")
+    pair_tp_enabled = _both_flag("hedge_pair_tp_enabled")
+    pair_tp_mode = str(_first_value("hedge_pair_tp_mode", "ratio") or "ratio").lower()
+    pair_tp_ratio = _safe_float(_first_value("hedge_pair_tp_ratio", 0.0), 0.0)
+    pair_tp_amount = _safe_float(_first_value("hedge_pair_tp_amount", 0.0), 0.0)
+    pair_tp_switch = _both_flag("hedge_pair_tp_switch")
+    portfolio_tp_enabled = _both_flag("hedge_portfolio_tp_enabled")
+    portfolio_tp_mode = str(
+        _first_value("hedge_portfolio_tp_mode", "amount") or "amount"
+    ).lower()
+    portfolio_tp_ratio = _safe_float(_first_value("hedge_portfolio_tp_ratio", 0.0), 0.0)
+    portfolio_tp_amount = _safe_float(
+        _first_value("hedge_portfolio_tp_amount", 0.0), 0.0
     )
+    portfolio_tp_switch = _both_flag(
+        "hedge_portfolio_tp_switch", legacy="hedge_joint_switch"
+    )
+
     combo_group = _combo_group_for_bot_ids({leg["bot_id"] for leg in legs})
     target_profit = _safe_float((combo_group or {}).get("target_profit"), 0.0)
-    combo_close_enabled = combo_group is not None and target_profit > 0
-    switch_enabled = bool(combo_close_enabled and both_switch)
+    legacy_combo_close = combo_group is not None and target_profit > 0
+    if not portfolio_tp_enabled and legacy_combo_close:
+        portfolio_tp_enabled = True
+        portfolio_tp_mode = "amount"
+        portfolio_tp_amount = target_profit
+    portfolio_close_enabled = bool(
+        portfolio_tp_enabled
+        and (
+            (portfolio_tp_mode == "ratio" and portfolio_tp_ratio > 0)
+            or (portfolio_tp_mode != "ratio" and portfolio_tp_amount > 0)
+        )
+    )
+    pair_close_enabled = bool(
+        pair_tp_enabled
+        and (
+            (pair_tp_mode == "ratio" and pair_tp_ratio > 0)
+            or (pair_tp_mode != "ratio" and pair_tp_amount > 0)
+        )
+    )
+    combo_close_enabled = bool(portfolio_close_enabled or pair_close_enabled)
+    switch_enabled = bool(
+        (portfolio_close_enabled and portfolio_tp_switch)
+        or (pair_close_enabled and pair_tp_switch)
+    )
+    scanner_enabled = all(
+        bool(g.get("dynamic_whitelist")) for g in (long_grid, short_grid)
+    )
+    max_pairs = 1
+    for leg in legs:
+        try:
+            max_pairs = max(max_pairs, int(leg["bot"].get("maxOpenTrades") or 1))
+        except (TypeError, ValueError):
+            pass
     if switch_enabled:
         mode_label = "joint_switch"
     elif combo_close_enabled:
         mode_label = "combo_close_only"
     else:
         mode_label = "fixed_shared"
-    mode = "joint" if switch_enabled else "fixed"
+    mode = "joint" if (scanner_enabled or switch_enabled) else "fixed"
     pair = _bot_pairs(bot) or _bot_pairs(peer) or []
+    pairs = list(
+        dict.fromkeys((_bot_pairs(bot) or []) + (_bot_pairs(peer) or []))
+    )
     return {
         "mode": mode,
         "hedge": {
             "group_id": (combo_group or {}).get("id"),
             "group_name": (combo_group or {}).get("name"),
-            "target_profit": target_profit if combo_close_enabled else 0.0,
+            "target_profit": (
+                target_profit
+                if portfolio_close_enabled and portfolio_tp_mode != "ratio"
+                else 0.0
+            ),
             "pair": pair[0] if pair else None,
+            "pairs": pairs,
+            "max_pairs": max_pairs,
+            "scanner_enabled": scanner_enabled,
             "joint_switch": switch_enabled,
             "both_switch": both_switch,
             "combo_close_enabled": combo_close_enabled,
             "switch_enabled": switch_enabled,
+            "pair_tp_enabled": pair_close_enabled,
+            "pair_tp_mode": pair_tp_mode,
+            "pair_tp_ratio": pair_tp_ratio,
+            "pair_tp_amount": pair_tp_amount,
+            "pair_tp_switch": pair_tp_switch,
+            "portfolio_tp_enabled": portfolio_close_enabled,
+            "portfolio_tp_mode": portfolio_tp_mode,
+            "portfolio_tp_ratio": portfolio_tp_ratio,
+            "portfolio_tp_amount": portfolio_tp_amount,
+            "portfolio_tp_switch": portfolio_tp_switch,
             "mode_label": mode_label,
             "shared_wallet": True,
             "legs": legs,
