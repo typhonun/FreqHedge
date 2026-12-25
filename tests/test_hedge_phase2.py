@@ -1,4 +1,4 @@
-"""Phase 2 测试：软轮换热重载语义、换币成本门/冷却、单腿护栏配置解析。"""
+"""Phase 2 测试：软轮换热重载语义、换币成本门、单腿护栏配置解析。"""
 import ast
 from pathlib import Path
 
@@ -68,14 +68,6 @@ def test_swap_cost_gate_disabled_when_min_gain_zero():
         closed_pairs={"B"}, min_gain=0.0,
     )
     assert wl == ["A", "C"] and added == ["C"]
-
-
-def test_swap_cooldown_blocked(kv_store):
-    kv_store["hedge_swap_meta_g1"] = {"last_swap_at": 1000.0}
-    assert bot_hedge._swap_cooldown_blocked("g1", 30, now_ts=1000.0 + 60) is True
-    assert bot_hedge._swap_cooldown_blocked("g1", 30, now_ts=1000.0 + 1801) is False
-    assert bot_hedge._swap_cooldown_blocked("g1", 0, now_ts=1000.0 + 1) is False
-    assert bot_hedge._swap_cooldown_blocked("other", 30, now_ts=1000.0 + 1) is False
 
 
 def _load_pure_hedge_guard():

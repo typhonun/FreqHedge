@@ -47,10 +47,10 @@ def test_set_hedge_group_whitelist_records_blocked_reason(kv_store):
     bot_hedge._set_hedge_group_whitelist(
         "g1", ["A"], source="dynamic_scan",
         open_pairs={"A"}, added_pairs=[], removed_pairs=[],
-        blocked_reason="cost_gate+cooldown", last_scan_result="unchanged",
+        blocked_reason="cost_gate", last_scan_result="unchanged",
     )
     snap = kv_store["hedge_group_whitelist_g1"]
-    assert snap["blocked_reason"] == "cost_gate+cooldown"
+    assert snap["blocked_reason"] == "cost_gate"
     assert snap["last_scan_result"] == "unchanged"
 
 
@@ -80,7 +80,7 @@ def test_build_hedge_group_status(kv_store):
     bot_hedge._set_hedge_group_whitelist(
         "g1", ["A", "B"], source="dynamic_scan",
         open_pairs={"A"}, added_pairs=["B"], removed_pairs=["C"],
-        blocked_reason="cooldown", last_scan_result="unchanged",
+        blocked_reason="cost_gate", last_scan_result="unchanged",
     )
     kv_store["hedge_group_scan_lock_g1"] = {"scanning": False, "started_at": 123.0}
     kv_store["hedge_swap_meta_g1"] = {"last_swap_at": 456.0, "whitelist": ["A", "B"]}
@@ -93,7 +93,7 @@ def test_build_hedge_group_status(kv_store):
     assert data["open_pairs"] == ["A"]
     assert data["added_pairs"] == ["B"]
     assert data["removed_pairs"] == ["C"]
-    assert data["blocked_reason"] == "cooldown"
+    assert data["blocked_reason"] == "cost_gate"
     assert data["last_scan_result"] == "unchanged"
     assert data["last_scan_at"] > 0
     assert data["last_swap_at"] == 456.0

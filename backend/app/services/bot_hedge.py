@@ -217,26 +217,6 @@ def _apply_swap_cost_gate(
     return new_whitelist, added_pairs
 
 
-def _swap_cooldown_blocked(hedge_group: str, cooldown_min: float, now_ts=None) -> bool:
-    """换币冷却：距上次实际换币不足 cooldown_min 分钟时返回 True。"""
-    try:
-        cooldown_min = float(cooldown_min or 0.0)
-    except (TypeError, ValueError):
-        cooldown_min = 0.0
-    if cooldown_min <= 0:
-        return False
-    try:
-        meta = ConfigManager.get_bot_kv(f"hedge_swap_meta_{hedge_group}") or {}
-        last_swap_at = float((meta or {}).get("last_swap_at", 0) or 0)
-    except Exception:
-        return False
-    if not last_swap_at:
-        return False
-    import time as _time
-    now = _time.time() if now_ts is None else float(now_ts)
-    return (now - last_swap_at) < cooldown_min * 60.0
-
-
 def _evolve_hedge_whitelist(
     baseline: list,
     score_map: dict,

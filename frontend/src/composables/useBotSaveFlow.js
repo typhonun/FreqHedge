@@ -240,7 +240,6 @@ export function useBotSaveFlow(deps) {
       delete strategyConfig.grid.hedge_portfolio_tp_ratio
       delete strategyConfig.grid.hedge_portfolio_tp_amount
       delete strategyConfig.grid.hedge_swap_min_score_gain
-      delete strategyConfig.grid.hedge_swap_cooldown_min
       delete strategyConfig.grid.hedge_leg_max_float_loss_ratio
       delete strategyConfig.grid.hedge_leg_max_margin_ratio
       delete strategyConfig.grid.hedge_adverse_max_hold_hours

@@ -154,9 +154,8 @@ GRID_DEFAULTS = {
     "hedge_portfolio_tp_amount": 10,
     "hedge_portfolio_tp_switch": False,   # 原 hedge_joint_switch（联合止盈换币）
 
-    # ★ 换币成本门/冷却 + 单腿护栏（Phase 2）
+    # ★ 换币成本门 + 单腿护栏（Phase 2）
     "hedge_swap_min_score_gain": 5.0,          # 新对评分需高出被换对的最小增益（0=关闭）
-    "hedge_swap_cooldown_min": 30,             # 换币冷却（分钟，0=关闭）
     "hedge_leg_max_float_loss_ratio": 0.0,     # 单腿浮亏上限（相对该对腿预算%，0=关闭）
     "hedge_leg_max_margin_ratio": 0.0,         # 单腿保证金占用上限（%，0=关闭）
     "hedge_adverse_max_hold_hours": 0.0,       # 逆势腿最长持有小时（0=关闭，超时释放最亏格）

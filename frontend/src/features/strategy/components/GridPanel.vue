@@ -673,20 +673,12 @@
           </div>
         </div>
 
-        <!-- 行3b（对冲）：换币成本门/冷却 + 单腿护栏 -->
+        <!-- 行3b（对冲）：换币成本门 + 单腿护栏 -->
         <div v-if="isScanner && isHedgeMode" class="form-row">
           <el-form-item label="换币最小评分增益" class="form-item-half">
             <div class="input-with-icon">
               <el-input-number v-model="config.grid.hedge_swap_min_score_gain" :min="0" :step="1" :controls="false" style="width: 100%" />
               <el-tooltip placement="top" effect="dark" content="新对评分需高出被换对至少该增益才换币；0=关闭。不满足时原地重置，避免高频换手">
-                <el-icon class="section-label__info"><InfoFilled /></el-icon>
-              </el-tooltip>
-            </div>
-          </el-form-item>
-          <el-form-item label="换币冷却(分钟)" class="form-item-half">
-            <div class="input-with-icon">
-              <el-input-number v-model="config.grid.hedge_swap_cooldown_min" :min="0" :step="5" :controls="false" style="width: 100%" />
-              <el-tooltip placement="top" effect="dark" content="两次换币最小间隔（分钟）；冷却期内命中换币将原地重置；0=关闭">
                 <el-icon class="section-label__info"><InfoFilled /></el-icon>
               </el-tooltip>
             </div>
@@ -1037,8 +1029,6 @@ const HEDGE_SCAN_RESULT_TEXT = {
 }
 const HEDGE_BLOCKED_TEXT = {
   cost_gate: '成本门未通过（评分增益不足）',
-  cooldown: '换币冷却中',
-  'cost_gate+cooldown': '成本门未通过 + 冷却中',
   peer_holding_pair: '对侧仍持有该交易对',
   no_candidate_pair: '无合格候选',
 }
@@ -1737,7 +1727,6 @@ watch(
       if (g.hedge_portfolio_tp_ratio == null) g.hedge_portfolio_tp_ratio = 3.0
       if (g.hedge_portfolio_tp_amount == null) g.hedge_portfolio_tp_amount = 10
       if (g.hedge_swap_min_score_gain == null) g.hedge_swap_min_score_gain = 5.0
-      if (g.hedge_swap_cooldown_min == null) g.hedge_swap_cooldown_min = 30
       if (g.hedge_leg_max_float_loss_ratio == null) g.hedge_leg_max_float_loss_ratio = 0.0
       if (g.hedge_leg_max_margin_ratio == null) g.hedge_leg_max_margin_ratio = 0.0
       if (g.hedge_adverse_max_hold_hours == null) g.hedge_adverse_max_hold_hours = 0.0

@@ -37,7 +37,6 @@ from app.services.bot_hedge import (
     _get_hedge_group_whitelist,
     _clear_removed_pair_runtime,
     _apply_swap_cost_gate,
-    _swap_cooldown_blocked,
     _evolve_hedge_whitelist,
     _update_hedge_scan_status,
     _build_hedge_group_status,
@@ -745,39 +744,21 @@ async def dynamic_whitelist_scan(bot_id: int, payload: DynamicWhitelistRequest):
                 _clear_hedge_pending(hedge_group, "no_candidate_pair", pair=closed_pair or None)
                 return {"success": False, "error": "未找到符合条件的交易对"}
 
-            # ★ 换币成本门 + 冷却：不满足则原地重置（保留原白名单，不换币）
+            # ★ 换币成本门：不满足则原地重置（保留原白名单，不换币）
             try:
                 min_gain = float(grid_config.get("hedge_swap_min_score_gain", 0) or 0)
             except (TypeError, ValueError):
                 min_gain = 0.0
-            try:
-                cooldown_min = float(grid_config.get("hedge_swap_cooldown_min", 0) or 0)
-            except (TypeError, ValueError):
-                cooldown_min = 0.0
             gated_wl, gated_added = _apply_swap_cost_gate(
                 baseline, new_whitelist, added_pairs, score_map,
                 closed_pairs=closed_pairs, min_gain=min_gain,
             )
-            cost_gate_blocked = (
-                gated_wl != new_whitelist or gated_added != added_pairs
-            )
-            cooldown_blocked = bool(
-                gated_added
-                and _swap_cooldown_blocked(hedge_group, cooldown_min, now_ts)
-            )
-            if cooldown_blocked:
-                gated_wl, gated_added = list(baseline), []
-            reasons = []
-            if cost_gate_blocked:
-                reasons.append("cost_gate")
-            if cooldown_blocked:
-                reasons.append("cooldown")
-            hedge_blocked_reason = "+".join(reasons)
-            if hedge_blocked_reason:
+            if gated_wl != new_whitelist or gated_added != added_pairs:
+                hedge_blocked_reason = "cost_gate"
                 print(
-                    f"[API] 对冲换币被成本门/冷却拦截，原地重置 | group={hedge_group} | "
+                    f"[API] 对冲换币被成本门拦截，原地重置 | group={hedge_group} | "
                     f"baseline={baseline} new={new_whitelist} -> keep={gated_wl} | "
-                    f"min_gain={min_gain} blocked={hedge_blocked_reason}"
+                    f"min_gain={min_gain}"
                 )
             new_whitelist, added_pairs = gated_wl, gated_added
             hedge_removed_pairs = [p for p in baseline if p not in set(new_whitelist)]
