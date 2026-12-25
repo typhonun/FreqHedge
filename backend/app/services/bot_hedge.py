@@ -217,6 +217,32 @@ def _apply_swap_cost_gate(
     return new_whitelist, added_pairs
 
 
+def _resolve_optimal_min_score(
+    filter_config: dict,
+    is_hedge: bool,
+    hedge_default: float,
+    normal_default: float,
+) -> float:
+    """解析最优筛选门槛：对冲使用独立标定字段 hedge_optimal_min_score。"""
+    import math
+
+    default = float(hedge_default if is_hedge else normal_default)
+    cfg = filter_config or {}
+    if is_hedge:
+        raw = cfg.get("hedge_optimal_min_score")
+        if raw is None:
+            raw = cfg.get("scanner_optimal_min_score", default)
+    else:
+        raw = cfg.get("scanner_optimal_min_score", default)
+    try:
+        value = float(raw)
+    except (TypeError, ValueError):
+        return default
+    if not math.isfinite(value):
+        return default
+    return max(0.0, min(100.0, value))
+
+
 def _evolve_hedge_whitelist(
     baseline: list,
     score_map: dict,
@@ -224,19 +250,31 @@ def _evolve_hedge_whitelist(
     *,
     cap: int,
     closed_pairs=None,
+    mode: str = "normal",
+    target_count: int | None = None,
+    optimal_min_score: float | None = None,
 ) -> tuple[list, list]:
-    """对冲多对白名单演化：与普通模式同口径（持仓钉住、空位轮换、容量=交易对数）。"""
-    from app.services.grid_scanner import evolve_whitelist
+    """对冲多对白名单演化：与多因子同口径（持仓钉住、空位轮换、容量=交易对数）。
+
+    mode='normal'：每轮按分数补齐/替换到容量 cap；
+    mode='accumulate'：每轮只新增 1 个 score>=optimal_min_score 的最高分候选。
+    """
+    from app.services.grid_scanner import OPTIMAL_MIN_SCORE, evolve_whitelist
 
     cap = max(1, int(cap or 1))
+    if target_count is None:
+        target_count = cap
+    if optimal_min_score is None:
+        optimal_min_score = OPTIMAL_MIN_SCORE
     return evolve_whitelist(
         baseline,
         score_map or {},
         set(open_pairs or []),
         cap=cap,
-        mode="normal",
-        target_count=cap,
+        mode=mode,
+        target_count=target_count,
         closed_pairs=set(closed_pairs or []),
+        optimal_min_score=float(optimal_min_score),
     )
 
 

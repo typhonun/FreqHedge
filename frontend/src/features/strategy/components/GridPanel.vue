@@ -1735,6 +1735,7 @@ watch(
       if (!g.hedge_portfolio_tp_mode) g.hedge_portfolio_tp_mode = 'amount'
       if (g.hedge_portfolio_tp_ratio == null) g.hedge_portfolio_tp_ratio = 3.0
       if (g.hedge_portfolio_tp_amount == null) g.hedge_portfolio_tp_amount = 10
+      if (g.hedge_optimal_min_score == null) g.hedge_optimal_min_score = 65
       if (g.hedge_swap_min_score_gain == null) g.hedge_swap_min_score_gain = 5.0
       if (g.hedge_leg_max_float_loss_ratio == null) g.hedge_leg_max_float_loss_ratio = 0.0
       if (g.hedge_leg_max_margin_ratio == null) g.hedge_leg_max_margin_ratio = 0.0

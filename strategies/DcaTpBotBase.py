@@ -124,6 +124,29 @@ def pure_roi_target(levels, elapsed):
     return None, 0
 
 
+HEDGE_OPTIMAL_MIN_SCORE = 65.0
+
+
+def pure_historical_optimal_min_score(config, default_normal=None, default_hedge=None) -> float:
+    """回测最优入选分：对冲使用独立标定字段 hedge_optimal_min_score（默认 65）。"""
+    cfg = config if isinstance(config, dict) else {}
+    is_hedge = bool(cfg.get("hedge_mode"))
+    normal_default = OPTIMAL_MIN_SCORE if default_normal is None else float(default_normal)
+    hedge_default = HEDGE_OPTIMAL_MIN_SCORE if default_hedge is None else float(default_hedge)
+    default = hedge_default if is_hedge else normal_default
+    if is_hedge:
+        raw = cfg.get("hedge_optimal_min_score")
+        if raw is None:
+            raw = cfg.get("scanner_optimal_min_score", default)
+    else:
+        raw = cfg.get("scanner_optimal_min_score", default)
+    try:
+        value = float(raw)
+    except (TypeError, ValueError):
+        return default
+    return value if np.isfinite(value) else default
+
+
 def pure_hedge_should_timed_scan(hedge_group, is_short) -> bool:
     """对冲定时换币发起判定（纯函数）：仅主腿(long)单边发起，避免两腿重复请求。"""
     if not hedge_group:
@@ -619,21 +642,14 @@ class DcaTpBotBase(IStrategy):
 
     def _historical_accumulate_enabled(self) -> bool:
         """「最优筛选」模式：每轮全池分数表取最高且达标的 1 个逐步累积，
-        持仓币钉住，白名单容量 = maxOpenTrades。与实盘 bots.py 同口径。"""
+        持仓币钉住，白名单容量 = maxOpenTrades。对冲与多因子同口径。"""
         if not self._is_backtesting() or not self._historical_scanner_enabled():
             return False
         config = self._historical_scanner_config()
-        return bool(
-            config.get("scanner_accumulate") and not config.get("hedge_mode")
-        )
+        return bool(config.get("scanner_accumulate"))
 
     def _historical_optimal_min_score(self) -> float:
-        config = self._historical_scanner_config()
-        try:
-            value = float(config.get("scanner_optimal_min_score", OPTIMAL_MIN_SCORE))
-            return value if pd.notna(value) else OPTIMAL_MIN_SCORE
-        except (TypeError, ValueError):
-            return OPTIMAL_MIN_SCORE
+        return pure_historical_optimal_min_score(self._historical_scanner_config())
 
     def _historical_whitelist_cap(self) -> int:
         """白名单容量统一为最大持仓数（对冲=交易对数，弹性仓位取基础最大持仓数）。"""

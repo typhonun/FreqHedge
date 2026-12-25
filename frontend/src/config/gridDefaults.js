@@ -55,6 +55,8 @@ export const GRID_DEFAULTS = Object.freeze({
   hedge_portfolio_tp_ratio: 3.0,
   hedge_portfolio_tp_amount: 10,
   hedge_portfolio_tp_switch: false, // 原 hedge_joint_switch（对冲组合止盈换币）
+  // 对冲最优筛选模式：复用 scanner_accumulate 开关，评分门槛独立标定（对冲评分尺度高于多因子）
+  hedge_optimal_min_score: 65,
   // Phase 2: 换币成本门 + 单腿护栏
   hedge_swap_min_score_gain: 5.0,
   hedge_leg_max_float_loss_ratio: 0.0,

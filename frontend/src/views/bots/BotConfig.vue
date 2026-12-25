@@ -142,6 +142,9 @@
       :taken-pairs="takenPairsPlain"
       :initial-volume-top-n="scannerFilters.volumeTopN"
       :initial-mcap-top-n="scannerFilters.mcapTopN"
+      :initial-target-count="Math.max(1, Number(botBaseInfo.maxOpenTrades || 2))"
+      :initial-accumulate="scannerAccumulate"
+      :initial-optimal-min-score="hedgeOptimalMinScore"
       @confirm="handleHedgeConfirm"
     />
   </div>
@@ -245,6 +248,12 @@ const scannerAccumulate = computed(() => {
     ? (strategyConfig.grid || {})
     : (strategyConfig.pair_switch || {})
   return Boolean(config.scanner_accumulate)
+})
+
+// 对冲最优入选分：评分尺度高于多因子，默认 65
+const hedgeOptimalMinScore = computed(() => {
+  const config = strategyType.value === 'grid' ? (strategyConfig.grid || {}) : {}
+  return Math.min(100, Math.max(0, Number(config.hedge_optimal_min_score ?? 65)))
 })
 
 // 注：交易方向→多因子目标数的清零 watcher 放在 botBaseInfo 声明之后注册，

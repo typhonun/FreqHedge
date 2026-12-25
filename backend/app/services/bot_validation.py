@@ -30,7 +30,7 @@ def _scanner_target_count(bot: dict, direction: str) -> int:
 def _initialize_empty_scanner_whitelist(bot_id: int, data: dict):
     """Keep the runtime whitelist aligned with an empty/non-empty scanner configuration."""
     base = data.get("base") or {}
-    if base.get("pairSelectionMode") != "scanner":
+    if base.get("pairSelectionMode") not in ("scanner", "hedge"):
         return
 
     is_empty = not base.get("pair")

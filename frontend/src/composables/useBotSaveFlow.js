@@ -240,6 +240,7 @@ export function useBotSaveFlow(deps) {
       delete strategyConfig.grid.hedge_portfolio_tp_ratio
       delete strategyConfig.grid.hedge_portfolio_tp_amount
       delete strategyConfig.grid.hedge_swap_min_score_gain
+      delete strategyConfig.grid.hedge_optimal_min_score
       delete strategyConfig.grid.hedge_leg_max_float_loss_ratio
       delete strategyConfig.grid.hedge_leg_max_margin_ratio
       delete strategyConfig.grid.hedge_adverse_max_hold_hours
@@ -303,7 +304,9 @@ export function useBotSaveFlow(deps) {
     if (!grid) return null
 
     const group = String(botBaseInfo.value.name || '').trim() || 'hedge'
-    const pairName = botBaseInfo.value.pair?.[0]?.name || botBaseInfo.value.pair?.[0] || ''
+    const pairNames = (botBaseInfo.value.pair || [])
+      .map((item) => (item && typeof item === 'object' ? item.name : item))
+      .filter(Boolean)
     const halfCapital = (Number(botBaseInfo.value.capital) || 0) / 2
     const gridCount = Math.max(1, Number(grid.grid_count) || 20)
     const maxPairs = Math.max(1, Number(botBaseInfo.value.maxOpenTrades) || 1)
@@ -315,7 +318,7 @@ export function useBotSaveFlow(deps) {
       const p = JSON.parse(JSON.stringify(tpl))
       const g = p.gridConfig.grid
       p.base.name = `${group}-${side === 'long' ? '多' : '空'}`
-      p.base.pair = pairName ? [pairName] : []
+      p.base.pair = [...pairNames]
       p.base.capital = halfCapital
       p.base.stakeAmount = halfCapital / gridCount / maxPairs
       p.base.maxOpenTrades = maxPairs
@@ -336,6 +339,8 @@ export function useBotSaveFlow(deps) {
         delete g.hedge_joint_switch
       }
       if (g.hedge_portfolio_tp_switch == null) g.hedge_portfolio_tp_switch = false
+      if (g.scanner_accumulate == null) g.scanner_accumulate = false
+      if (g.hedge_optimal_min_score == null) g.hedge_optimal_min_score = 65
       g.smart_range_mode = g.smart_range_mode || 'moderate'
       g.lower_price = 0
       g.upper_price = 0
@@ -786,12 +791,14 @@ export function useBotSaveFlow(deps) {
   }
 
   const handleHedgeConfirm = (rows, filters = {}) => {
-    const row = Array.isArray(rows) ? rows[0] : rows
-    if (!row) return
-    const symbol = row.symbol || row.name
-    if (!symbol) return
+    const selected = Array.isArray(rows) ? rows : (rows ? [rows] : [])
+    const newPairs = selected
+      .map((row) => (row && (row.symbol || row.name)) || '')
+      .filter(Boolean)
+      .map((symbol) => ({ name: symbol, direction: 'HEDGE' }))
+    const targetCount = Math.max(1, Number(filters.targetCount ?? botBaseInfo.value.maxOpenTrades) || 1)
+    if (!newPairs.length && targetCount < 1) return
 
-    const newPairs = [{ name: symbol, direction: 'HEDGE' }]
     cachedHedgePairs.value = JSON.parse(JSON.stringify(newPairs))
     if (strategyConfig.grid) {
       strategyConfig.grid.scanner_volume_top_n = Math.min(
@@ -799,6 +806,10 @@ export function useBotSaveFlow(deps) {
       )
       strategyConfig.grid.scanner_mcap_top_n = Math.min(
         2000, Math.max(0, Number(filters.mcapTopN ?? scannerFilters.value.mcapTopN))
+      )
+      strategyConfig.grid.scanner_accumulate = Boolean(filters.accumulate)
+      strategyConfig.grid.hedge_optimal_min_score = Math.min(
+        100, Math.max(0, Number(filters.optimalMinScore ?? 65))
       )
     }
 
@@ -809,7 +820,13 @@ export function useBotSaveFlow(deps) {
       pairSelectMode.value = 'hedge'
     }
     botBaseInfo.value.pair = newPairs
-    botBaseInfo.value.maxOpenTrades = Math.max(1, Number(botBaseInfo.value.maxOpenTrades) || 1)
+    // 目标交易对数 / 多选数量与最大对冲对数统一：自动提升到至少选中/目标数量
+    botBaseInfo.value.maxOpenTrades = Math.max(
+      1,
+      Number(botBaseInfo.value.maxOpenTrades) || 1,
+      targetCount,
+      newPairs.length,
+    )
     botBaseInfo.value.direction = 'both'
     if (botBaseInfo.value.tradingMode === 'spot') {
       botBaseInfo.value.tradingMode = 'futures'

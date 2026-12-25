@@ -1,5 +1,8 @@
 # ⚠️ 修改时请同步 frontend/src/config/gridDefaults.js
 
+# 对冲评分尺度高于多因子（ATR/ADX/EMA纠缠/Hurst 累加），最优入选分默认 65
+HEDGE_OPTIMAL_MIN_SCORE = 65.0
+
 # 趋势过滤完全耦合：enabled 为唯一总开关，前端只有一个按钮。
 # 启用时同步打开动量层（enabled/fast/slow）+ 结构层（ema_enable/daily_enable）；
 # 关闭时全部关闭。旧配置缺 enabled 时，任一子层开启即视为总开关开启并向上耦合。
@@ -153,6 +156,9 @@ GRID_DEFAULTS = {
     "hedge_portfolio_tp_ratio": 3.0,
     "hedge_portfolio_tp_amount": 10,
     "hedge_portfolio_tp_switch": False,   # 原 hedge_joint_switch（联合止盈换币）
+
+    # ★ 对冲最优筛选模式（复用 scanner_accumulate 开关，评分门槛独立标定）
+    "hedge_optimal_min_score": HEDGE_OPTIMAL_MIN_SCORE,
 
     # ★ 换币成本门 + 单腿护栏（Phase 2）
     "hedge_swap_min_score_gain": 5.0,          # 新对评分需高出被换对的最小增益（0=关闭）

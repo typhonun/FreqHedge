@@ -12,7 +12,7 @@ from app.database import SessionLocal
 from app.models.archived_bot import ArchivedBot
 from app.models.archived_profit import ArchivedProfit
 from app.services.config_service import ConfigService
-from app.core.defaults import BOT_DEFAULTS, RISK_DEFAULTS
+from app.core.defaults import BOT_DEFAULTS, HEDGE_OPTIMAL_MIN_SCORE, RISK_DEFAULTS
 from app.core.strategy_registry import get_strategy
 from app.services.exchange_service import ExchangeService
 from app.services.bot_validation import (
@@ -37,6 +37,7 @@ from app.services.bot_hedge import (
     _get_hedge_group_whitelist,
     _clear_removed_pair_runtime,
     _apply_swap_cost_gate,
+    _resolve_optimal_min_score,
     _evolve_hedge_whitelist,
     _update_hedge_scan_status,
     _build_hedge_group_status,
@@ -526,7 +527,6 @@ async def dynamic_whitelist_scan(bot_id: int, payload: DynamicWhitelistRequest):
     5. 释放扫描锁，允许后续正常开仓
     """
     import asyncio
-    import math
     import time as _time
     from app.services.grid_scanner import GridScanner, OPTIMAL_MIN_SCORE, evolve_whitelist
     from app.services.config_service import ConfigService
@@ -671,18 +671,13 @@ async def dynamic_whitelist_scan(bot_id: int, payload: DynamicWhitelistRequest):
 
         # 白名单容量统一为 maxOpenTrades（对冲模式 = 交易对数）；
         # 普通模式每轮新增 target_count 个，最优筛选模式每轮新增 1 个且需达到最优门槛。
-        accumulate = (
-            not is_hedge_grid
-            and bool(filter_config.get("scanner_accumulate"))
+        accumulate = bool(filter_config.get("scanner_accumulate"))
+        optimal_min_score = _resolve_optimal_min_score(
+            filter_config,
+            is_hedge_grid,
+            hedge_default=HEDGE_OPTIMAL_MIN_SCORE,
+            normal_default=OPTIMAL_MIN_SCORE,
         )
-        try:
-            optimal_min_score = float(
-                filter_config.get("scanner_optimal_min_score", OPTIMAL_MIN_SCORE)
-            )
-            if not math.isfinite(optimal_min_score):
-                optimal_min_score = OPTIMAL_MIN_SCORE
-        except (TypeError, ValueError):
-            optimal_min_score = OPTIMAL_MIN_SCORE
 
         try:
             whitelist_cap = max(1, int(bot.get("maxOpenTrades") or 1))
@@ -734,6 +729,9 @@ async def dynamic_whitelist_scan(bot_id: int, payload: DynamicWhitelistRequest):
                 open_pairs,
                 cap=whitelist_cap,
                 closed_pairs=closed_pairs,
+                mode="accumulate" if accumulate else "normal",
+                target_count=whitelist_cap,
+                optimal_min_score=optimal_min_score,
             )
             if not new_whitelist:
                 ConfigManager.set_bot_kv(lock_key, {"scanning": False, "updated_at": _time.time()})
@@ -764,7 +762,10 @@ async def dynamic_whitelist_scan(bot_id: int, payload: DynamicWhitelistRequest):
             hedge_removed_pairs = [p for p in baseline if p not in set(new_whitelist)]
             new_pair = added_pairs[0] if added_pairs else new_whitelist[0]
             print(
-                f"[API] 对冲多对扫描 | group={hedge_group} | 新增={added_pairs} | "
+                f"[API] 对冲多对扫描 | group={hedge_group} | "
+                f"模式={'累积最优' if accumulate else '普通'}"
+                f"{f'(≥{optimal_min_score:g})' if accumulate else ''} | "
+                f"新增={added_pairs} | "
                 f"移除={hedge_removed_pairs} | 钉住(持仓)={sorted(open_pairs)} | "
                 f"交易对上限={whitelist_cap} | 白名单={new_whitelist} | "
                 f"拦截={hedge_blocked_reason or '无'}"
