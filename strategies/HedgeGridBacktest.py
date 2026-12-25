@@ -122,6 +122,14 @@ def pure_hedge_portfolio_sl_hit(mode, threshold, round_profit, budget=0.0):
     return profit <= -threshold
 
 
+def pure_hedge_naked_cooldown_active(now, until):
+    """裸腿超时后的重入冷却是否生效（纯函数）。"""
+    try:
+        return float(now) < float(until or 0.0)
+    except (TypeError, ValueError):
+        return False
+
+
 def pure_hedge_union_cap_blocked(open_pairs, pair, max_pairs):
     """两腿并集交易对数上限门禁（纯函数）：新交易对超过 max_pairs 时拒绝。"""
     try:
@@ -287,6 +295,9 @@ class HedgeGridBacktest(GridBotBase):
         self._naked_leg_max_minutes = self._safe_float(
             _combo_or_grid("hedge_naked_leg_max_minutes", 0.0)
         )
+        self._naked_reentry_cooldown_min = self._safe_float(
+            _combo_or_grid("hedge_naked_reentry_cooldown_min", 0.0)
+        )
         self._net_exposure_band = self._safe_float(
             _combo_or_grid("hedge_net_exposure_band", 0.0)
         )
@@ -314,6 +325,7 @@ class HedgeGridBacktest(GridBotBase):
         self._pair_baseline = {}
         self._pair_closed_profit = {}
         self._pair_naked_since = {}
+        self._pair_naked_cooldown_until = {}
         self._pair_exit_reason = {}
         self._combo_active_pair = None
         self._combo_events = []
@@ -602,6 +614,17 @@ class HedgeGridBacktest(GridBotBase):
         fixed = set(self._combo_fixed_pairs_from_config())
         return not fixed or str(pair) in fixed
 
+    def _hedge_pair_in_cooldown(self, pair, current_time) -> bool:
+        key = str(pair)
+        until = self._pair_naked_cooldown_until.get(key)
+        if not until:
+            return False
+        now = self._event_timestamp(current_time) / 1000.0
+        if pure_hedge_naked_cooldown_active(now, until):
+            return True
+        self._pair_naked_cooldown_until.pop(key, None)
+        return False
+
     def _refresh_universe(self, current_time, closed_pairs=None):
         """立即刷新一帧历史扫描快照（持仓钉住、closed_pairs 被替换/移除）。"""
         self._ensure_legs()
@@ -659,6 +682,7 @@ class HedgeGridBacktest(GridBotBase):
             "portfolio_sl_ratio": self._portfolio_sl_ratio,
             "portfolio_sl_amount": self._portfolio_sl_amount,
             "naked_leg_max_minutes": self._naked_leg_max_minutes,
+            "naked_reentry_cooldown_min": self._naked_reentry_cooldown_min,
             "net_exposure_band": self._net_exposure_band,
             "live_semantics": [
                 "回测与实盘对齐：本轮增量口径（当前累计权益-本轮基线），触发后重置基线可循环触发；",
@@ -744,6 +768,13 @@ class HedgeGridBacktest(GridBotBase):
 
     def _trigger_naked_timeout(self, pair, current_time, equity_map, open_counts):
         """裸腿超时：单腿持仓超过 hedge_naked_leg_max_minutes 强制平仓（不换币）。"""
+        # 立即清除裸腿计时，避免平仓后重开被旧时间戳再次判超时
+        self._pair_naked_since.pop(pair, None)
+        if self._naked_reentry_cooldown_min > 0:
+            now_sec = self._event_timestamp(current_time) / 1000.0
+            self._pair_naked_cooldown_until[pair] = (
+                now_sec + self._naked_reentry_cooldown_min * 60.0
+            )
         open_count = open_counts.get(pair, 0)
         event = {
             "index": len(self._combo_events) + 1,
@@ -780,6 +811,7 @@ class HedgeGridBacktest(GridBotBase):
         self._combo_write_report()
 
     def _finalize_pair_exit(self, pair, current_time, equity_map):
+        self._pair_naked_since.pop(pair, None)
         self._pair_baseline[pair] = self._pair_closed_profit.get(pair, 0.0)
         event = self._pair_pending_events.pop(pair, None)
         reason = self._pair_exit_reason.pop(pair, "hedge_pair_tp")
@@ -979,7 +1011,11 @@ class HedgeGridBacktest(GridBotBase):
                     self._pair_force_exit.discard(pair)
                     finalized_any = True
         if finalized_any:
-            # 本根刚完成单对平仓/基线重置，下一根再评估，避免使用过期 open_pairs
+            # 本根刚完成单对平仓：先清理已平仓交易对的裸腿计时，避免下一根重开误判超时
+            for pair in list(self._pair_naked_since):
+                if pair not in open_pairs:
+                    self._pair_naked_since.pop(pair, None)
+            # 下一根再评估，避免使用过期 open_pairs
             return
 
         # 自然平仓 / 已平仓交易对：重置该对基线
@@ -1209,6 +1245,9 @@ class HedgeGridBacktest(GridBotBase):
         if str(pair) in self._pair_force_exit:
             return False
         if not self._pair_allowed(pair):
+            return False
+        if self._hedge_pair_in_cooldown(pair, current_time):
+            logger.info(f"[HedgeGrid] 裸腿重入冷却中，拒绝新开仓 {pair}")
             return False
         # max_pairs 语义 = 两腿并集同时持有的对冲交易对数上限
         open_pairs = self._combo_open_pair_set()

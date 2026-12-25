@@ -3865,9 +3865,11 @@ class GridBotBase(DcaTpBotBase):
                     return False
             # ★ 门禁 1：动态白名单扫描/配置生效期间，或对冲换币挂起期间，禁止新开仓
             if not self._is_backtesting() and self._dynamic_whitelist_enabled() and (
-                    self._is_whitelist_scanning() or self._is_hedge_switch_pending(pair)
+                    self._is_whitelist_scanning()
+                    or self._is_hedge_switch_pending(pair)
+                    or self._is_hedge_naked_cooldown(pair)
             ):
-                logger.info(f"{GRID_TAG} [{pair}] 动态白名单扫描/生效中或对冲换币挂起，暂缓新开仓")
+                logger.info(f"{GRID_TAG} [{pair}] 动态白名单扫描/生效中、对冲换币挂起或裸腿重入冷却，暂缓新开仓")
                 return False
 
             # ★ 门禁 2：开仓前校验交易对是否在最新白名单内

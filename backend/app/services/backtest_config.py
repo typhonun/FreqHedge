@@ -927,6 +927,9 @@ def _hedge_backtest_plan(bot: dict, bot_id: int) -> dict:
     naked_leg_max_minutes = _safe_float(
         _first_value("hedge_naked_leg_max_minutes", 0.0), 0.0
     )
+    naked_reentry_cooldown_min = _safe_float(
+        _first_value("hedge_naked_reentry_cooldown_min", 0.0), 0.0
+    )
     net_exposure_band = _safe_float(_first_value("hedge_net_exposure_band", 0.0), 0.0)
 
     combo_group = _combo_group_for_bot_ids({leg["bot_id"] for leg in legs})
@@ -1008,6 +1011,7 @@ def _hedge_backtest_plan(bot: dict, bot_id: int) -> dict:
             "portfolio_sl_ratio": portfolio_sl_ratio,
             "portfolio_sl_amount": portfolio_sl_amount,
             "naked_leg_max_minutes": naked_leg_max_minutes,
+            "naked_reentry_cooldown_min": naked_reentry_cooldown_min,
             "net_exposure_band": net_exposure_band,
             "mode_label": mode_label,
             "shared_wallet": True,

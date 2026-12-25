@@ -773,6 +773,14 @@
               </el-tooltip>
             </div>
           </el-form-item>
+          <el-form-item label="裸腿重入冷却(分钟)" class="form-item-half">
+            <div class="input-with-icon">
+              <el-input-number v-model="config.grid.hedge_naked_reentry_cooldown_min" :min="0" :step="10" :controls="false" class="num-input" />
+              <el-tooltip placement="top" effect="dark" content="裸腿超时平仓后，该交易对在冷却期内禁止重新开仓（0=关闭），避免平仓后立刻重开再次触发超时">
+                <el-icon class="section-label__info"><InfoFilled /></el-icon>
+              </el-tooltip>
+            </div>
+          </el-form-item>
         </div>
 
         <!-- 行4（所有模式）：区间追踪 -->
@@ -1792,6 +1800,7 @@ watch(
       if (g.hedge_leg_max_margin_ratio == null) g.hedge_leg_max_margin_ratio = 60.0
       if (g.hedge_adverse_max_hold_hours == null) g.hedge_adverse_max_hold_hours = 48.0
       if (g.hedge_naked_leg_max_minutes == null) g.hedge_naked_leg_max_minutes = 120
+      if (g.hedge_naked_reentry_cooldown_min == null) g.hedge_naked_reentry_cooldown_min = 60
       if (g.hedge_net_exposure_band == null) g.hedge_net_exposure_band = 0.5
       if (g.hedge_portfolio_sl_enabled == null) g.hedge_portfolio_sl_enabled = true
       if (!g.hedge_portfolio_sl_mode) g.hedge_portfolio_sl_mode = 'ratio'

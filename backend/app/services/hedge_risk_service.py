@@ -180,6 +180,16 @@ class HedgeRiskService:
         return value if value > 0 else 0.0
 
     @classmethod
+    def _naked_reentry_cooldown_minutes(cls, legs: dict) -> float:
+        try:
+            value = float(
+                cls._cfg_value(legs, "hedge_naked_reentry_cooldown_min", 0) or 0
+            )
+        except (TypeError, ValueError):
+            value = 0.0
+        return value if value > 0 else 0.0
+
+    @classmethod
     def _group_leg_state(cls, legs: dict) -> tuple[set, set, dict]:
         """返回 (long_open_pairs, short_open_pairs, exposure_by_pair)。
 
@@ -657,12 +667,36 @@ class HedgeRiskService:
         cls._force_exit_pair(bot.get("id"), pair, f"hedge_naked_timeout_{group}")
         cls._wait_pair_closed(bot.get("id"), pair)
         cls._clear_naked(group, pair)
+        # 裸腿超时后设置该对重入冷却，避免平仓后立刻重开再次超时
+        cooldown_min = cls._naked_reentry_cooldown_minutes(legs)
+        if cooldown_min > 0:
+            cls._save_round(
+                f"hedge_pair_naked_cooldown_{group}_{pair}",
+                {"until": now + cooldown_min * 60.0, "side": open_side},
+            )
         realized, _, _ = cls._group_accounting(legs, cache_seconds=1)
         cls._save_round(
             f"{cls.PAIR_ROUND_PREFIX}{group}_{pair}",
             cls._new_round(realized.get(pair, 0.0)),
         )
         return True
+
+    @classmethod
+    def _clear_group_naked(cls, group: str, legs: dict):
+        """清理组内所有裸腿计时/冷却残留，避免平仓后重开立即被判超时。"""
+        try:
+            pairs = set()
+            for side in ("long", "short"):
+                bot = legs.get(side) or {}
+                for item in (bot.get("pair") or []):
+                    name = item.get("name") if isinstance(item, dict) else item
+                    if name:
+                        pairs.add(str(name))
+            # 清掉候选对（含已平仓）的裸腿计时
+            for pair in pairs:
+                cls._clear_naked(group, pair)
+        except Exception:
+            pass
 
     @classmethod
     def check_group(cls, group: str, legs: dict):
@@ -678,6 +712,11 @@ class HedgeRiskService:
         portfolio_cfg = cls._portfolio_cfg(group, legs)
         portfolio_sl_cfg = cls._portfolio_sl_cfg(legs)
         pair_cfg = cls._pair_cfg(legs)
+
+        # 0) 清理已平仓交易对的裸腿计时残留（否则重开会被旧 since 立即判超时）
+        for pair in cls._candidate_pairs(realized, floating, open_pairs, legs):
+            if pair not in open_pairs:
+                cls._clear_naked(group, pair)
 
         # 1) 组合止损优先（尾部兜底）
         if portfolio_sl_cfg.get("enabled"):
@@ -813,6 +852,7 @@ class HedgeRiskService:
                         group, "pair_positions_not_closed", pair=pair
                     )
 
+            cls._clear_naked(group, pair)
             # 重置该对基线（用平仓后的累计已实现；平仓后下一轮 flat 兜底会再次校准）
             realized, _, _ = cls._group_accounting(legs, cache_seconds=1)
             new_state = cls._new_round(realized.get(pair, 0.0))
@@ -910,6 +950,7 @@ class HedgeRiskService:
                 else:
                     cls._clear_switch_pending(group, "portfolio_positions_not_closed")
 
+            cls._clear_group_naked(group, legs)
             # 重置组合与所有单对基线
             realized, _, _ = cls._group_accounting(legs, cache_seconds=1)
             for pair in cls._candidate_pairs(realized, {}, set(), legs):

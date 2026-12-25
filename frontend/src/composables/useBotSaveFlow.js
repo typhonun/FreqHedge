@@ -245,6 +245,7 @@ export function useBotSaveFlow(deps) {
       delete strategyConfig.grid.hedge_leg_max_margin_ratio
       delete strategyConfig.grid.hedge_adverse_max_hold_hours
       delete strategyConfig.grid.hedge_naked_leg_max_minutes
+      delete strategyConfig.grid.hedge_naked_reentry_cooldown_min
       delete strategyConfig.grid.hedge_net_exposure_band
       delete strategyConfig.grid.hedge_portfolio_sl_enabled
       delete strategyConfig.grid.hedge_portfolio_sl_mode
@@ -351,6 +352,7 @@ export function useBotSaveFlow(deps) {
       if (g.hedge_leg_max_margin_ratio == null) g.hedge_leg_max_margin_ratio = 60.0
       if (g.hedge_adverse_max_hold_hours == null) g.hedge_adverse_max_hold_hours = 48.0
       if (g.hedge_naked_leg_max_minutes == null) g.hedge_naked_leg_max_minutes = 120
+      if (g.hedge_naked_reentry_cooldown_min == null) g.hedge_naked_reentry_cooldown_min = 60
       if (g.hedge_net_exposure_band == null) g.hedge_net_exposure_band = 0.5
       if (g.hedge_portfolio_sl_enabled == null) g.hedge_portfolio_sl_enabled = true
       if (!g.hedge_portfolio_sl_mode) g.hedge_portfolio_sl_mode = 'ratio'

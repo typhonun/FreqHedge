@@ -147,6 +147,14 @@ def pure_historical_optimal_min_score(config, default_normal=None, default_hedge
     return value if np.isfinite(value) else default
 
 
+def pure_hedge_naked_cooldown_active(now, until) -> bool:
+    """裸腿超时后的重入冷却是否生效（纯函数）。"""
+    try:
+        return float(now) < float(until or 0.0)
+    except (TypeError, ValueError):
+        return False
+
+
 def pure_hedge_should_timed_scan(hedge_group, is_short) -> bool:
     """对冲定时换币发起判定（纯函数）：仅主腿(long)单边发起，避免两腿重复请求。"""
     if not hedge_group:
@@ -1066,6 +1074,22 @@ class DcaTpBotBase(IStrategy):
             return False
         except Exception:
             return False
+
+    def _is_hedge_naked_cooldown(self, pair=None) -> bool:
+        """裸腿超时平仓后该交易对的重入冷却（后端写 hedge_pair_naked_cooldown_{group}_{pair}）。"""
+        grp = self._hedge_group()
+        if not grp or not pair:
+            return False
+        try:
+            from core.config_manager import ConfigManager
+            data = ConfigManager.get_bot_kv(
+                f"hedge_pair_naked_cooldown_{grp}_{pair}"
+            )
+        except Exception:
+            return False
+        if not isinstance(data, dict):
+            return False
+        return pure_hedge_naked_cooldown_active(_time.time(), data.get("until"))
 
     def _maybe_periodic_whitelist_scan(self) -> None:
         try:
@@ -2022,9 +2046,11 @@ class DcaTpBotBase(IStrategy):
 
         # ★ 门禁 1：动态白名单扫描/生效期间，或对冲联合止盈挂起期间，禁止新开仓
         if not self._is_backtesting() and self._dynamic_whitelist_enabled() and (
-            self._is_whitelist_scanning() or self._is_hedge_switch_pending(pair)
+            self._is_whitelist_scanning()
+            or self._is_hedge_switch_pending(pair)
+            or self._is_hedge_naked_cooldown(pair)
         ):
-            logger.info(f"[{pair}] 动态白名单扫描/生效中或对冲换币挂起，暂缓新开仓")
+            logger.info(f"[{pair}] 动态白名单扫描/生效中、对冲换币挂起或裸腿重入冷却，暂缓新开仓")
             return False
 
         # ★ 门禁 2：开仓前校验交易对是否在最新有效白名单内
