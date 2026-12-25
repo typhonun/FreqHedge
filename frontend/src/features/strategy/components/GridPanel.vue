@@ -540,12 +540,92 @@
           </el-form-item>
         </div>
 
-        <!-- 行3（对冲）：对冲组合止盈换币 -->
+        <!-- 行3（对冲）：两级止盈开关（单币对冲止盈 / 对冲组合止盈） -->
         <div v-if="isScanner && isHedgeMode" class="form-row">
-          <el-form-item label="对冲组合止盈换币" class="form-item-half">
+          <el-form-item label="单币对冲止盈" class="form-item-half">
             <div class="input-with-icon">
-              <el-switch v-model="config.grid.hedge_portfolio_tp_switch" />
-              <el-tooltip placement="top" effect="dark" content="开启：对冲组合止盈达标统一平仓后，重新扫描并同步切换对冲币；关闭：不自动换币。与外部「联合止盈风控」解耦，仅作用于本对冲组">
+              <el-switch v-model="config.grid.hedge_pair_tp_enabled" />
+              <el-tooltip placement="top" effect="dark" content="同一交易对多空两腿合并的本轮净利（本轮已实现+浮盈）达到阈值时，市价全平该交易对双腿">
+                <el-icon class="section-label__info"><InfoFilled /></el-icon>
+              </el-tooltip>
+            </div>
+          </el-form-item>
+          <el-form-item label="对冲组合止盈" class="form-item-half">
+            <div class="input-with-icon">
+              <el-switch v-model="config.grid.hedge_portfolio_tp_enabled" />
+              <el-tooltip placement="top" effect="dark" content="整个对冲组合所有交易对合并的本轮净利达到阈值时，市价全平全部持仓">
+                <el-icon class="section-label__info"><InfoFilled /></el-icon>
+              </el-tooltip>
+            </div>
+          </el-form-item>
+        </div>
+
+        <!-- 单币对冲止盈参数 -->
+        <div v-if="isScanner && isHedgeMode && config.grid.hedge_pair_tp_enabled" class="pair-tp-subbox">
+          <div class="pair-tp-row">
+            <el-radio-group v-model="config.grid.hedge_pair_tp_mode" size="small">
+              <el-radio-button value="ratio">收益率 (%)</el-radio-button>
+              <el-radio-button value="amount">金额 (USDT)</el-radio-button>
+            </el-radio-group>
+            <div class="pair-tp-input-group">
+              <span class="smart-label">止盈阈值：</span>
+              <el-input-number
+                v-if="config.grid.hedge_pair_tp_mode === 'amount'"
+                v-model="config.grid.hedge_pair_tp_amount"
+                :min="0.1" :step="1" :precision="2"
+                controls-position="right" class="num-input"
+              />
+              <el-input-number
+                v-else
+                v-model="config.grid.hedge_pair_tp_ratio"
+                :min="0.1" :step="0.5" :precision="2"
+                controls-position="right" class="num-input"
+              />
+              <span class="unit-text">{{ config.grid.hedge_pair_tp_mode === 'amount' ? 'USDT' : '%' }}</span>
+            </div>
+            <span class="smart-label">达标后换币：</span>
+            <el-switch v-model="config.grid.hedge_pair_tp_switch" />
+          </div>
+        </div>
+
+        <!-- 对冲组合止盈参数 -->
+        <div v-if="isScanner && isHedgeMode && config.grid.hedge_portfolio_tp_enabled" class="pair-tp-subbox">
+          <div class="pair-tp-row">
+            <el-radio-group v-model="config.grid.hedge_portfolio_tp_mode" size="small">
+              <el-radio-button value="ratio">收益率 (%)</el-radio-button>
+              <el-radio-button value="amount">金额 (USDT)</el-radio-button>
+            </el-radio-group>
+            <div class="pair-tp-input-group">
+              <span class="smart-label">止盈阈值：</span>
+              <el-input-number
+                v-if="config.grid.hedge_portfolio_tp_mode === 'amount'"
+                v-model="config.grid.hedge_portfolio_tp_amount"
+                :min="0.1" :step="1" :precision="2"
+                controls-position="right" class="num-input"
+              />
+              <el-input-number
+                v-else
+                v-model="config.grid.hedge_portfolio_tp_ratio"
+                :min="0.1" :step="0.5" :precision="2"
+                controls-position="right" class="num-input"
+              />
+              <span class="unit-text">{{ config.grid.hedge_portfolio_tp_mode === 'amount' ? 'USDT' : '%' }}</span>
+            </div>
+            <span class="smart-label">达标后换币：</span>
+            <el-switch v-model="config.grid.hedge_portfolio_tp_switch" />
+          </div>
+        </div>
+
+        <!-- 对冲：定时换币间隔（复用 dynamic_whitelist_interval_hours，0=仅事件触发） -->
+        <div v-if="isScanner && isHedgeMode" class="form-row">
+          <el-form-item label="定时换币间隔(h)" class="form-item-half">
+            <div class="input-with-icon">
+              <el-input-number
+                v-model="config.grid.dynamic_whitelist_interval_hours"
+                :min="0" :max="24" :step="1" :precision="0"
+                controls-position="right" class="num-input"
+              />
+              <el-tooltip placement="top" effect="dark" content="按设定间隔扫描对冲评分榜并轮换未持仓交易对（持仓对钉住）；设为 0 则仅由单币/组合止盈事件触发换币">
                 <el-icon class="section-label__info"><InfoFilled /></el-icon>
               </el-tooltip>
             </div>
@@ -1648,7 +1728,7 @@ const pairTpHintText = computed(() => {
     ? amountPerGrid * count
     : Number(props.capital || 0)
   const suffix = props.isScanner && g.dynamic_whitelist
-    ? (g.hedge_mode ? '，对冲组合止盈后自动扫描换币' : '，平仓或定时自动扫描换币')
+    ? (g.hedge_mode ? '，对冲止盈/定时自动扫描换币' : '，平仓或定时自动扫描换币')
     : ''
   if (g.pair_tp_mode === 'ratio' && cap > 0) {
     const estUsdt = (cap * Number(g.pair_tp_ratio || 0)) / 100

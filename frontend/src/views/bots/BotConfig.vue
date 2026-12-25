@@ -946,7 +946,9 @@ watch(pairSelectMode, (mode, oldMode) => {
     botBaseInfo.value.pair = cachedHedgePairs.value.length > 0
       ? JSON.parse(JSON.stringify(cachedHedgePairs.value))
       : []
-    botBaseInfo.value.maxOpenTrades = Math.max(1, Number(botBaseInfo.value.maxOpenTrades) || 1)
+    // 对冲创建默认建议 2~3 对；已有大于 1 的设置则保留
+    const currentTrades = Number(botBaseInfo.value.maxOpenTrades) || 1
+    botBaseInfo.value.maxOpenTrades = currentTrades > 1 ? currentTrades : 2
     botBaseInfo.value.direction = 'both'
     if (botBaseInfo.value.tradingMode === 'spot') {
       botBaseInfo.value.tradingMode = 'futures'

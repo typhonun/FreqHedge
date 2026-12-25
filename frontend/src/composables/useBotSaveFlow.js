@@ -471,7 +471,7 @@ export function useBotSaveFlow(deps) {
       }
       if (botBaseInfo.value.capital < minGridCapital.value) {
         ElMessage.warning(
-          `资金过低！当前配置${isHedgeMode.value ? '对冲双机器人' : `并发 ${pairSelectMode.value === 'scanner' ? botBaseInfo.value.maxOpenTrades : 1} 个网格`}，` +
+          `资金过低！当前配置${isHedgeMode.value ? `对冲双机器人 × ${botBaseInfo.value.maxOpenTrades} 对` : `并发 ${pairSelectMode.value === 'scanner' ? botBaseInfo.value.maxOpenTrades : 1} 个网格`}，` +
           `最低需要 ${minGridCapital.value.toFixed(2)} USDT，否则极易产生无法平仓的尾仓。`
         )
         return false

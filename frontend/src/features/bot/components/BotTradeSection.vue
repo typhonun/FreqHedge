@@ -148,7 +148,7 @@
 
                 <!-- ★ 同样去掉 position: relative 和 padding-bottom -->
                 <div class="inline-field">
-                  <span class="inline-field__label">最大持仓数</span>
+                  <span class="inline-field__label">{{ pairSelectMode === 'hedge' ? '最大对冲对数' : '最大持仓数' }}</span>
                   <el-input-number
                       v-model="botBaseInfo.maxOpenTrades"
                       :min="1"
@@ -158,6 +158,9 @@
                       controls-position="right"
                       style="width: 100%"
                     />
+                  <span v-if="pairSelectMode === 'hedge'" class="inline-field__hint" style="margin-top: 4px;">
+                    同时持有的交易对数（每对含多/空两腿，资金按 N 对均摊）
+                  </span>
                 </div>
               </div>
             </div>
