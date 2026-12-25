@@ -567,10 +567,13 @@ class ConfigService:
         ConfigService._write_json_atomic(Path(path), data)
 
     @staticmethod
-    def update_whitelist(bot_id: int, side: str, new_pairs: list):
+    def update_whitelist(bot_id: int, side: str, new_pairs: list, strict_reload: bool = False):
         """
         动态更新白名单并热更新配置
         用于动态白名单模式：平仓后自动替换为新的交易对
+
+        strict_reload=True 时返回 freqtrade 热重载是否成功（失败由上层决定是否重启兜底）；
+        默认仍返回 True（配置已落盘，兼容旧调用方）。
         """
         from app.services.bot_manager import BotManager
         from app.services.freqtrade_client import FreqtradeClient
@@ -610,12 +613,14 @@ class ConfigService:
             raise
 
         # 4. 热更新 freqtrade 配置
+        reload_ok = True
         try:
             freqtrade_url = ProcessService.get_freqtrade_url(bot_id, side)
             if freqtrade_url:
                 FreqtradeClient.reload_config(freqtrade_url)
                 print(f"[config] 热更新白名单成功: bot_id={bot_id}, side={side}, pairs={new_pairs}")
         except Exception as e:
-            # 数据库和 json 配置文件已经落盘，热重载失败交给上层 restart 兜底，不能 return False
+            # 数据库和 json 配置文件已经落盘，热重载失败交给上层 restart 兜底
+            reload_ok = False
             print(f"[config] 热更新白名单失败（将由重启生效）: {e}")
-        return True
+        return reload_ok if strict_reload else True

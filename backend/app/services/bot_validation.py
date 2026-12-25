@@ -172,6 +172,7 @@ def _clear_manual_grid_kv(bot_id: int, data: dict, previous_bot: dict | None = N
             f"hedge_group_lock_{group}",
             f"hedge_group_whitelist_{group}",
             f"hedge_group_scan_lock_{group}",
+            f"hedge_swap_meta_{group}",
             f"hedge_portfolio_round_{group}",
         ):
             ConfigManager.set_bot_kv(key, None)

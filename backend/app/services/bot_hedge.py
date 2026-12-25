@@ -88,6 +88,71 @@ def _clear_removed_pair_runtime(removed_pairs: list, leg_refs: list) -> None:
         print(f"[API] 清理移除交易对运行态失败: {e}")
 
 
+def _apply_swap_cost_gate(
+    baseline: list,
+    new_whitelist: list,
+    added_pairs: list,
+    score_map: dict,
+    closed_pairs=None,
+    min_gain: float = 0.0,
+) -> tuple[list, list]:
+    """换币成本门：只有新对评分相对被换对高出 min_gain 才允许换币。
+
+    - 单对止盈（closed_pairs 非空）：对比新对与被平对评分；
+    - 定时轮换（closed_pairs 为空）：对比新对与被替换的最弱白名单成员评分；
+    - 不满足则原地重置：保留原白名单，added=[]（避免为微弱增益频繁换手）。
+    """
+    try:
+        min_gain = float(min_gain or 0.0)
+    except (TypeError, ValueError):
+        min_gain = 0.0
+    if min_gain <= 0 or not added_pairs:
+        return new_whitelist, added_pairs
+
+    baseline = list(baseline or [])
+    new_set = set(new_whitelist or [])
+    removed = [p for p in baseline if p not in new_set]
+    if not removed:
+        return new_whitelist, added_pairs
+
+    def _score(pair: str) -> float:
+        try:
+            return float((score_map or {}).get(pair, float("-inf")))
+        except (TypeError, ValueError):
+            return float("-inf")
+
+    closed_set = {str(p) for p in (closed_pairs or []) if p}
+    if closed_set:
+        old_score = max((_score(p) for p in closed_set), default=float("-inf"))
+    else:
+        old_score = min((_score(p) for p in removed), default=float("-inf"))
+    min_added_score = min((_score(p) for p in added_pairs), default=float("-inf"))
+
+    if min_added_score - old_score < min_gain:
+        return baseline, []
+    return new_whitelist, added_pairs
+
+
+def _swap_cooldown_blocked(hedge_group: str, cooldown_min: float, now_ts=None) -> bool:
+    """换币冷却：距上次实际换币不足 cooldown_min 分钟时返回 True。"""
+    try:
+        cooldown_min = float(cooldown_min or 0.0)
+    except (TypeError, ValueError):
+        cooldown_min = 0.0
+    if cooldown_min <= 0:
+        return False
+    try:
+        meta = ConfigManager.get_bot_kv(f"hedge_swap_meta_{hedge_group}") or {}
+        last_swap_at = float((meta or {}).get("last_swap_at", 0) or 0)
+    except Exception:
+        return False
+    if not last_swap_at:
+        return False
+    import time as _time
+    now = _time.time() if now_ts is None else float(now_ts)
+    return (now - last_swap_at) < cooldown_min * 60.0
+
+
 def _evolve_hedge_whitelist(
     baseline: list,
     score_map: dict,

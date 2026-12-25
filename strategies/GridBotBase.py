@@ -277,6 +277,27 @@ def pure_unrealized_usdt(positions, rate, is_short, fee_open=0.0005, fee_close=0
     return total
 
 
+def pure_hedge_leg_guard_cfg(grid):
+    """解析对冲单腿护栏配置（纯函数）：仅 hedge_mode 生效，0/非法视为关闭。"""
+    if not isinstance(grid, dict) or not bool(grid.get("hedge_mode")):
+        return {}
+
+    def _num(key):
+        try:
+            value = float(grid.get(key, 0.0) or 0.0)
+        except (TypeError, ValueError):
+            value = 0.0
+        if not np.isfinite(value) or value <= 0:
+            return 0.0
+        return value
+
+    return {
+        "max_float_loss_ratio": _num("hedge_leg_max_float_loss_ratio"),
+        "max_margin_ratio": _num("hedge_leg_max_margin_ratio"),
+        "adverse_max_hold_hours": _num("hedge_adverse_max_hold_hours"),
+    }
+
+
 def pure_full_close_adjust_allowed(actual_amount, price, min_exit_stake,
                                     executable_qty, min_qty, min_cost):
     """负仓位调整整笔平仓是否会被 freqtrade 精度/最小退出金额护栏拒绝。"""
@@ -3460,22 +3481,31 @@ class GridBotBase(DcaTpBotBase):
     # 释放成交会刷新 last_fill_time，天然实现"再超时再释放一格"。
     # ============================================================
 
+    def _hedge_leg_guard_cfg(self) -> dict:
+        """解析对冲单腿护栏配置（仅 hedge_mode 生效；0 表示关闭）。"""
+        return pure_hedge_leg_guard_cfg(self._grid_cfg())
+
     def _grid_time_stop_cfg(self) -> dict:
-        """解析 grid.time_stop 配置；未启用或参数非法时返回 {}。"""
+        """解析 grid.time_stop 配置；未启用时对冲逆势时长护栏可作为兜底。"""
         g = self._grid_cfg()
         ts = g.get("time_stop", {}) if isinstance(g, dict) else {}
-        if not isinstance(ts, dict) or not bool(ts.get("enable", False)):
-            return {}
-        try:
-            hours = float(ts.get("timeout_hours", 0.0) or 0.0)
-        except (TypeError, ValueError):
-            hours = 0.0
-        if hours <= 0 or not np.isfinite(hours):
-            return {}
-        rule = str(ts.get("slot_rule", "oldest") or "oldest").strip().lower()
-        if rule not in ("max_loss", "oldest"):
-            rule = "oldest"
-        return {"timeout_hours": hours, "slot_rule": rule}
+        if isinstance(ts, dict) and bool(ts.get("enable", False)):
+            try:
+                hours = float(ts.get("timeout_hours", 0.0) or 0.0)
+            except (TypeError, ValueError):
+                hours = 0.0
+            if hours > 0 and np.isfinite(hours):
+                rule = str(ts.get("slot_rule", "oldest") or "oldest").strip().lower()
+                if rule not in ("max_loss", "oldest"):
+                    rule = "oldest"
+                return {"timeout_hours": hours, "slot_rule": rule}
+        guard = self._hedge_leg_guard_cfg()
+        if guard and guard.get("adverse_max_hold_hours", 0) > 0:
+            return {
+                "timeout_hours": guard["adverse_max_hold_hours"],
+                "slot_rule": "max_loss",
+            }
+        return {}
 
     def _grid_timeout_release_slot(self, trade, positions, rate: float, current_time):
         """长时间无成交时选出一格释放；返回 (idx, entry, slot) 或 None。
@@ -4775,6 +4805,24 @@ class GridBotBase(DcaTpBotBase):
             if len(positions) >= max_grids:
                 return None
 
+            # ★ 对冲单腿保证金占用护栏：占用率超限暂停加仓（不影响减仓）
+            guard_cfg = self._hedge_leg_guard_cfg()
+            if guard_cfg and guard_cfg.get("max_margin_ratio", 0) > 0:
+                try:
+                    pair_margin, _ = self._grid_margin_usage(trade, executable_price)
+                    allocated = self._grid_pair_allocated_capital(trade)
+                    if allocated > 0:
+                        margin_ratio = pair_margin / allocated * 100.0
+                        if margin_ratio >= guard_cfg["max_margin_ratio"]:
+                            logger.info(
+                                f"{GRID_TAG} 🛡 对冲单腿保证金护栏触发(暂停加仓) | "
+                                f"{getattr(trade, 'pair', '')} | 占用={margin_ratio:.2f}% "
+                                f">= {guard_cfg['max_margin_ratio']:.2f}%"
+                            )
+                            return None
+                except Exception:
+                    logger.exception(f"{GRID_TAG} 对冲单腿保证金护栏检查异常")
+
             # 趋势暂停期间禁止新增仓位/重启首仓（看持久化标志，含滞回带），
             # 但上面的减仓分支已经执行完毕。
             if trend_blocked:
@@ -5797,6 +5845,26 @@ class GridBotBase(DcaTpBotBase):
                                         f">= 目标={target_pct:.2f}%"
                                     )
                                     return "grid_pair_tp"
+
+            # 1.5) 对冲单腿浮亏硬护栏（止损）：浮亏达到该对腿预算的一定比例时整笔退出
+            guard_cfg = self._hedge_leg_guard_cfg()
+            if guard_cfg and guard_cfg.get("max_float_loss_ratio", 0) > 0:
+                try:
+                    unrealized_usdt = self._grid_unrealized_usdt(trade, rate)
+                    allocated_capital = self._grid_pair_allocated_capital(trade)
+                    if allocated_capital <= 0:
+                        allocated_capital = float(getattr(trade, "stake_amount", 0) or 0)
+                    if allocated_capital > 0 and np.isfinite(unrealized_usdt):
+                        loss_ratio = max(0.0, -unrealized_usdt) / allocated_capital * 100.0
+                        if loss_ratio >= guard_cfg["max_float_loss_ratio"]:
+                            logger.info(
+                                f"{GRID_TAG} 🛡 对冲单腿浮亏护栏触发(止损) | {pair} | "
+                                f"浮亏={unrealized_usdt:.2f} USDT ({loss_ratio:.2f}%) "
+                                f">= {guard_cfg['max_float_loss_ratio']:.2f}%"
+                            )
+                            return "hedge_leg_guard_loss"
+                except Exception:
+                    logger.exception(f"{GRID_TAG} 对冲单腿浮亏护栏检查异常 | pair={pair}")
 
             # 2) 原有上下沿区间止损逻辑（优先读取动态区间，兜底配置区间）
             lower = self._get_float(trade, "grid_dyn_lower", self._cfg_float(g, "lower_price", 0.0))

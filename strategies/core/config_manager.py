@@ -66,6 +66,7 @@ class ConfigManager:
         "hedge_group_lock_",
         "hedge_group_whitelist_",
         "hedge_group_scan_lock_",
+        "hedge_swap_meta_",
         "grid_whitelist_scan_lock_",
         "grid_whitelist_state_",
         "grid_whitelist_pending_",

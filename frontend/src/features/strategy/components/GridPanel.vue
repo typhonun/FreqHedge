@@ -552,6 +552,56 @@
           </el-form-item>
         </div>
 
+        <!-- 行3b（对冲）：换币成本门/冷却 + 单腿护栏 -->
+        <div v-if="isScanner && isHedgeMode" class="form-row">
+          <el-form-item label="换币最小评分增益" class="form-item-half">
+            <div class="input-with-icon">
+              <el-input-number v-model="config.grid.hedge_swap_min_score_gain" :min="0" :step="1" :controls="false" style="width: 100%" />
+              <el-tooltip placement="top" effect="dark" content="新对评分需高出被换对至少该增益才换币；0=关闭。不满足时原地重置，避免高频换手">
+                <el-icon class="section-label__info"><InfoFilled /></el-icon>
+              </el-tooltip>
+            </div>
+          </el-form-item>
+          <el-form-item label="换币冷却(分钟)" class="form-item-half">
+            <div class="input-with-icon">
+              <el-input-number v-model="config.grid.hedge_swap_cooldown_min" :min="0" :step="5" :controls="false" style="width: 100%" />
+              <el-tooltip placement="top" effect="dark" content="两次换币最小间隔（分钟）；冷却期内命中换币将原地重置；0=关闭">
+                <el-icon class="section-label__info"><InfoFilled /></el-icon>
+              </el-tooltip>
+            </div>
+          </el-form-item>
+        </div>
+
+        <div v-if="isScanner && isHedgeMode" class="form-row">
+          <el-form-item label="单腿浮亏止损(%)" class="form-item-half">
+            <div class="input-with-icon">
+              <el-input-number v-model="config.grid.hedge_leg_max_float_loss_ratio" :min="0" :step="1" :controls="false" style="width: 100%" />
+              <el-tooltip placement="top" effect="dark" content="单腿浮亏达到该对腿预算的百分比时整笔止损；0=关闭">
+                <el-icon class="section-label__info"><InfoFilled /></el-icon>
+              </el-tooltip>
+            </div>
+          </el-form-item>
+          <el-form-item label="单腿保证金上限(%)" class="form-item-half">
+            <div class="input-with-icon">
+              <el-input-number v-model="config.grid.hedge_leg_max_margin_ratio" :min="0" :step="5" :controls="false" style="width: 100%" />
+              <el-tooltip placement="top" effect="dark" content="单腿保证金占用达到该对腿预算的百分比时暂停加仓；0=关闭">
+                <el-icon class="section-label__info"><InfoFilled /></el-icon>
+              </el-tooltip>
+            </div>
+          </el-form-item>
+        </div>
+
+        <div v-if="isScanner && isHedgeMode" class="form-row">
+          <el-form-item label="逆势最长持有(小时)" class="form-item-half">
+            <div class="input-with-icon">
+              <el-input-number v-model="config.grid.hedge_adverse_max_hold_hours" :min="0" :step="1" :controls="false" style="width: 100%" />
+              <el-tooltip placement="top" effect="dark" content="逆势腿超过该时长未成交后，按最大浮亏释放一格减仓；0=关闭">
+                <el-icon class="section-label__info"><InfoFilled /></el-icon>
+              </el-tooltip>
+            </div>
+          </el-form-item>
+        </div>
+
         <!-- 行4（所有模式）：区间追踪 -->
         <div class="form-row">
           <el-form-item label="向上追踪" class="form-item-half">
@@ -1500,6 +1550,11 @@ watch(
       if (!g.hedge_portfolio_tp_mode) g.hedge_portfolio_tp_mode = 'amount'
       if (g.hedge_portfolio_tp_ratio == null) g.hedge_portfolio_tp_ratio = 3.0
       if (g.hedge_portfolio_tp_amount == null) g.hedge_portfolio_tp_amount = 10
+      if (g.hedge_swap_min_score_gain == null) g.hedge_swap_min_score_gain = 5.0
+      if (g.hedge_swap_cooldown_min == null) g.hedge_swap_cooldown_min = 30
+      if (g.hedge_leg_max_float_loss_ratio == null) g.hedge_leg_max_float_loss_ratio = 0.0
+      if (g.hedge_leg_max_margin_ratio == null) g.hedge_leg_max_margin_ratio = 0.0
+      if (g.hedge_adverse_max_hold_hours == null) g.hedge_adverse_max_hold_hours = 0.0
     }
   },
   { immediate: true }

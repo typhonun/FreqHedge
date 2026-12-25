@@ -55,6 +55,12 @@ export const GRID_DEFAULTS = Object.freeze({
   hedge_portfolio_tp_ratio: 3.0,
   hedge_portfolio_tp_amount: 10,
   hedge_portfolio_tp_switch: false, // 原 hedge_joint_switch（对冲组合止盈换币）
+  // Phase 2: 换币成本门/冷却 + 单腿护栏
+  hedge_swap_min_score_gain: 5.0,
+  hedge_swap_cooldown_min: 30,
+  hedge_leg_max_float_loss_ratio: 0.0,
+  hedge_leg_max_margin_ratio: 0.0,
+  hedge_adverse_max_hold_hours: 0.0,
 
   // ★ 保证金占用风控（可选启用；超限停止加仓/开新仓）
   pair_margin_limit_enable: false,  // 单交易对最大保证金占用率开关
