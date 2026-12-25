@@ -298,6 +298,13 @@ def pure_hedge_leg_guard_cfg(grid):
     }
 
 
+def pure_hedge_entry_filter_bypass(grid):
+    """对冲成对开仓模式：跳过腿方向性入场过滤（纯函数）。"""
+    if not isinstance(grid, dict) or not bool(grid.get("hedge_mode")):
+        return False
+    return bool(grid.get("hedge_require_paired_entry", True))
+
+
 def pure_hedge_exposure_blocks_add(band, side, info):
     """净敞口带门禁（纯函数）：ratio > band 且本腿为超重侧 → 禁止继续加仓。"""
     try:
@@ -3501,6 +3508,13 @@ class GridBotBase(DcaTpBotBase):
         """解析对冲单腿护栏配置（仅 hedge_mode 生效；0 表示关闭）。"""
         return pure_hedge_leg_guard_cfg(self._grid_cfg())
 
+    def _hedge_entry_filter_bypass(self) -> bool:
+        """对冲成对开仓模式：跳过腿方向性入场过滤（趋势/EMA/日线），避免一侧被过滤导致裸腿。
+
+        仅影响入场确认；加仓/重启的 trend_paused/EMA/日线闸门仍保留。
+        """
+        return pure_hedge_entry_filter_bypass(self._grid_cfg())
+
     def _hedge_exposure_blocks_add(self, trade) -> bool:
         """对冲净敞口带门禁：单对超重侧（含单腿裸仓）禁止继续加仓。
 
@@ -4017,47 +4031,48 @@ class GridBotBase(DcaTpBotBase):
             if self._grid_margin_limit_block(pair, None, rate, planned_stake):
                 return False
 
-            # ★ 趋势过滤（入场侧）：与加仓暂停共用同一 4h 动量判定与动态阈值，
-            #   做空遇暴涨/做多遇暴跌时拒绝开新仓；限频日志防刷屏。
-            #   回测中 _get_4h_frame 按 current_time 截断，实盘取最新已收盘 4h，口径一致。
-            entry_paused, entry_reason = self._check_trend_pause(pair, current_time)
-            if entry_paused:
-                log_key = f"trend_entry_{pair}"
-                if log_key not in self._trend_entry_block_logged:
-                    logger.warning(f"{GRID_TAG} [{pair}] {entry_reason}，拒绝开仓")
-                    self._trend_entry_block_logged.add(log_key)
-                return False
-            self._trend_entry_block_logged.discard(f"trend_entry_{pair}")
-
-            # ★ EMA 结构过滤（入场侧）：与加仓共用同一 4h 排列判定，
-            #   最近 enter_bars 根已收盘 4h 连续逆向排列时拒绝开新仓。
-            if self._ema_filter_enabled():
-                ema_sig = self._ema_stack_signal(pair, current_time)
-                if ema_sig and ema_sig.get("adverse_enter"):
-                    ema_log_key = f"ema_entry_{pair}"
-                    if ema_log_key not in self._trend_entry_block_logged:
-                        stack_cn = "多头" if self._is_short else "空头"
-                        logger.warning(
-                            f"{GRID_TAG} [{pair}] 4h EMA小中大周期呈{stack_cn}排列，拒绝开仓"
-                        )
-                        self._trend_entry_block_logged.add(ema_log_key)
+            # 对冲成对开仓模式：跳过腿方向性入场过滤，避免一侧被过滤导致长期裸腿
+            if not self._hedge_entry_filter_bypass():
+                # ★ 趋势过滤（入场侧）：与加仓暂停共用同一 4h 动量判定与动态阈值，
+                #   做空遇暴涨/做多遇暴跌时拒绝开新仓；限频日志防刷屏。
+                entry_paused, entry_reason = self._check_trend_pause(pair, current_time)
+                if entry_paused:
+                    log_key = f"trend_entry_{pair}"
+                    if log_key not in self._trend_entry_block_logged:
+                        logger.warning(f"{GRID_TAG} [{pair}] {entry_reason}，拒绝开仓")
+                        self._trend_entry_block_logged.add(log_key)
                     return False
-                self._trend_entry_block_logged.discard(f"ema_entry_{pair}")
+                self._trend_entry_block_logged.discard(f"trend_entry_{pair}")
 
-            # ★ 日线趋势过滤（入场侧）：与加仓共用同一 1d 排列判定，
-            #   最近 enter_bars 根已收盘日 K 连续逆向排列时拒绝开新仓。
-            if self._daily_filter_enabled():
-                daily_sig = self._daily_stack_signal(pair, current_time)
-                if daily_sig and daily_sig.get("adverse_enter"):
-                    daily_log_key = f"daily_entry_{pair}"
-                    if daily_log_key not in self._trend_entry_block_logged:
-                        stack_cn = "多头" if self._is_short else "空头"
-                        logger.warning(
-                            f"{GRID_TAG} [{pair}] 日线EMA快中周期呈{stack_cn}排列，拒绝开仓"
-                        )
-                        self._trend_entry_block_logged.add(daily_log_key)
-                    return False
-                self._trend_entry_block_logged.discard(f"daily_entry_{pair}")
+                # ★ EMA 结构过滤（入场侧）：与加仓共用同一 4h 排列判定，
+                #   最近 enter_bars 根已收盘 4h 连续逆向排列时拒绝开新仓。
+                if self._ema_filter_enabled():
+                    ema_sig = self._ema_stack_signal(pair, current_time)
+                    if ema_sig and ema_sig.get("adverse_enter"):
+                        ema_log_key = f"ema_entry_{pair}"
+                        if ema_log_key not in self._trend_entry_block_logged:
+                            stack_cn = "多头" if self._is_short else "空头"
+                            logger.warning(
+                                f"{GRID_TAG} [{pair}] 4h EMA小中大周期呈{stack_cn}排列，拒绝开仓"
+                            )
+                            self._trend_entry_block_logged.add(ema_log_key)
+                        return False
+                    self._trend_entry_block_logged.discard(f"ema_entry_{pair}")
+
+                # ★ 日线趋势过滤（入场侧）：与加仓共用同一 1d 排列判定，
+                #   最近 enter_bars 根已收盘日 K 连续逆向排列时拒绝开新仓。
+                if self._daily_filter_enabled():
+                    daily_sig = self._daily_stack_signal(pair, current_time)
+                    if daily_sig and daily_sig.get("adverse_enter"):
+                        daily_log_key = f"daily_entry_{pair}"
+                        if daily_log_key not in self._trend_entry_block_logged:
+                            stack_cn = "多头" if self._is_short else "空头"
+                            logger.warning(
+                                f"{GRID_TAG} [{pair}] 日线EMA快中周期呈{stack_cn}排列，拒绝开仓"
+                            )
+                            self._trend_entry_block_logged.add(daily_log_key)
+                        return False
+                    self._trend_entry_block_logged.discard(f"daily_entry_{pair}")
 
             # ★ 弹性槽位闸门（僵尸仓位派生扩张）：已占满基础上限时，
             #   仅当扩张条件满足（扫描分数 ≥ 阈值）才允许新开仓；

@@ -138,6 +138,28 @@ def test_naked_leg_timeout_closes_single_leg(kv_store, monkeypatch):
     cooldown = kv_store[f"hedge_pair_naked_cooldown_g1_{pair}"]
     assert cooldown["side"] == "long"
     assert cooldown["until"] > 0
+    # 默认开启「裸腿超时换出该对」→ 触发换币扫描替换该对
+    assert calls["switch"] == [pair]
+
+
+def test_naked_timeout_without_remove_does_not_switch(kv_store, monkeypatch):
+    pair = "B2/USDT:USDT"
+    legs = _legs(
+        pair,
+        hedge_naked_leg_max_minutes=1,
+        hedge_naked_remove_on_timeout=False,
+        hedge_pair_tp_enabled=False,
+    )
+    state = {"realized": {pair: 0.0}, "floating": {pair: 0.0}, "open": {pair}}
+    calls = _patch_base(monkeypatch, state)
+    monkeypatch.setattr(
+        HedgeRiskService, "_group_leg_state",
+        classmethod(lambda cls, _legs: ({pair}, set(), {})),
+    )
+    kv_store[f"hedge_pair_naked_g1_{pair}"] = {"side": "long", "since": 1.0}
+    HedgeRiskService.check_group("g1", legs)
+    assert calls["force_pair"] == [(1, pair, "hedge_naked_timeout_g1")]
+    assert calls["switch"] == []
 
 
 def test_check_group_clears_stale_naked_state_for_flat_pair(kv_store, monkeypatch):
@@ -257,6 +279,24 @@ def test_pure_hedge_portfolio_sl_and_union_cap():
     assert cap({"A"}, "C", 2) is False
 
 
+def test_pure_hedge_entry_filter_bypass_and_paired_entry():
+    bypass = _load_ast_fn(
+        ROOT / "strategies" / "GridBotBase.py", "pure_hedge_entry_filter_bypass"
+    )
+    assert bypass({"hedge_mode": True}) is True
+    assert bypass({"hedge_mode": True, "hedge_require_paired_entry": False}) is False
+    assert bypass({"hedge_mode": False, "hedge_require_paired_entry": True}) is False
+
+    paired = _load_ast_fn(
+        ROOT / "strategies" / "HedgeGridBacktest.py",
+        "pure_hedge_paired_entry_allowed",
+    )
+    assert paired(False, False, False) is True
+    assert paired(True, True, False) is True   # 对侧已持仓
+    assert paired(True, False, True) is True   # 对侧此刻可入场
+    assert paired(True, False, False) is False  # 对侧不可入场 → 拒绝单腿
+
+
 def test_pure_hedge_naked_cooldown_active():
     bt_fn = _load_ast_fn(
         ROOT / "strategies" / "HedgeGridBacktest.py",
@@ -309,6 +349,8 @@ def test_temp_hedge_meta_and_joint_config_include_guards(monkeypatch, tmp_path):
     assert meta["portfolio_sl_ratio"] == 8.0
     assert meta["naked_leg_max_minutes"] == 120.0
     assert meta["naked_reentry_cooldown_min"] == 60.0
+    assert meta["require_paired_entry"] is True
+    assert meta["naked_remove_on_timeout"] is True
     assert meta["net_exposure_band"] == 0.5
 
     cfg = {"max_open_trades": 2, "dry_run_wallet": 500.0,
@@ -332,7 +374,35 @@ def test_temp_hedge_meta_and_joint_config_include_guards(monkeypatch, tmp_path):
     assert combo["portfolio_sl_ratio"] == 8.0
     assert combo["naked_leg_max_minutes"] == 120.0
     assert combo["naked_reentry_cooldown_min"] == 60.0
+    assert combo["require_paired_entry"] is True
+    assert combo["naked_remove_on_timeout"] is True
     assert combo["net_exposure_band"] == 0.5
+
+
+def test_report_counts_by_event_subtype(tmp_path):
+    import json
+    from app.api import backtest as bt
+
+    report = {
+        "trigger_count": 5,
+        "pair_trigger_count": 99,  # 旧版把 naked_timeout 混入，应按 subtype 重算
+        "portfolio_trigger_count": 99,
+        "events": [
+            {"level": "pair", "subtype": "take_profit", "pair": "A"},
+            {"level": "pair", "subtype": "naked_timeout", "pair": "B"},
+            {"level": "pair", "subtype": "naked_timeout", "pair": "C"},
+            {"level": "portfolio", "subtype": "take_profit"},
+            {"level": "portfolio", "subtype": "stop_loss"},
+        ],
+    }
+    path = tmp_path / "combo.json"
+    path.write_text(json.dumps(report), encoding="utf-8")
+    loaded = bt._load_hedge_combo_report(path)
+    assert loaded["pair_trigger_count"] == 1
+    assert loaded["naked_timeout_count"] == 2
+    assert loaded["portfolio_trigger_count"] == 1
+    assert loaded["portfolio_sl_count"] == 1
+    assert loaded["trigger_count"] == 5
 
 
 def test_report_hedge_optimal_score_and_portfolio_switch_semantics():

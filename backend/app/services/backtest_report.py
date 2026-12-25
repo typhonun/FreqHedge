@@ -2491,6 +2491,12 @@ def _cfg_grid_rows(configured_grid: dict, effective_grid: dict) -> list[dict]:
         row("逆势最长持有(h)", lambda g: hedge_leg_guard(g, "hedge_adverse_max_hold_hours", "h")),
         row("裸腿超时(分钟)", lambda g: hedge_leg_guard(g, "hedge_naked_leg_max_minutes", "min")),
         row("裸腿重入冷却(分钟)", lambda g: hedge_leg_guard(g, "hedge_naked_reentry_cooldown_min", "min")),
+        row("成对开仓", lambda g: _cfg_bool_text(
+            g.get("hedge_require_paired_entry") if isinstance(g, dict) else None
+        )),
+        row("裸腿超时换出该对", lambda g: _cfg_bool_text(
+            g.get("hedge_naked_remove_on_timeout") if isinstance(g, dict) else None
+        )),
         row("净敞口带", lambda g: hedge_leg_guard(g, "hedge_net_exposure_band")),
     ]
 
@@ -2809,6 +2815,32 @@ def _build_strategy_config_summary(
                 "note": "裸腿超时平仓后冷却期内禁止该对重新开仓",
             },
             {
+                "label": "成对开仓",
+                "configured": _cfg_bool_text(
+                    _leg_grid_value("hedge_require_paired_entry", True)
+                ),
+                "effective": _cfg_bool_text(
+                    combo.get(
+                        "require_paired_entry",
+                        hedge.get("require_paired_entry", True),
+                    )
+                ),
+                "note": "跳过腿方向性入场过滤，回测要求对侧同时可入场",
+            },
+            {
+                "label": "裸腿超时换出该对",
+                "configured": _cfg_bool_text(
+                    _leg_grid_value("hedge_naked_remove_on_timeout", True)
+                ),
+                "effective": _cfg_bool_text(
+                    combo.get(
+                        "naked_remove_on_timeout",
+                        hedge.get("naked_remove_on_timeout", True),
+                    )
+                ),
+                "note": "裸腿超时后立即轮换该交易对",
+            },
+            {
                 "label": "净敞口带",
                 "configured": _cfg_value(_leg_grid_value("hedge_net_exposure_band")),
                 "effective": _cfg_value(
@@ -2995,6 +3027,8 @@ def _build_backtest_report_text(job) -> str:
             f"- {_tp_desc('portfolio_sl', portfolio_sl_enabled, '对冲组合止损')}",
             f"- 裸腿超时: {_report_number(hedge_meta.get('naked_leg_max_minutes'), 0)} 分钟；"
             f"重入冷却: {_report_number(hedge_meta.get('naked_reentry_cooldown_min'), 0)} 分钟；"
+            f"成对开仓: {'开启' if hedge_meta.get('require_paired_entry', True) else '关闭'}；"
+            f"超时换出: {'开启' if hedge_meta.get('naked_remove_on_timeout', True) else '关闭'}；"
             f"净敞口带: {_report_number(hedge_meta.get('net_exposure_band'), 2)}",
             f"- 联合止盈平仓: {'已启用' if combo_close_enabled else '未启用'}",
             f"- 临时配置回测: {'是（草稿配置，未创建机器人）' if hedge_meta.get('temporary') else '否'}",
@@ -3017,9 +3051,12 @@ def _build_backtest_report_text(job) -> str:
         replay = hedge_meta.get("combo_replay")
         if isinstance(replay, dict):
             pair_cnt = _report_number(replay.get("pair_trigger_count"), 0)
+            naked_cnt = _report_number(replay.get("naked_timeout_count"), 0)
             portfolio_cnt = _report_number(replay.get("portfolio_trigger_count"), 0)
+            portfolio_sl_cnt = _report_number(replay.get("portfolio_sl_count"), 0)
             lines.append(
-                f"- 两级止盈仿真: 单对触发 {pair_cnt} 次 / 组合触发 {portfolio_cnt} 次"
+                f"- 两级止盈/兜底仿真: 单对止盈 {pair_cnt} 次 / 裸腿超时 {naked_cnt} 次 / "
+                f"组合止盈 {portfolio_cnt} 次 / 组合止损 {portfolio_sl_cnt} 次"
                 f"（合计 {_report_number(replay.get('trigger_count'), 0)} 次，"
                 f"最多 {_report_number(replay.get('max_pairs'), max_pairs)} 对）"
             )

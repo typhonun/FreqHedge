@@ -1356,6 +1356,15 @@ def _prepare_hedge_joint_config(
     naked_leg_max_minutes = _num("hedge_naked_leg_max_minutes")
     naked_reentry_cooldown_min = _num("hedge_naked_reentry_cooldown_min")
     net_exposure_band = _num("hedge_net_exposure_band")
+
+    def _both_flag_default(key: str, default: bool = True) -> bool:
+        values = []
+        for g in (long_grid, short_grid):
+            values.append(bool(g.get(key)) if g.get(key) is not None else bool(default))
+        return len(values) == 2 and all(values)
+
+    require_paired_entry = _both_flag_default("hedge_require_paired_entry", True)
+    naked_remove_on_timeout = _both_flag_default("hedge_naked_remove_on_timeout", True)
     # 旧外部 combo 目标作为组合止盈金额兜底（单对向后兼容）
     if not portfolio_tp_enabled and target_profit > 0:
         portfolio_tp_enabled = True
@@ -1393,6 +1402,8 @@ def _prepare_hedge_joint_config(
         "portfolio_sl_amount": portfolio_sl_amount,
         "naked_leg_max_minutes": naked_leg_max_minutes,
         "naked_reentry_cooldown_min": naked_reentry_cooldown_min,
+        "require_paired_entry": require_paired_entry,
+        "naked_remove_on_timeout": naked_remove_on_timeout,
         "net_exposure_band": net_exposure_band,
     }
     try:
@@ -1470,6 +1481,30 @@ def _load_hedge_combo_report(report_path) -> dict | None:
     portfolio_tp_enabled = bool(data.get("portfolio_tp_enabled", False))
     pair_events = [e for e in events if e.get("level") == "pair"]
     portfolio_events = [e for e in events if e.get("level") == "portfolio"]
+    has_subtype = any(e.get("subtype") for e in events)
+    pair_tp_events = [
+        e for e in pair_events if (e.get("subtype") or "take_profit") == "take_profit"
+    ]
+    naked_events = [e for e in pair_events if e.get("subtype") == "naked_timeout"]
+    portfolio_tp_events = [
+        e for e in portfolio_events
+        if (e.get("subtype") or "take_profit") == "take_profit"
+    ]
+    portfolio_sl_events = [
+        e for e in portfolio_events if e.get("subtype") == "stop_loss"
+    ]
+    if has_subtype:
+        pair_trigger_count = len(pair_tp_events)
+        naked_timeout_count = len(naked_events)
+        portfolio_trigger_count = len(portfolio_tp_events)
+        portfolio_sl_count = len(portfolio_sl_events)
+    else:
+        pair_trigger_count = _safe_int(data.get("pair_trigger_count"), len(pair_events))
+        naked_timeout_count = 0
+        portfolio_trigger_count = _safe_int(
+            data.get("portfolio_trigger_count"), len(portfolio_events)
+        )
+        portfolio_sl_count = 0
     if switch_enabled:
         note = (
             "策略内两级止盈仿真：单币对冲止盈(per-pair)与对冲组合止盈(portfolio)各自"
@@ -1487,10 +1522,10 @@ def _load_hedge_combo_report(report_path) -> dict | None:
         "target_profit": _safe_float(data.get("target_profit"), 0.0),
         "group_name": data.get("group_name"),
         "trigger_count": _safe_int(data.get("trigger_count"), len(events)),
-        "pair_trigger_count": _safe_int(data.get("pair_trigger_count"), len(pair_events)),
-        "portfolio_trigger_count": _safe_int(
-            data.get("portfolio_trigger_count"), len(portfolio_events)
-        ),
+        "pair_trigger_count": pair_trigger_count,
+        "naked_timeout_count": naked_timeout_count,
+        "portfolio_trigger_count": portfolio_trigger_count,
+        "portfolio_sl_count": portfolio_sl_count,
         "max_pairs": _safe_int(data.get("max_pairs"), 1),
         "pair_tp_enabled": pair_tp_enabled,
         "pair_tp_mode": data.get("pair_tp_mode"),
@@ -1510,6 +1545,8 @@ def _load_hedge_combo_report(report_path) -> dict | None:
         "naked_reentry_cooldown_min": _safe_float(
             data.get("naked_reentry_cooldown_min"), 0.0
         ),
+        "require_paired_entry": bool(data.get("require_paired_entry", True)),
+        "naked_remove_on_timeout": bool(data.get("naked_remove_on_timeout", True)),
         "net_exposure_band": _safe_float(data.get("net_exposure_band"), 0.0),
         "switch_enabled": switch_enabled,
         "combo_close_enabled": combo_close_enabled,
@@ -1591,6 +1628,8 @@ def _finish_hedge_joint_result(
         "portfolio_sl_amount": hedge.get("portfolio_sl_amount", 0.0),
         "naked_leg_max_minutes": hedge.get("naked_leg_max_minutes", 0.0),
         "naked_reentry_cooldown_min": hedge.get("naked_reentry_cooldown_min", 0.0),
+        "require_paired_entry": hedge.get("require_paired_entry", True),
+        "naked_remove_on_timeout": hedge.get("naked_remove_on_timeout", True),
         "net_exposure_band": hedge.get("net_exposure_band", 0.0),
         "target_profit": hedge.get("target_profit") if combo_close_enabled else 0.0,
         "shared_wallet": True,
@@ -2034,6 +2073,8 @@ def _temp_hedge_combo_meta(first_leg: dict) -> dict:
         naked_reentry_cooldown_min = float(
             grid.get("hedge_naked_reentry_cooldown_min") or 0.0
         )
+        require_paired_entry = bool(grid.get("hedge_require_paired_entry", True))
+        naked_remove_on_timeout = bool(grid.get("hedge_naked_remove_on_timeout", True))
         net_exposure_band = float(grid.get("hedge_net_exposure_band") or 0.0)
     except (TypeError, ValueError):
         pair_tp_enabled = portfolio_tp_enabled = False
@@ -2046,6 +2087,7 @@ def _temp_hedge_combo_meta(first_leg: dict) -> dict:
         portfolio_sl_ratio = portfolio_sl_amount = 0.0
         naked_leg_max_minutes = net_exposure_band = 0.0
         naked_reentry_cooldown_min = 0.0
+        require_paired_entry = naked_remove_on_timeout = True
     pair_close_enabled = bool(
         pair_tp_enabled
         and (
@@ -2103,6 +2145,8 @@ def _temp_hedge_combo_meta(first_leg: dict) -> dict:
         "portfolio_sl_amount": portfolio_sl_amount,
         "naked_leg_max_minutes": naked_leg_max_minutes,
         "naked_reentry_cooldown_min": naked_reentry_cooldown_min,
+        "require_paired_entry": require_paired_entry,
+        "naked_remove_on_timeout": naked_remove_on_timeout,
         "net_exposure_band": net_exposure_band,
         "shared_wallet": True,
         "temporary": True,

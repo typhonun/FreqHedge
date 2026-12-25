@@ -932,6 +932,15 @@ def _hedge_backtest_plan(bot: dict, bot_id: int) -> dict:
     )
     net_exposure_band = _safe_float(_first_value("hedge_net_exposure_band", 0.0), 0.0)
 
+    def _both_flag_default(key: str, default: bool = True) -> bool:
+        values = []
+        for g in (long_grid, short_grid):
+            values.append(bool(g.get(key)) if g.get(key) is not None else bool(default))
+        return len(values) == 2 and all(values)
+
+    require_paired_entry = _both_flag_default("hedge_require_paired_entry", True)
+    naked_remove_on_timeout = _both_flag_default("hedge_naked_remove_on_timeout", True)
+
     combo_group = _combo_group_for_bot_ids({leg["bot_id"] for leg in legs})
     target_profit = _safe_float((combo_group or {}).get("target_profit"), 0.0)
     legacy_combo_close = combo_group is not None and target_profit > 0
@@ -1012,6 +1021,8 @@ def _hedge_backtest_plan(bot: dict, bot_id: int) -> dict:
             "portfolio_sl_amount": portfolio_sl_amount,
             "naked_leg_max_minutes": naked_leg_max_minutes,
             "naked_reentry_cooldown_min": naked_reentry_cooldown_min,
+            "require_paired_entry": require_paired_entry,
+            "naked_remove_on_timeout": naked_remove_on_timeout,
             "net_exposure_band": net_exposure_band,
             "mode_label": mode_label,
             "shared_wallet": True,

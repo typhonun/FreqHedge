@@ -674,6 +674,14 @@ class HedgeRiskService:
                 f"hedge_pair_naked_cooldown_{group}_{pair}",
                 {"until": now + cooldown_min * 60.0, "side": open_side},
             )
+        # 裸腿超时后默认把该对从白名单移除/轮换，避免反复单腿循环
+        if bool(cls._cfg_value(legs, "hedge_naked_remove_on_timeout", True)):
+            try:
+                cls._trigger_switch(group, legs, pair)
+            except Exception:
+                logger.warning(
+                    f"[HedgeRisk] 裸腿超时后触发换币扫描失败 group={group} pair={pair}"
+                )
         realized, _, _ = cls._group_accounting(legs, cache_seconds=1)
         cls._save_round(
             f"{cls.PAIR_ROUND_PREFIX}{group}_{pair}",

@@ -313,9 +313,11 @@
           class="bt-hedge__replay"
         >
           <div class="bt-hedge__replay-title">
-            {{ backtestResult.hedge.combo_replay.simulated ? '两级止盈仿真' : '联合止盈回放' }}：
-            单对触发 {{ backtestResult.hedge.combo_replay.pair_trigger_count || 0 }} 次 /
-            组合触发 {{ backtestResult.hedge.combo_replay.portfolio_trigger_count || 0 }} 次
+            {{ backtestResult.hedge.combo_replay.simulated ? '两级止盈/兜底仿真' : '联合止盈回放' }}：
+            单对止盈 {{ backtestResult.hedge.combo_replay.pair_trigger_count || 0 }} 次 /
+            裸腿超时 {{ backtestResult.hedge.combo_replay.naked_timeout_count || 0 }} 次 /
+            组合止盈 {{ backtestResult.hedge.combo_replay.portfolio_trigger_count || 0 }} 次 /
+            组合止损 {{ backtestResult.hedge.combo_replay.portfolio_sl_count || 0 }} 次
             （合计 {{ backtestResult.hedge.combo_replay.trigger_count || 0 }} 次）
             <span class="bt-hedge__replay-target">
               （最多 {{ backtestResult.hedge.combo_replay.max_pairs || backtestResult.hedge.max_pairs || 1 }} 对{{ backtestResult.hedge.combo_replay.target_profit ? `，组合目标 ${backtestResult.hedge.combo_replay.target_profit} USDT` : '' }}{{ backtestResult.hedge.combo_replay.simulated ? '' : '，已实现盈亏口径' }}）
@@ -326,7 +328,7 @@
             class="bt-hedge__replay-empty"
           >
             {{ backtestResult.hedge.combo_replay.simulated
-              ? '回测区间内单对/组合本轮净利未达到阈值，未触发两级止盈。'
+              ? '回测区间内未触发单对止盈/裸腿超时/组合止盈/组合止损。'
               : '回放区间内组合已实现盈亏未达到目标，未触发联合止盈。' }}
           </div>
           <el-table
@@ -338,10 +340,17 @@
             <el-table-column label="#" width="50" align="center">
               <template #default="{ row }">{{ row.index }}</template>
             </el-table-column>
-            <el-table-column label="级别" width="80" align="center">
+            <el-table-column label="级别" width="90" align="center">
               <template #default="{ row }">
-                <el-tag :type="row.level === 'pair' ? 'warning' : 'danger'" size="small">
-                  {{ row.level === 'pair' ? '单对' : (row.level === 'portfolio' ? '组合' : '组合') }}
+                <el-tag
+                  :type="row.level === 'pair'
+                    ? (row.subtype === 'naked_timeout' ? 'info' : 'warning')
+                    : (row.subtype === 'stop_loss' ? 'danger' : 'success')"
+                  size="small"
+                >
+                  {{ row.level === 'pair'
+                    ? (row.subtype === 'naked_timeout' ? '裸腿超时' : '单对止盈')
+                    : (row.subtype === 'stop_loss' ? '组合止损' : '组合止盈') }}
                 </el-tag>
               </template>
             </el-table-column>

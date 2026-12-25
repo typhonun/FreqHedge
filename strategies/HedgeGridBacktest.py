@@ -122,6 +122,15 @@ def pure_hedge_portfolio_sl_hit(mode, threshold, round_profit, budget=0.0):
     return profit <= -threshold
 
 
+def pure_hedge_paired_entry_allowed(require, counterpart_open, counterpart_ok):
+    """成对开仓判定（纯函数）：要求对侧已持仓或对侧此刻也满足入场条件。"""
+    if not require:
+        return True
+    if counterpart_open:
+        return True
+    return bool(counterpart_ok)
+
+
 def pure_hedge_naked_cooldown_active(now, until):
     """裸腿超时后的重入冷却是否生效（纯函数）。"""
     try:
@@ -297,6 +306,12 @@ class HedgeGridBacktest(GridBotBase):
         )
         self._naked_reentry_cooldown_min = self._safe_float(
             _combo_or_grid("hedge_naked_reentry_cooldown_min", 0.0)
+        )
+        self._require_paired_entry = bool(
+            _combo_or_grid("hedge_require_paired_entry", True)
+        )
+        self._naked_remove_on_timeout = bool(
+            _combo_or_grid("hedge_naked_remove_on_timeout", True)
         )
         self._net_exposure_band = self._safe_float(
             _combo_or_grid("hedge_net_exposure_band", 0.0)
@@ -656,13 +671,26 @@ class HedgeGridBacktest(GridBotBase):
             return
         pair_events = [e for e in self._combo_events if e.get("level") == "pair"]
         portfolio_events = [e for e in self._combo_events if e.get("level") == "portfolio"]
+        pair_tp_events = [
+            e for e in pair_events if (e.get("subtype") or "take_profit") == "take_profit"
+        ]
+        naked_events = [e for e in pair_events if e.get("subtype") == "naked_timeout"]
+        portfolio_tp_events = [
+            e for e in portfolio_events
+            if (e.get("subtype") or "take_profit") == "take_profit"
+        ]
+        portfolio_sl_events = [
+            e for e in portfolio_events if e.get("subtype") == "stop_loss"
+        ]
         payload = {
             "target_profit": self._combo_target,
             "group_name": self._combo_group_name,
             "baseline": round(self._portfolio_baseline, 4),
             "trigger_count": len(self._combo_events),
-            "pair_trigger_count": len(pair_events),
-            "portfolio_trigger_count": len(portfolio_events),
+            "pair_trigger_count": len(pair_tp_events),
+            "naked_timeout_count": len(naked_events),
+            "portfolio_trigger_count": len(portfolio_tp_events),
+            "portfolio_sl_count": len(portfolio_sl_events),
             "events": self._combo_events,
             "combo_close_enabled": self._combo_close_enabled,
             "switch_enabled": self._combo_switch_enabled,
@@ -683,6 +711,8 @@ class HedgeGridBacktest(GridBotBase):
             "portfolio_sl_amount": self._portfolio_sl_amount,
             "naked_leg_max_minutes": self._naked_leg_max_minutes,
             "naked_reentry_cooldown_min": self._naked_reentry_cooldown_min,
+            "require_paired_entry": self._require_paired_entry,
+            "naked_remove_on_timeout": self._naked_remove_on_timeout,
             "net_exposure_band": self._net_exposure_band,
             "live_semantics": [
                 "回测与实盘对齐：本轮增量口径（当前累计权益-本轮基线），触发后重置基线可循环触发；",
@@ -816,8 +846,13 @@ class HedgeGridBacktest(GridBotBase):
         event = self._pair_pending_events.pop(pair, None)
         reason = self._pair_exit_reason.pop(pair, "hedge_pair_tp")
         do_switch = bool(self._pair_tp_switch) and reason == "hedge_pair_tp"
+        remove_on_naked = (
+            reason == "hedge_naked_timeout"
+            and self._naked_remove_on_timeout
+            and bool(self._combo_current_whitelist())
+        )
         switch_pair = None
-        if do_switch:
+        if do_switch or remove_on_naked:
             switch_pair = self._refresh_universe(current_time, closed_pairs={pair})
         if event is not None:
             event.update({
@@ -830,7 +865,8 @@ class HedgeGridBacktest(GridBotBase):
             })
         logger.info(
             f"[HedgeGrid] 单对强平平仓完成 | pair={pair} reason={reason} "
-            f"换币={'开启' if do_switch else '关闭'} -> {switch_pair}"
+            f"换币={'开启' if do_switch else '关闭'} "
+            f"裸腿换出={'是' if remove_on_naked else '否'} -> {switch_pair}"
         )
         self._combo_write_report()
 
@@ -1256,6 +1292,27 @@ class HedgeGridBacktest(GridBotBase):
                 f"[HedgeGrid] 两腿并集持仓已达上限 {self._max_pairs}，拒绝新交易对 {pair}"
             )
             return False
+        # 成对开仓：对侧未持仓时，要求对侧此刻也满足入场条件，避免单腿裸奔
+        if self._require_paired_entry:
+            pair_key = str(pair)
+            has_long, has_short, _, _ = self._pair_exposure_state(pair_key)
+            side_key = str(side or "").lower()
+            counterpart = "long" if side_key == "short" else "short"
+            counterpart_open = has_short if counterpart == "short" else has_long
+            counterpart_ok = True
+            if not counterpart_open:
+                counterpart_ok = self._leg_for_side(counterpart).confirm_trade_entry(
+                    pair, order_type, amount, rate, time_in_force, current_time,
+                    entry_tag, counterpart, **kwargs,
+                )
+            if not pure_hedge_paired_entry_allowed(
+                True, counterpart_open, counterpart_ok
+            ):
+                logger.info(
+                    f"[HedgeGrid] 成对开仓：对侧 {counterpart} 未满足入场条件，"
+                    f"拒绝单腿 {pair} {side_key}"
+                )
+                return False
         return self._leg_for_side(side).confirm_trade_entry(
             pair, order_type, amount, rate, time_in_force, current_time,
             entry_tag, side, **kwargs,

@@ -783,6 +783,25 @@
           </el-form-item>
         </div>
 
+        <div v-if="isScanner && isHedgeMode" class="form-row hedge-config__row">
+          <el-form-item label="成对开仓" class="form-item-half">
+            <div class="input-with-icon">
+              <el-switch v-model="config.grid.hedge_require_paired_entry" />
+              <el-tooltip placement="top" effect="dark" content="开启：对冲模式跳过腿方向性入场过滤（趋势/EMA/日线），回测要求对侧腿同时满足入场条件才开单腿，避免一侧被过滤长期裸腿；加仓/重启过滤仍生效">
+                <el-icon class="section-label__info"><InfoFilled /></el-icon>
+              </el-tooltip>
+            </div>
+          </el-form-item>
+          <el-form-item label="裸腿超时换出该对" class="form-item-half">
+            <div class="input-with-icon">
+              <el-switch v-model="config.grid.hedge_naked_remove_on_timeout" />
+              <el-tooltip placement="top" effect="dark" content="开启：裸腿超时平仓后立即扫描并替换该交易对；关闭：仅按冷却时间暂停重入">
+                <el-icon class="section-label__info"><InfoFilled /></el-icon>
+              </el-tooltip>
+            </div>
+          </el-form-item>
+        </div>
+
         <!-- 行4（所有模式）：区间追踪 -->
         <div class="form-row">
           <el-form-item label="向上追踪" class="form-item-half">
@@ -1801,6 +1820,8 @@ watch(
       if (g.hedge_adverse_max_hold_hours == null) g.hedge_adverse_max_hold_hours = 48.0
       if (g.hedge_naked_leg_max_minutes == null) g.hedge_naked_leg_max_minutes = 120
       if (g.hedge_naked_reentry_cooldown_min == null) g.hedge_naked_reentry_cooldown_min = 60
+      if (g.hedge_require_paired_entry == null) g.hedge_require_paired_entry = true
+      if (g.hedge_naked_remove_on_timeout == null) g.hedge_naked_remove_on_timeout = true
       if (g.hedge_net_exposure_band == null) g.hedge_net_exposure_band = 0.5
       if (g.hedge_portfolio_sl_enabled == null) g.hedge_portfolio_sl_enabled = true
       if (!g.hedge_portfolio_sl_mode) g.hedge_portfolio_sl_mode = 'ratio'
