@@ -164,7 +164,12 @@ def test_multi_pair_tp_closes_one_pair_and_leaves_other_open(kv_store, monkeypat
             state["open"].discard(pair)
         return []
 
+    def fake_leg_state(cls, _legs):
+        open_set = set(state["open"])
+        return open_set, open_set, {}
+
     monkeypatch.setattr(HedgeRiskService, "_group_accounting", classmethod(fake_accounting))
+    monkeypatch.setattr(HedgeRiskService, "_group_leg_state", classmethod(fake_leg_state))
     monkeypatch.setattr(HedgeRiskService, "_force_exit_pair", classmethod(fake_force_pair))
     monkeypatch.setattr(
         HedgeRiskService, "_wait_pair_closed",

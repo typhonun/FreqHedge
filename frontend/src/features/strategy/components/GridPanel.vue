@@ -562,7 +562,7 @@
           </div>
 
           <div
-            v-if="config.grid.hedge_pair_tp_enabled || config.grid.hedge_portfolio_tp_enabled"
+            v-if="config.grid.hedge_pair_tp_enabled || config.grid.hedge_portfolio_tp_enabled || config.grid.hedge_portfolio_sl_enabled"
             class="hedge-config__grid"
           >
             <div v-if="config.grid.hedge_pair_tp_enabled" class="hedge-tp-card">
@@ -623,6 +623,38 @@
                 <span class="smart-label hedge-tp-card__label">达标后换币</span>
                 <el-switch v-model="config.grid.hedge_portfolio_tp_switch" />
               </div>
+            </div>
+
+            <div class="hedge-tp-card">
+              <div class="hedge-tp-card__title">对冲组合止损（尾部兜底）</div>
+              <div class="hedge-tp-card__row">
+                <span class="smart-label hedge-tp-card__label">启用</span>
+                <el-switch v-model="config.grid.hedge_portfolio_sl_enabled" />
+              </div>
+              <template v-if="config.grid.hedge_portfolio_sl_enabled">
+                <div class="hedge-tp-card__row">
+                  <el-radio-group v-model="config.grid.hedge_portfolio_sl_mode" size="small">
+                    <el-radio-button value="ratio">收益率 (%)</el-radio-button>
+                    <el-radio-button value="amount">金额 (USDT)</el-radio-button>
+                  </el-radio-group>
+                </div>
+                <div class="hedge-tp-card__row">
+                  <span class="smart-label hedge-tp-card__label">止损阈值</span>
+                  <el-input-number
+                    v-if="config.grid.hedge_portfolio_sl_mode === 'amount'"
+                    v-model="config.grid.hedge_portfolio_sl_amount"
+                    :min="0.1" :step="10" :precision="2"
+                    controls-position="right" class="num-input"
+                  />
+                  <el-input-number
+                    v-else
+                    v-model="config.grid.hedge_portfolio_sl_ratio"
+                    :min="0.1" :step="1" :precision="2"
+                    controls-position="right" class="num-input"
+                  />
+                  <span class="unit-text">{{ config.grid.hedge_portfolio_sl_mode === 'amount' ? 'USDT' : '%' }}</span>
+                </div>
+              </template>
             </div>
           </div>
         </div>
@@ -718,6 +750,25 @@
             <div class="input-with-icon">
               <el-input-number v-model="config.grid.hedge_adverse_max_hold_hours" :min="0" :step="1" :controls="false" class="num-input" />
               <el-tooltip placement="top" effect="dark" content="逆势腿超过该时长未成交后，按最大浮亏释放一格减仓；0=关闭">
+                <el-icon class="section-label__info"><InfoFilled /></el-icon>
+              </el-tooltip>
+            </div>
+          </el-form-item>
+          <el-form-item label="裸腿超时(分钟)" class="form-item-half">
+            <div class="input-with-icon">
+              <el-input-number v-model="config.grid.hedge_naked_leg_max_minutes" :min="0" :step="10" :controls="false" class="num-input" />
+              <el-tooltip placement="top" effect="dark" content="同一交易对只有单腿持仓超过该时长时，平掉裸腿（0=关闭）；单币对冲止盈仅在双腿同时持仓时触发">
+                <el-icon class="section-label__info"><InfoFilled /></el-icon>
+              </el-tooltip>
+            </div>
+          </el-form-item>
+        </div>
+
+        <div v-if="isScanner && isHedgeMode" class="form-row hedge-config__row">
+          <el-form-item label="净敞口带" class="form-item-half">
+            <div class="input-with-icon">
+              <el-input-number v-model="config.grid.hedge_net_exposure_band" :min="0" :max="1" :step="0.1" :precision="2" :controls="false" class="num-input" />
+              <el-tooltip placement="top" effect="dark" content="单对 |多-空|/max(多,空) 超过该带时禁止超重侧继续加仓（0=关闭）；单腿状态敞口=1 会禁止该腿加仓">
                 <el-icon class="section-label__info"><InfoFilled /></el-icon>
               </el-tooltip>
             </div>
@@ -1737,9 +1788,15 @@ watch(
       if (g.hedge_portfolio_tp_amount == null) g.hedge_portfolio_tp_amount = 10
       if (g.hedge_optimal_min_score == null) g.hedge_optimal_min_score = 65
       if (g.hedge_swap_min_score_gain == null) g.hedge_swap_min_score_gain = 5.0
-      if (g.hedge_leg_max_float_loss_ratio == null) g.hedge_leg_max_float_loss_ratio = 0.0
-      if (g.hedge_leg_max_margin_ratio == null) g.hedge_leg_max_margin_ratio = 0.0
-      if (g.hedge_adverse_max_hold_hours == null) g.hedge_adverse_max_hold_hours = 0.0
+      if (g.hedge_leg_max_float_loss_ratio == null) g.hedge_leg_max_float_loss_ratio = 15.0
+      if (g.hedge_leg_max_margin_ratio == null) g.hedge_leg_max_margin_ratio = 60.0
+      if (g.hedge_adverse_max_hold_hours == null) g.hedge_adverse_max_hold_hours = 48.0
+      if (g.hedge_naked_leg_max_minutes == null) g.hedge_naked_leg_max_minutes = 120
+      if (g.hedge_net_exposure_band == null) g.hedge_net_exposure_band = 0.5
+      if (g.hedge_portfolio_sl_enabled == null) g.hedge_portfolio_sl_enabled = true
+      if (!g.hedge_portfolio_sl_mode) g.hedge_portfolio_sl_mode = 'ratio'
+      if (g.hedge_portfolio_sl_ratio == null) g.hedge_portfolio_sl_ratio = 8.0
+      if (g.hedge_portfolio_sl_amount == null) g.hedge_portfolio_sl_amount = 80
     }
   },
   { immediate: true }

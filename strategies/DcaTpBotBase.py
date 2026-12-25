@@ -685,14 +685,23 @@ class DcaTpBotBase(IStrategy):
         - 最优筛选模式每轮最多新增 1 个且需 >= 最优门槛；
         - 容量 = maxOpenTrades（对冲固定 1）。"""
         baseline = list(self._historical_universe_whitelist or [])
-        try:
-            open_pairs = {
-                str(t.pair)
-                for t in Trade.get_open_trades()
-                if getattr(t, "pair", None)
-            }
-        except Exception:
-            open_pairs = set()
+        override = getattr(self, "_historical_open_pairs_override", None)
+        if callable(override):
+            try:
+                open_pairs = set(override() or [])
+            except Exception:
+                open_pairs = set()
+        elif override is not None:
+            open_pairs = set(override)
+        else:
+            try:
+                open_pairs = {
+                    str(t.pair)
+                    for t in Trade.get_open_trades()
+                    if getattr(t, "pair", None)
+                }
+            except Exception:
+                open_pairs = set()
         whitelist, _added = evolve_whitelist(
             baseline,
             score_map or {},

@@ -155,6 +155,76 @@ class HedgeRiskService:
         return None
 
     @classmethod
+    def _portfolio_sl_cfg(cls, legs: dict) -> dict:
+        mode = str(cls._cfg_value(legs, "hedge_portfolio_sl_mode", "ratio") or "ratio").lower()
+        if mode == "ratio":
+            threshold = float(cls._cfg_value(legs, "hedge_portfolio_sl_ratio", 0) or 0)
+        else:
+            threshold = float(cls._cfg_value(legs, "hedge_portfolio_sl_amount", 0) or 0)
+        enabled = cls._flag(legs, "hedge_portfolio_sl_enabled") and threshold > 0
+        return {
+            "enabled": enabled,
+            "mode": mode,
+            "threshold": threshold,
+            "switch": False,
+            "reason_prefix": "hedge_portfolio_sl",
+            "source": "config",
+        }
+
+    @classmethod
+    def _naked_timeout_minutes(cls, legs: dict) -> float:
+        try:
+            value = float(cls._cfg_value(legs, "hedge_naked_leg_max_minutes", 0) or 0)
+        except (TypeError, ValueError):
+            value = 0.0
+        return value if value > 0 else 0.0
+
+    @classmethod
+    def _group_leg_state(cls, legs: dict) -> tuple[set, set, dict]:
+        """返回 (long_open_pairs, short_open_pairs, exposure_by_pair)。
+
+        exposure_by_pair[pair] = {long, short, ratio, dominant}，
+        用于净敞口带门禁（写入 KV 供策略侧加仓门禁读取）与裸腿判定。
+        """
+        long_pairs: set = set()
+        short_pairs: set = set()
+        notional: dict = {}
+        for side in ("long", "short"):
+            bot = legs.get(side)
+            if not bot:
+                continue
+            try:
+                snapshot = PositionService.get_snapshot(bot_id=bot.get("id"))
+            except Exception:
+                continue
+            positions = PositionService._extract_trades(snapshot.get(f"{side}_status"))
+            for t in positions:
+                pair = str(t.get("pair") or "")
+                if not pair:
+                    continue
+                (long_pairs if side == "long" else short_pairs).add(pair)
+                try:
+                    stake = float(t.get("stake_amount") or 0 or 0)
+                except (TypeError, ValueError):
+                    stake = 0.0
+                if stake <= 0:
+                    try:
+                        stake = abs(
+                            float(t.get("amount") or 0)
+                            * float(t.get("current_rate") or t.get("open_rate") or 0)
+                        )
+                    except (TypeError, ValueError):
+                        stake = 0.0
+                entry = notional.setdefault(pair, {"long": 0.0, "short": 0.0})
+                entry[side] += stake
+        for entry in notional.values():
+            lv, sv = entry["long"], entry["short"]
+            mx = max(lv, sv)
+            entry["ratio"] = abs(lv - sv) / mx if mx > 0 else 0.0
+            entry["dominant"] = "long" if lv > sv else ("short" if sv > lv else "")
+        return long_pairs, short_pairs, notional
+
+    @classmethod
     def _portfolio_cfg(cls, group: str, legs: dict) -> dict:
         switch = cls._flag(
             legs, "hedge_portfolio_tp_switch", legacy="hedge_joint_switch"
@@ -560,23 +630,93 @@ class HedgeRiskService:
                 logger.exception(f"[HedgeRisk] 组巡检异常 group={group}")
 
     @classmethod
+    def _clear_naked(cls, group: str, pair: str):
+        try:
+            ConfigManager.set_bot_kv(f"hedge_pair_naked_{group}_{pair}", None)
+        except Exception:
+            pass
+
+    @classmethod
+    def _check_naked_timeout(cls, group: str, legs: dict, pair: str,
+                             open_side: str, timeout_min: float) -> bool:
+        key = f"hedge_pair_naked_{group}_{pair}"
+        now = time.time()
+        state = cls._load_round(key) or {}
+        if state.get("side") != open_side or not state.get("since"):
+            cls._save_round(key, {"side": open_side, "since": now})
+            return False
+        if now - float(state.get("since") or now) < timeout_min * 60.0:
+            return False
+        bot = legs.get(open_side)
+        if not bot:
+            return False
+        logger.info(
+            f"[HedgeRisk] 🛡 裸腿超时平仓 group={group} pair={pair} "
+            f"side={open_side} timeout={timeout_min:.0f}min"
+        )
+        cls._force_exit_pair(bot.get("id"), pair, f"hedge_naked_timeout_{group}")
+        cls._wait_pair_closed(bot.get("id"), pair)
+        cls._clear_naked(group, pair)
+        realized, _, _ = cls._group_accounting(legs, cache_seconds=1)
+        cls._save_round(
+            f"{cls.PAIR_ROUND_PREFIX}{group}_{pair}",
+            cls._new_round(realized.get(pair, 0.0)),
+        )
+        return True
+
+    @classmethod
     def check_group(cls, group: str, legs: dict):
         realized, floating, open_pairs = cls._group_accounting(legs)
+        long_pairs, short_pairs, exposure = cls._group_leg_state(legs)
+        try:
+            ConfigManager.set_bot_kv(
+                f"hedge_group_exposure_{group}",
+                {"pairs": exposure, "updated_at": time.time()},
+            )
+        except Exception:
+            pass
         portfolio_cfg = cls._portfolio_cfg(group, legs)
+        portfolio_sl_cfg = cls._portfolio_sl_cfg(legs)
         pair_cfg = cls._pair_cfg(legs)
 
-        # 1) 组合止盈优先（触发即全平，避免先平单对再平全组）
-        if portfolio_cfg.get("enabled"):
-            if cls._eval_portfolio(group, legs, portfolio_cfg, realized, floating):
+        # 1) 组合止损优先（尾部兜底）
+        if portfolio_sl_cfg.get("enabled"):
+            if cls._eval_portfolio(
+                group, legs, portfolio_sl_cfg, realized, floating, kind="sl"
+            ):
                 return
 
-        # 2) 单币对冲止盈（per pair）
+        # 2) 组合止盈（触发即全平，避免先平单对再平全组）
+        if portfolio_cfg.get("enabled"):
+            if cls._eval_portfolio(
+                group, legs, portfolio_cfg, realized, floating, kind="tp"
+            ):
+                return
+
+        # 3) 裸腿超时：单腿状态禁止加仓（策略净敞口门禁）+ 超时平掉裸腿
+        naked_timeout = cls._naked_timeout_minutes(legs)
+        for pair in sorted(open_pairs):
+            in_long = pair in long_pairs
+            in_short = pair in short_pairs
+            if (in_long and in_short) or not (in_long or in_short):
+                cls._clear_naked(group, pair)
+                continue
+            if naked_timeout <= 0:
+                continue
+            open_side = "long" if in_long else "short"
+            if cls._check_naked_timeout(group, legs, pair, open_side, naked_timeout):
+                return
+
+        # 4) 单币对冲止盈（per pair）：仅双腿同时在仓时触发
         if not pair_cfg.get("enabled"):
             return
         budget = cls._pair_budget(legs)
         for pair in cls._candidate_pairs(realized, floating, open_pairs, legs):
             if pair not in open_pairs:
                 cls._reset_pair_baseline(group, pair, realized.get(pair, 0.0))
+                continue
+            if not (pair in long_pairs and pair in short_pairs):
+                # 单腿状态不触发 pair TP（由裸腿超时/单腿护栏处理）
                 continue
             if cls._eval_pair(group, legs, pair, pair_cfg, budget, realized, floating):
                 break
@@ -686,7 +826,7 @@ class HedgeRiskService:
 
     @classmethod
     def _eval_portfolio(cls, group: str, legs: dict, cfg: dict,
-                        realized: dict, floating: dict) -> bool:
+                        realized: dict, floating: dict, kind: str = "tp") -> bool:
         key = f"{cls.PORTFOLIO_ROUND_PREFIX}{group}"
         state = cls._load_round(key)
         cum_realized = sum(realized.values())
@@ -708,10 +848,22 @@ class HedgeRiskService:
         state["peak_profit"] = max(float(state.get("peak_profit", 0.0) or 0.0), round_profit)
         state["trough_profit"] = min(float(state.get("trough_profit", 0.0) or 0.0), round_profit)
         cls._save_round(key, state)
-        if not cls._threshold_hit(cfg, round_profit, cls._pair_budget(legs)):
+        budget = cls._pair_budget(legs)
+        if kind == "sl":
+            threshold = float(cfg.get("threshold", 0) or 0)
+            if threshold <= 0:
+                return False
+            if str(cfg.get("mode") or "ratio").lower() == "ratio":
+                hit = budget > 0 and (-round_profit / budget * 100.0) >= threshold
+            else:
+                hit = round_profit <= -threshold
+        else:
+            hit = cls._threshold_hit(cfg, round_profit, budget)
+        if not hit:
             return False
+        label = "对冲组合止损" if kind == "sl" else "对冲组合止盈"
         logger.info(
-            f"[HedgeRisk] 🎯 对冲组合止盈触发 group={group} "
+            f"[HedgeRisk] {'🛡' if kind == 'sl' else '🎯'} {label}触发 group={group} "
             f"本轮净利={round_profit:.4f} mode={cfg.get('mode')} 阈值={cfg.get('threshold')} "
             f"source={cfg.get('source')}"
         )
@@ -731,7 +883,8 @@ class HedgeRiskService:
             if switch:
                 cls._set_switch_pending(group)
 
-            reason = f"hedge_portfolio_tp_{group}"
+            reason_prefix = cfg.get("reason_prefix") or "hedge_portfolio_tp"
+            reason = f"{reason_prefix}_{group}"
             failed = []
             for side in ("long", "short"):
                 bot = legs.get(side)

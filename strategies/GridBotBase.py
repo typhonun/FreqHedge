@@ -298,6 +298,22 @@ def pure_hedge_leg_guard_cfg(grid):
     }
 
 
+def pure_hedge_exposure_blocks_add(band, side, info):
+    """净敞口带门禁（纯函数）：ratio > band 且本腿为超重侧 → 禁止继续加仓。"""
+    try:
+        band = float(band or 0.0)
+    except (TypeError, ValueError):
+        band = 0.0
+    if band <= 0 or not isinstance(info, dict):
+        return False
+    try:
+        ratio = float(info.get("ratio") or 0.0)
+    except (TypeError, ValueError):
+        ratio = 0.0
+    dominant = str(info.get("dominant") or "")
+    return ratio > band and dominant == str(side or "")
+
+
 def pure_full_close_adjust_allowed(actual_amount, price, min_exit_stake,
                                     executable_qty, min_qty, min_cost):
     """负仓位调整整笔平仓是否会被 freqtrade 精度/最小退出金额护栏拒绝。"""
@@ -3485,6 +3501,44 @@ class GridBotBase(DcaTpBotBase):
         """解析对冲单腿护栏配置（仅 hedge_mode 生效；0 表示关闭）。"""
         return pure_hedge_leg_guard_cfg(self._grid_cfg())
 
+    def _hedge_exposure_blocks_add(self, trade) -> bool:
+        """对冲净敞口带门禁：单对超重侧（含单腿裸仓）禁止继续加仓。
+
+        敞口快照由后端 HedgeRiskService 写入 hedge_group_exposure_{group} KV；
+        允许对侧开仓/减仓，仅拦截超重侧加仓。
+        """
+        g = self._grid_cfg()
+        if not isinstance(g, dict) or not bool(g.get("hedge_mode")):
+            return False
+        try:
+            band = float(g.get("hedge_net_exposure_band", 0.0) or 0.0)
+        except (TypeError, ValueError):
+            band = 0.0
+        if band <= 0:
+            return False
+        grp = self._hedge_group()
+        if not grp:
+            return False
+        try:
+            from core.config_manager import ConfigManager
+            data = ConfigManager.get_bot_kv(f"hedge_group_exposure_{grp}")
+        except Exception:
+            return False
+        if not isinstance(data, dict):
+            return False
+        pair = str(getattr(trade, "pair", "") or "")
+        info = (data.get("pairs") or {}).get(pair)
+        if not isinstance(info, dict):
+            return False
+        side = "short" if self._is_short else "long"
+        if pure_hedge_exposure_blocks_add(band, side, info):
+            logger.info(
+                f"{GRID_TAG} 🛡 对冲净敞口带拦截加仓 | {pair} | side={side} "
+                f"ratio={float(info.get('ratio') or 0.0):.2f} > band={band:.2f}"
+            )
+            return True
+        return False
+
     def _grid_time_stop_cfg(self) -> dict:
         """解析 grid.time_stop 配置；未启用时对冲逆势时长护栏可作为兜底。"""
         g = self._grid_cfg()
@@ -4822,6 +4876,10 @@ class GridBotBase(DcaTpBotBase):
                             return None
                 except Exception:
                     logger.exception(f"{GRID_TAG} 对冲单腿保证金护栏检查异常")
+
+            # ★ 对冲净敞口带门禁：单腿/超重侧禁止继续加仓（对侧仍可开仓/减仓）
+            if self._hedge_exposure_blocks_add(trade):
+                return None
 
             # 趋势暂停期间禁止新增仓位/重启首仓（看持久化标志，含滞回带），
             # 但上面的减仓分支已经执行完毕。

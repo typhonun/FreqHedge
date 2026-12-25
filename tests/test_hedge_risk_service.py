@@ -95,7 +95,12 @@ def _patch_actions(monkeypatch, legs, state, *, closed_state):
     def fake_switch(cls, group, _legs, pair):
         calls["switch"].append((group, pair))
 
+    def fake_leg_state(cls, _legs):
+        open_set = set(state["open"])
+        return open_set, open_set, {}
+
     monkeypatch.setattr(HedgeRiskService, "_group_accounting", classmethod(fake_accounting))
+    monkeypatch.setattr(HedgeRiskService, "_group_leg_state", classmethod(fake_leg_state))
     monkeypatch.setattr(HedgeRiskService, "_force_exit_pair", classmethod(fake_force_pair))
     monkeypatch.setattr(HedgeRiskService, "_force_exit_all", classmethod(fake_force_all))
     monkeypatch.setattr(

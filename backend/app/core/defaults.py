@@ -160,11 +160,20 @@ GRID_DEFAULTS = {
     # ★ 对冲最优筛选模式（复用 scanner_accumulate 开关，评分门槛独立标定）
     "hedge_optimal_min_score": HEDGE_OPTIMAL_MIN_SCORE,
 
-    # ★ 换币成本门 + 单腿护栏（Phase 2）
+    # ★ 换币成本门 + 单腿护栏（Phase 2；默认开启作为尾部兜底）
     "hedge_swap_min_score_gain": 5.0,          # 新对评分需高出被换对的最小增益（0=关闭）
-    "hedge_leg_max_float_loss_ratio": 0.0,     # 单腿浮亏上限（相对该对腿预算%，0=关闭）
-    "hedge_leg_max_margin_ratio": 0.0,         # 单腿保证金占用上限（%，0=关闭）
-    "hedge_adverse_max_hold_hours": 0.0,       # 逆势腿最长持有小时（0=关闭，超时释放最亏格）
+    "hedge_leg_max_float_loss_ratio": 15.0,    # 单腿浮亏上限（相对该对腿预算%，0=关闭）
+    "hedge_leg_max_margin_ratio": 60.0,        # 单腿保证金占用上限（%，0=关闭，超限暂停加仓）
+    "hedge_adverse_max_hold_hours": 48.0,      # 逆势腿最长持有小时（0=关闭，超时释放最亏格）
+
+    # ★ 强制配对/裸腿/净敞口/组合止损（尾部兜底）
+    # 配对规则：单币对冲止盈仅在双腿同时持仓时触发；单腿状态禁止加仓并超时平掉裸腿
+    "hedge_naked_leg_max_minutes": 120,        # 裸腿超时分钟（0=关闭）
+    "hedge_net_exposure_band": 0.5,            # 单对净敞口容忍带 0~1（超带禁止超重侧加仓；0=关闭）
+    "hedge_portfolio_sl_enabled": True,        # 组合止损兜底（整组本轮亏损达阈值 → 全平）
+    "hedge_portfolio_sl_mode": "ratio",        # 'ratio'（相对组合总资金%）| 'amount'（USDT）
+    "hedge_portfolio_sl_ratio": 8.0,
+    "hedge_portfolio_sl_amount": 80,
 
     # ★ 保证金占用风控（可选启用；超限停止加仓/开新仓）
     "pair_margin_limit_enable": False,   # 单交易对最大保证金占用率开关

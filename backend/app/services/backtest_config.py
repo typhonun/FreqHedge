@@ -916,6 +916,18 @@ def _hedge_backtest_plan(bot: dict, bot_id: int) -> dict:
     portfolio_tp_switch = _both_flag(
         "hedge_portfolio_tp_switch", legacy="hedge_joint_switch"
     )
+    portfolio_sl_enabled = _both_flag("hedge_portfolio_sl_enabled")
+    portfolio_sl_mode = str(
+        _first_value("hedge_portfolio_sl_mode", "ratio") or "ratio"
+    ).lower()
+    portfolio_sl_ratio = _safe_float(_first_value("hedge_portfolio_sl_ratio", 0.0), 0.0)
+    portfolio_sl_amount = _safe_float(
+        _first_value("hedge_portfolio_sl_amount", 0.0), 0.0
+    )
+    naked_leg_max_minutes = _safe_float(
+        _first_value("hedge_naked_leg_max_minutes", 0.0), 0.0
+    )
+    net_exposure_band = _safe_float(_first_value("hedge_net_exposure_band", 0.0), 0.0)
 
     combo_group = _combo_group_for_bot_ids({leg["bot_id"] for leg in legs})
     target_profit = _safe_float((combo_group or {}).get("target_profit"), 0.0)
@@ -991,6 +1003,12 @@ def _hedge_backtest_plan(bot: dict, bot_id: int) -> dict:
             "portfolio_tp_ratio": portfolio_tp_ratio,
             "portfolio_tp_amount": portfolio_tp_amount,
             "portfolio_tp_switch": portfolio_tp_switch,
+            "portfolio_sl_enabled": portfolio_sl_enabled,
+            "portfolio_sl_mode": portfolio_sl_mode,
+            "portfolio_sl_ratio": portfolio_sl_ratio,
+            "portfolio_sl_amount": portfolio_sl_amount,
+            "naked_leg_max_minutes": naked_leg_max_minutes,
+            "net_exposure_band": net_exposure_band,
             "mode_label": mode_label,
             "shared_wallet": True,
             "legs": legs,

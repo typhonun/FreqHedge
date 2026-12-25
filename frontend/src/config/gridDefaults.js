@@ -57,11 +57,18 @@ export const GRID_DEFAULTS = Object.freeze({
   hedge_portfolio_tp_switch: false, // 原 hedge_joint_switch（对冲组合止盈换币）
   // 对冲最优筛选模式：复用 scanner_accumulate 开关，评分门槛独立标定（对冲评分尺度高于多因子）
   hedge_optimal_min_score: 65,
-  // Phase 2: 换币成本门 + 单腿护栏
+  // Phase 2: 换币成本门 + 单腿护栏（默认开启作为尾部兜底）
   hedge_swap_min_score_gain: 5.0,
-  hedge_leg_max_float_loss_ratio: 0.0,
-  hedge_leg_max_margin_ratio: 0.0,
-  hedge_adverse_max_hold_hours: 0.0,
+  hedge_leg_max_float_loss_ratio: 15.0,
+  hedge_leg_max_margin_ratio: 60.0,
+  hedge_adverse_max_hold_hours: 48.0,
+  // 强制配对/裸腿/净敞口/组合止损兜底
+  hedge_naked_leg_max_minutes: 120,
+  hedge_net_exposure_band: 0.5,
+  hedge_portfolio_sl_enabled: true,
+  hedge_portfolio_sl_mode: 'ratio',
+  hedge_portfolio_sl_ratio: 8.0,
+  hedge_portfolio_sl_amount: 80,
 
   // ★ 保证金占用风控（可选启用；超限停止加仓/开新仓）
   pair_margin_limit_enable: false,  // 单交易对最大保证金占用率开关

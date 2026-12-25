@@ -2403,6 +2403,51 @@ def _cfg_grid_rows(configured_grid: dict, effective_grid: dict) -> list[dict]:
         value = _cfg_get(grid, "add_cooldown_minutes")
         return "-" if value is _CFG_MISSING or value is None or value == "" else f"{_cfg_num(value)} 分钟"
 
+    def optimal_score(grid):
+        if isinstance(grid, dict) and bool(grid.get("hedge_mode")):
+            value = grid.get("hedge_optimal_min_score")
+            if value is None:
+                value = grid.get("scanner_optimal_min_score")
+            return _cfg_value(value)
+        return _cfg_value(_cfg_get(grid, "scanner_optimal_min_score"))
+
+    def _tp_text(grid, prefix, label):
+        if not isinstance(grid, dict) or grid.get(f"{prefix}_enabled") is None:
+            return "-"
+        if not grid.get(f"{prefix}_enabled"):
+            return "未启用"
+        mode = str(grid.get(f"{prefix}_mode") or "ratio").lower()
+        if mode == "ratio":
+            return f"启用（{_cfg_num(grid.get(f'{prefix}_ratio'))}%）"
+        return f"启用（{_cfg_num(grid.get(f'{prefix}_amount'))} USDT）"
+
+    def hedge_pair_tp(grid):
+        return _tp_text(grid, "hedge_pair_tp", "单币对冲止盈")
+
+    def hedge_portfolio_tp(grid):
+        return _tp_text(grid, "hedge_portfolio_tp", "对冲组合止盈")
+
+    def hedge_portfolio_sl(grid):
+        if not isinstance(grid, dict) or grid.get("hedge_portfolio_sl_enabled") is None:
+            return "-"
+        if not grid.get("hedge_portfolio_sl_enabled"):
+            return "未启用"
+        mode = str(grid.get("hedge_portfolio_sl_mode") or "ratio").lower()
+        if mode == "ratio":
+            return f"启用（{_cfg_num(grid.get('hedge_portfolio_sl_ratio'))}%）"
+        return f"启用（{_cfg_num(grid.get('hedge_portfolio_sl_amount'))} USDT）"
+
+    def hedge_leg_guard(grid, key, unit=""):
+        if not isinstance(grid, dict) or grid.get(key) is None:
+            return "-"
+        try:
+            num = float(grid.get(key))
+        except (TypeError, ValueError):
+            return _cfg_num(grid.get(key))
+        if not math.isfinite(num):
+            return _cfg_num(grid.get(key))
+        return f"{_cfg_num(num)}{unit}" if num > 0 else "关闭"
+
     return [
         row("网格数量", lambda g: _cfg_value(_cfg_get(g, "grid_count"))),
         row("最大持仓网格", lambda g: _cfg_value(_cfg_get(g, "max_open_grids"))),
@@ -2429,12 +2474,23 @@ def _cfg_grid_rows(configured_grid: dict, effective_grid: dict) -> list[dict]:
         row("扫描器 TopN", scanner_top_n),
         row("扫描目标数", scanner_targets),
         row("最优筛选", lambda g: _cfg_bool_text(_cfg_get(g, "scanner_accumulate"))),
-        row("最优入选分", lambda g: _cfg_value(_cfg_get(g, "scanner_optimal_min_score"))),
+        row("最优入选分", optimal_score),
         row("动态白名单", lambda g: _cfg_bool_text(_cfg_get(g, "dynamic_whitelist"))),
+        row("单币对冲止盈", hedge_pair_tp),
+        row("单币止盈换币", lambda g: _cfg_bool_text(
+            g.get("hedge_pair_tp_switch") if isinstance(g, dict) else None
+        )),
+        row("对冲组合止盈", hedge_portfolio_tp),
         row("对冲组合止盈换币", lambda g: _cfg_bool_text(
             g.get("hedge_portfolio_tp_switch", g.get("hedge_joint_switch"))
             if isinstance(g, dict) else None
         )),
+        row("对冲组合止损", hedge_portfolio_sl),
+        row("单腿浮亏止损(%)", lambda g: hedge_leg_guard(g, "hedge_leg_max_float_loss_ratio", "%")),
+        row("单腿保证金上限(%)", lambda g: hedge_leg_guard(g, "hedge_leg_max_margin_ratio", "%")),
+        row("逆势最长持有(h)", lambda g: hedge_leg_guard(g, "hedge_adverse_max_hold_hours", "h")),
+        row("裸腿超时(分钟)", lambda g: hedge_leg_guard(g, "hedge_naked_leg_max_minutes", "min")),
+        row("净敞口带", lambda g: hedge_leg_guard(g, "hedge_net_exposure_band")),
     ]
 
 
@@ -2698,13 +2754,13 @@ def _build_strategy_config_summary(
                 "label": "最大对冲对数",
                 "configured": configured_join(lambda leg: bot_of(leg).get("maxOpenTrades")),
                 "effective": _cfg_value(hedge.get("max_pairs")),
-                "note": "每对含多/空两腿，资金按 N 对均摊",
+                "note": "两腿并集交易对数上限（= 每腿 maxOpenTrades）；每对含多/空两腿，资金按 N 对均摊",
             },
             {
                 "label": "单币对冲止盈",
                 "configured": _configured_tp_text("hedge_pair_tp"),
                 "effective": _effective_tp_text("pair_tp", hedge.get("pair_tp_enabled")),
-                "note": "同一交易对多空合并本轮净利",
+                "note": "同一交易对多空合并本轮净利；仅双腿同时持仓时触发",
             },
             {
                 "label": "单币止盈换币",
@@ -2723,6 +2779,30 @@ def _build_strategy_config_summary(
                 "note": "整组所有交易对合并本轮净利（多对下会全平，建议作兜底）",
             },
             {
+                "label": "对冲组合止损",
+                "configured": _configured_tp_text("hedge_portfolio_sl"),
+                "effective": _effective_tp_text(
+                    "portfolio_sl", hedge.get("portfolio_sl_enabled")
+                ),
+                "note": "整组本轮亏损达阈值 → 全平（尾部兜底，不换币）",
+            },
+            {
+                "label": "裸腿超时(分钟)",
+                "configured": _cfg_value(_leg_grid_value("hedge_naked_leg_max_minutes")),
+                "effective": _cfg_value(
+                    combo.get("naked_leg_max_minutes", hedge.get("naked_leg_max_minutes"))
+                ),
+                "note": "同一交易对仅单腿持仓超时 → 平掉裸腿（强制配对）",
+            },
+            {
+                "label": "净敞口带",
+                "configured": _cfg_value(_leg_grid_value("hedge_net_exposure_band")),
+                "effective": _cfg_value(
+                    combo.get("net_exposure_band", hedge.get("net_exposure_band"))
+                ),
+                "note": "超带禁止超重侧继续加仓（单腿状态敞口=1）",
+            },
+            {
                 "label": "联合止盈目标 (USDT)",
                 "configured": _cfg_value(hedge.get("target_profit")),
                 "effective": _cfg_value(combo.get("target_profit", hedge.get("target_profit"))),
@@ -2737,8 +2817,13 @@ def _build_strategy_config_summary(
             {
                 "label": "对冲组合止盈换币",
                 "configured": configured_switch,
-                "effective": _cfg_bool_text(combo.get("switch_enabled", hedge.get("switch_enabled"))),
-                "note": "需两腿同时开启且组合止盈目标 > 0",
+                "effective": _cfg_bool_text(
+                    combo.get(
+                        "portfolio_tp_switch",
+                        hedge.get("portfolio_tp_switch"),
+                    )
+                ),
+                "note": "仅组合止盈达标时生效（需两腿同时开启且组合止盈目标 > 0）",
             },
         ])
 
@@ -2855,6 +2940,8 @@ def _build_backtest_report_text(job) -> str:
         combo_close_enabled = bool(hedge_meta.get("combo_close_enabled"))
         pair_tp_enabled = bool(hedge_meta.get("pair_tp_enabled"))
         portfolio_tp_enabled = bool(hedge_meta.get("portfolio_tp_enabled"))
+        portfolio_sl_enabled = bool(hedge_meta.get("portfolio_sl_enabled"))
+        portfolio_tp_switch = bool(hedge_meta.get("portfolio_tp_switch"))
         max_pairs = _report_number(hedge_meta.get("max_pairs"), 0)
 
         def _tp_desc(prefix, enabled_flag, label):
@@ -2886,11 +2973,14 @@ def _build_backtest_report_text(job) -> str:
             "-" * 72,
             "- 模式: 单策略共享钱包多对双腿（同一钱包/时钟/风险敞口，非两次回测合并）",
             f"- 执行模式: {mode_text}",
-            f"- 最大对冲对数: {max_pairs}（每对含多/空两腿，资金按 N 对均摊）",
-            f"- {_tp_desc('pair_tp', pair_tp_enabled, '单币对冲止盈')}",
+            f"- 最大对冲对数: {max_pairs}（两腿并集交易对数上限 = 每腿 maxOpenTrades；资金按 N 对均摊）",
+            f"- {_tp_desc('pair_tp', pair_tp_enabled, '单币对冲止盈')}（仅双腿同时持仓时触发）",
             f"- 单币止盈换币: {'已启用' if hedge_meta.get('pair_tp_switch') else '未启用'}",
             f"- {_tp_desc('portfolio_tp', portfolio_tp_enabled, '对冲组合止盈')}",
-            f"- 对冲组合止盈换币: {switch_text}",
+            f"- 对冲组合止盈换币: {'已启用' if portfolio_tp_switch else '未启用'}",
+            f"- {_tp_desc('portfolio_sl', portfolio_sl_enabled, '对冲组合止损')}",
+            f"- 裸腿超时: {_report_number(hedge_meta.get('naked_leg_max_minutes'), 0)} 分钟；"
+            f"净敞口带: {_report_number(hedge_meta.get('net_exposure_band'), 2)}",
             f"- 联合止盈平仓: {'已启用' if combo_close_enabled else '未启用'}",
             f"- 临时配置回测: {'是（草稿配置，未创建机器人）' if hedge_meta.get('temporary') else '否'}",
             f"- 对冲组: {hedge_meta.get('group_name') or hedge_meta.get('group_id') or '-'}",
@@ -2936,19 +3026,22 @@ def _build_backtest_report_text(job) -> str:
                     if switch_pair
                     else ("换币关闭，保持原币" if event.get("switch_enabled") is False else "未换币")
                 )
+                subtype = str(event.get("subtype") or "")
                 if event.get("level") == "pair":
+                    label = "裸腿超时" if subtype == "naked_timeout" else "单对止盈"
                     lines.append(
                         f"  · #{_report_number(event.get('index'), 0)} "
                         f"{_report_timestamp_ms(event.get('timestamp'))} "
-                        f"单对 {event.get('pair') or '-'} | "
+                        f"{label} {event.get('pair') or '-'} | "
                         f"本轮利润 {_report_number(event.get('round_profit'), 2)} USDT | "
                         f"{switch_note}"
                     )
                     continue
+                pf_label = "组合止损" if subtype == "stop_loss" else "组合止盈"
                 lines.append(
                     f"  · #{_report_number(event.get('index'), 0)} "
                     f"{_report_timestamp_ms(event.get('timestamp'))} "
-                    f"本轮利润 {_report_number(event.get('round_profit'), 2)} USDT | "
+                    f"{pf_label} | 本轮利润 {_report_number(event.get('round_profit'), 2)} USDT | "
                     f"多腿 {'空仓' if long_state.get('flat') else '持仓'} "
                     f"({long_state.get('current_pair') or '-'}) | "
                     f"空腿 {'空仓' if short_state.get('flat') else '持仓'} "

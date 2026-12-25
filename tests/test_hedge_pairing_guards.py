@@ -1,0 +1,373 @@
+"""强制配对/裸腿/净敞口/组合止损/报告口径 测试。"""
+import ast
+from pathlib import Path
+
+import numpy as np
+import pytest
+
+from app.core.config_manager import ConfigManager
+from app.core.defaults import GRID_DEFAULTS
+from app.services import bot_hedge
+from app.services.hedge_risk_service import HedgeRiskService
+
+ROOT = Path(__file__).resolve().parent.parent
+
+
+@pytest.fixture
+def kv_store(monkeypatch):
+    store = {}
+
+    def fake_get(cls, key, default=None):
+        return store.get(key, default)
+
+    def fake_set(cls, key, value):
+        store[key] = value
+
+    monkeypatch.setattr(ConfigManager, "get_bot_kv", classmethod(fake_get))
+    monkeypatch.setattr(ConfigManager, "set_bot_kv", classmethod(fake_set))
+    return store
+
+
+def _legs(pair="A/USDT:USDT", **grid_overrides):
+    grid = {
+        "hedge_mode": True,
+        "hedge_group": "g1",
+        "hedge_pair_tp_enabled": True,
+        "hedge_pair_tp_mode": "amount",
+        "hedge_pair_tp_amount": 5.0,
+        "hedge_pair_tp_switch": False,
+        "hedge_portfolio_tp_enabled": False,
+        "hedge_portfolio_sl_enabled": False,
+        "hedge_naked_leg_max_minutes": 0,
+        "hedge_net_exposure_band": 0.0,
+    }
+    grid.update(grid_overrides)
+    return {
+        "long": {
+            "id": 1, "capital": 500.0, "maxOpenTrades": 1, "pair": [pair],
+            "gridConfig": {"grid": {**grid, "hedge_side": "long"}},
+        },
+        "short": {
+            "id": 2, "capital": 500.0, "maxOpenTrades": 1, "pair": [pair],
+            "gridConfig": {"grid": {**grid, "hedge_side": "short"}},
+        },
+    }
+
+
+def _patch_base(monkeypatch, state):
+    calls = {"force_pair": [], "force_all": [], "switch": []}
+
+    def fake_accounting(cls, _legs, cache_seconds=None):
+        return dict(state["realized"]), dict(state["floating"]), set(state["open"])
+
+    def fake_force_pair(cls, bot_id, pair, reason):
+        calls["force_pair"].append((bot_id, pair, reason))
+        state["realized"][pair] = state["realized"].get(pair, 0.0) + state["floating"].get(pair, 0.0)
+        state["floating"][pair] = 0.0
+        state["open"].discard(pair)
+        return []
+
+    def fake_force_all(cls, bot_id, reason):
+        calls["force_all"].append((bot_id, reason))
+        state["open"] = set()
+        state["floating"] = {p: 0.0 for p in state["floating"]}
+        return []
+
+    monkeypatch.setattr(HedgeRiskService, "_group_accounting", classmethod(fake_accounting))
+    monkeypatch.setattr(HedgeRiskService, "_force_exit_pair", classmethod(fake_force_pair))
+    monkeypatch.setattr(HedgeRiskService, "_force_exit_all", classmethod(fake_force_all))
+    monkeypatch.setattr(
+        HedgeRiskService, "_wait_pair_closed", classmethod(lambda cls, bot_id, pair, **kw: True)
+    )
+    monkeypatch.setattr(
+        HedgeRiskService, "_wait_bot_closed", classmethod(lambda cls, bot_id, **kw: True)
+    )
+    monkeypatch.setattr(
+        HedgeRiskService, "_trigger_switch", classmethod(lambda cls, group, legs, pair: calls["switch"].append(pair))
+    )
+    monkeypatch.setattr(HedgeRiskService, "_set_switch_pending", classmethod(lambda cls, g, pair=None: None))
+    monkeypatch.setattr(HedgeRiskService, "_clear_switch_pending", classmethod(lambda cls, g, r, pair=None: None))
+    return calls
+
+
+def test_pair_tp_requires_both_legs_open(kv_store, monkeypatch):
+    pair = "A/USDT:USDT"
+    legs = _legs(pair)
+    state = {"realized": {pair: 0.0}, "floating": {pair: 8.0}, "open": {pair}}
+    calls = _patch_base(monkeypatch, state)
+    # 只有多腿在仓（空腿未开）
+    monkeypatch.setattr(
+        HedgeRiskService, "_group_leg_state",
+        classmethod(lambda cls, _legs: ({pair}, set(), {})),
+    )
+    HedgeRiskService.check_group("g1", legs)
+    assert calls["force_pair"] == []  # 单腿不触发 pair TP
+
+    # 双腿都在仓 → 触发
+    monkeypatch.setattr(
+        HedgeRiskService, "_group_leg_state",
+        classmethod(lambda cls, _legs: ({pair}, {pair}, {})),
+    )
+    HedgeRiskService.check_group("g1", legs)
+    assert calls["force_pair"] == [
+        (1, pair, "hedge_pair_tp_g1"),
+        (2, pair, "hedge_pair_tp_g1"),
+    ]
+
+
+def test_naked_leg_timeout_closes_single_leg(kv_store, monkeypatch):
+    pair = "B/USDT:USDT"
+    legs = _legs(pair, hedge_naked_leg_max_minutes=1, hedge_pair_tp_enabled=False)
+    state = {"realized": {pair: 0.0}, "floating": {pair: 0.0}, "open": {pair}}
+    calls = _patch_base(monkeypatch, state)
+    monkeypatch.setattr(
+        HedgeRiskService, "_group_leg_state",
+        classmethod(lambda cls, _legs: ({pair}, set(), {})),
+    )
+    # 裸腿已超过 1 分钟
+    kv_store[f"hedge_pair_naked_g1_{pair}"] = {"side": "long", "since": 1.0}
+    HedgeRiskService.check_group("g1", legs)
+    assert calls["force_pair"] == [(1, pair, "hedge_naked_timeout_g1")]
+    assert kv_store[f"hedge_pair_naked_g1_{pair}"] is None
+
+
+def test_portfolio_stop_loss_triggers_force_exit_all(kv_store, monkeypatch):
+    pair = "C/USDT:USDT"
+    legs = _legs(
+        pair,
+        hedge_pair_tp_enabled=False,
+        hedge_portfolio_sl_enabled=True,
+        hedge_portfolio_sl_mode="amount",
+        hedge_portfolio_sl_amount=50.0,
+    )
+    state = {"realized": {pair: 0.0}, "floating": {pair: -60.0}, "open": {pair}}
+    calls = _patch_base(monkeypatch, state)
+    monkeypatch.setattr(
+        HedgeRiskService, "_group_leg_state",
+        classmethod(lambda cls, _legs: ({pair}, {pair}, {})),
+    )
+    HedgeRiskService.check_group("g1", legs)
+    assert calls["force_all"] == [(1, "hedge_portfolio_sl_g1"), (2, "hedge_portfolio_sl_g1")]
+
+
+def test_group_leg_state_exposure_ratio(monkeypatch):
+    class _Pos:
+        pass
+
+    def fake_snapshot(cls, bot_id, cache_seconds=None):
+        if int(bot_id) == 1:
+            return {
+                "long_status": {"trades": [{"pair": "A/USDT:USDT", "stake_amount": 100.0}]},
+                "short_status": {"trades": []},
+                "long_trades": {"trades": []}, "short_trades": {"trades": []},
+            }
+        return {
+            "long_status": {"trades": []},
+            "short_status": {"trades": [{"pair": "A/USDT:USDT", "stake_amount": 40.0}]},
+            "long_trades": {"trades": []}, "short_trades": {"trades": []},
+        }
+
+    monkeypatch.setattr(
+        "app.services.position_service.PositionService.get_snapshot",
+        classmethod(fake_snapshot),
+    )
+    long_pairs, short_pairs, exposure = HedgeRiskService._group_leg_state(_legs())
+    assert long_pairs == {"A/USDT:USDT"}
+    assert short_pairs == {"A/USDT:USDT"}
+    info = exposure["A/USDT:USDT"]
+    assert info["long"] == 100.0 and info["short"] == 40.0
+    assert info["ratio"] == pytest.approx(0.6)
+    assert info["dominant"] == "long"
+
+
+def _load_ast_fn(path: Path, name: str, ns=None):
+    tree = ast.parse(path.read_text(encoding="utf-8"))
+    nodes = [
+        n for n in tree.body
+        if isinstance(n, ast.FunctionDef) and n.name == name
+    ]
+    assert nodes, name
+    env = {"np": np}
+    if ns:
+        env.update(ns)
+    exec(compile(ast.Module(body=nodes, type_ignores=[]), str(path), "exec"), env)  # noqa: S102
+    return env[name]
+
+
+def test_pure_hedge_exposure_blocks_add():
+    fn = _load_ast_fn(ROOT / "strategies" / "GridBotBase.py", "pure_hedge_exposure_blocks_add")
+    info = {"ratio": 1.0, "dominant": "long"}
+    assert fn(0.5, "long", info) is True
+    assert fn(0.5, "short", info) is False
+    assert fn(0.0, "long", info) is False
+    assert fn(0.5, "long", {"ratio": 0.2, "dominant": "long"}) is False
+
+
+def test_pure_hedge_portfolio_sl_and_union_cap():
+    sl = _load_ast_fn(ROOT / "strategies" / "HedgeGridBacktest.py", "pure_hedge_portfolio_sl_hit")
+    assert sl("amount", 50.0, -49.9, 1000.0) is False
+    assert sl("amount", 50.0, -50.0, 1000.0) is True
+    assert sl("ratio", 8.0, -79.9, 1000.0) is False
+    assert sl("ratio", 8.0, -80.0, 1000.0) is True
+    assert sl("ratio", 8.0, -100.0, 0.0) is False
+
+    cap = _load_ast_fn(ROOT / "strategies" / "HedgeGridBacktest.py", "pure_hedge_union_cap_blocked")
+    assert cap({"A", "B"}, "C", 2) is True
+    assert cap({"A", "B"}, "A", 2) is False  # 已在仓允许加仓
+    assert cap({"A"}, "C", 2) is False
+
+
+def test_hedge_guard_and_pairing_defaults():
+    assert GRID_DEFAULTS["hedge_leg_max_float_loss_ratio"] == 15.0
+    assert GRID_DEFAULTS["hedge_leg_max_margin_ratio"] == 60.0
+    assert GRID_DEFAULTS["hedge_adverse_max_hold_hours"] == 48.0
+    assert GRID_DEFAULTS["hedge_naked_leg_max_minutes"] == 120
+    assert GRID_DEFAULTS["hedge_net_exposure_band"] == 0.5
+    assert GRID_DEFAULTS["hedge_portfolio_sl_enabled"] is True
+    assert GRID_DEFAULTS["hedge_portfolio_sl_ratio"] == 8.0
+
+
+def test_temp_hedge_meta_and_joint_config_include_guards(monkeypatch, tmp_path):
+    from app.api import backtest as bt
+
+    grid = {
+        "hedge_mode": True, "hedge_group": "g1", "dynamic_whitelist": True,
+        "hedge_pair_tp_enabled": True, "hedge_pair_tp_mode": "ratio",
+        "hedge_pair_tp_ratio": 3.0, "hedge_pair_tp_switch": True,
+        "hedge_portfolio_tp_enabled": False, "hedge_portfolio_tp_switch": False,
+        "hedge_portfolio_sl_enabled": True, "hedge_portfolio_sl_mode": "ratio",
+        "hedge_portfolio_sl_ratio": 8.0, "hedge_portfolio_sl_amount": 80.0,
+        "hedge_naked_leg_max_minutes": 120, "hedge_net_exposure_band": 0.5,
+    }
+    first_leg = {
+        "pairs": ["A/USDT:USDT"], "max_pairs": 2, "scanner_enabled": True,
+        "bot": {"id": 1, "strategyType": "grid", "tradingMode": "futures",
+                "gridConfig": {"grid": grid}},
+    }
+    meta = bt._temp_hedge_combo_meta(first_leg)
+    assert meta["portfolio_sl_enabled"] is True
+    assert meta["portfolio_sl_mode"] == "ratio"
+    assert meta["portfolio_sl_ratio"] == 8.0
+    assert meta["naked_leg_max_minutes"] == 120.0
+    assert meta["net_exposure_band"] == 0.5
+
+    cfg = {"max_open_trades": 2, "dry_run_wallet": 500.0,
+           "custom_params": {"config": {"grid": dict(grid)}}}
+    written = {}
+    monkeypatch.setattr(
+        bt.ConfigService, "read_json", staticmethod(lambda p: cfg),
+    )
+    monkeypatch.setattr(
+        bt.ConfigService, "write_json",
+        staticmethod(lambda p, d: written.update(data=d)),
+    )
+    bt._prepare_hedge_joint_config(
+        tmp_path / "long.json", tmp_path / "short.json",
+        {"max_pairs": 2, "combo_close_enabled": True, "switch_enabled": True,
+         "mode_label": "joint_switch"},
+        tmp_path / "report.json",
+    )
+    combo = written["data"]["custom_params"]["hedge_combo"]
+    assert combo["portfolio_sl_enabled"] is True
+    assert combo["portfolio_sl_ratio"] == 8.0
+    assert combo["naked_leg_max_minutes"] == 120.0
+    assert combo["net_exposure_band"] == 0.5
+
+
+def test_report_hedge_optimal_score_and_portfolio_switch_semantics():
+    from app.services.backtest_report import (
+        _build_strategy_config_summary,
+        _cfg_grid_rows,
+        _format_strategy_config_lines,
+    )
+
+    configured_grid = {
+        "hedge_mode": True,
+        "scanner_optimal_min_score": 55,
+        "hedge_optimal_min_score": 65,
+        "scanner_accumulate": True,
+        "hedge_pair_tp_enabled": True,
+        "hedge_pair_tp_mode": "ratio",
+        "hedge_pair_tp_ratio": 3.0,
+        "hedge_pair_tp_switch": True,
+        "hedge_portfolio_tp_enabled": False,
+        "hedge_portfolio_tp_switch": False,
+        "hedge_portfolio_sl_enabled": True,
+        "hedge_portfolio_sl_mode": "ratio",
+        "hedge_portfolio_sl_ratio": 8.0,
+        "hedge_naked_leg_max_minutes": 120,
+        "hedge_net_exposure_band": 0.5,
+        "hedge_leg_max_float_loss_ratio": 15.0,
+        "hedge_leg_max_margin_ratio": 60.0,
+        "hedge_adverse_max_hold_hours": 48.0,
+    }
+    rows = {r["label"]: r for r in _cfg_grid_rows(configured_grid, configured_grid)}
+    assert rows["最优入选分"]["configured"] == "65"  # 对冲用 hedge_optimal_min_score 而非 55
+    assert rows["单币对冲止盈"]["configured"] == "启用（3%）"
+    assert rows["对冲组合止损"]["configured"] == "启用（8%）"
+    assert rows["裸腿超时(分钟)"]["configured"] == "120min"
+
+    bot = {
+        "capital": 1000, "leverage": 10, "maxOpenTrades": 5,
+        "tradingMode": "futures", "marginMode": "cross",
+        "pair": [{"name": "A/USDT:USDT"}],
+        "gridConfig": {"grid": configured_grid},
+    }
+    effective_config = {
+        "trading_mode": "futures", "margin_mode": "cross",
+        "dry_run_wallet": 1000, "leverage": 10, "stake_amount": 5,
+        "max_open_trades": 10, "position_stacking": True,
+        "strategy": "HedgeGridBacktest",
+        "exchange": {"pair_whitelist": ["A/USDT:USDT"]},
+        "custom_params": {
+            "hedge_combo": {
+                "target_profit": 0.0,
+                "combo_close_enabled": True,
+                "switch_enabled": True,  # 仅因 pair switch 为 True
+                "portfolio_tp_enabled": False,
+                "portfolio_tp_switch": False,
+                "pair_tp_enabled": True,
+                "pair_tp_mode": "ratio",
+                "pair_tp_ratio": 3.0,
+                "pair_tp_switch": True,
+                "portfolio_sl_enabled": True,
+                "portfolio_sl_mode": "ratio",
+                "portfolio_sl_ratio": 8.0,
+                "naked_leg_max_minutes": 120,
+                "net_exposure_band": 0.5,
+                "max_pairs": 5,
+            },
+            "hedge_legs": [
+                {"side": "long", "custom_params": {"config": {"grid": configured_grid}},
+                 "config": {"max_open_trades": 5}},
+                {"side": "short", "custom_params": {"config": {"grid": configured_grid}},
+                 "config": {"max_open_trades": 5}},
+            ],
+        },
+    }
+    hedge_meta = {
+        "target_profit": 0.0, "combo_close_enabled": True, "switch_enabled": True,
+        "max_pairs": 5,
+        "pair_tp_enabled": True, "pair_tp_mode": "ratio", "pair_tp_ratio": 3.0,
+        "pair_tp_switch": True,
+        "portfolio_tp_enabled": False, "portfolio_tp_switch": False,
+        "portfolio_sl_enabled": True, "portfolio_sl_mode": "ratio",
+        "portfolio_sl_ratio": 8.0,
+        "naked_leg_max_minutes": 120, "net_exposure_band": 0.5,
+    }
+    summary = _build_strategy_config_summary(
+        mode="hedge", strategy="HedgeGridBacktest",
+        legs=[
+            {"side": "long", "label": "多", "bot": bot, "configured_grid": configured_grid},
+            {"side": "short", "label": "空", "bot": bot, "configured_grid": configured_grid},
+        ],
+        effective_config=effective_config, hedge=hedge_meta,
+    )
+    global_rows = {r["label"]: r for r in summary["groups"][0]["rows"]}
+    # 顶层「对冲组合止盈换币」只反映组合止盈开关，不应被单币换币置真
+    assert global_rows["对冲组合止盈换币"]["effective"] == "未启用"
+    assert global_rows["单币止盈换币"]["effective"] == "启用"
+    assert global_rows["对冲组合止损"]["effective"] == "开启（8%）"
+    text = "\n".join(_format_strategy_config_lines(summary))
+    assert "对冲组合止盈换币: 未启用" in text
+    assert "对冲组合止损: 开启（8%）" in text

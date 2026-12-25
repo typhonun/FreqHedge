@@ -1347,6 +1347,14 @@ def _prepare_hedge_joint_config(
     portfolio_tp_switch = _both_flag(
         "hedge_portfolio_tp_switch", legacy="hedge_joint_switch"
     )
+    portfolio_sl_enabled = _both_flag("hedge_portfolio_sl_enabled")
+    portfolio_sl_mode = str(
+        _first_value("hedge_portfolio_sl_mode", "ratio") or "ratio"
+    ).lower()
+    portfolio_sl_ratio = _num("hedge_portfolio_sl_ratio")
+    portfolio_sl_amount = _num("hedge_portfolio_sl_amount")
+    naked_leg_max_minutes = _num("hedge_naked_leg_max_minutes")
+    net_exposure_band = _num("hedge_net_exposure_band")
     # 旧外部 combo 目标作为组合止盈金额兜底（单对向后兼容）
     if not portfolio_tp_enabled and target_profit > 0:
         portfolio_tp_enabled = True
@@ -1378,6 +1386,12 @@ def _prepare_hedge_joint_config(
         "portfolio_tp_ratio": portfolio_tp_ratio,
         "portfolio_tp_amount": portfolio_tp_amount,
         "portfolio_tp_switch": portfolio_tp_switch,
+        "portfolio_sl_enabled": portfolio_sl_enabled,
+        "portfolio_sl_mode": portfolio_sl_mode,
+        "portfolio_sl_ratio": portfolio_sl_ratio,
+        "portfolio_sl_amount": portfolio_sl_amount,
+        "naked_leg_max_minutes": naked_leg_max_minutes,
+        "net_exposure_band": net_exposure_band,
     }
     try:
         config["max_open_trades"] = int(config.get("max_open_trades") or 1) + int(
@@ -1486,6 +1500,12 @@ def _load_hedge_combo_report(report_path) -> dict | None:
         "portfolio_tp_ratio": _safe_float(data.get("portfolio_tp_ratio"), 0.0),
         "portfolio_tp_amount": _safe_float(data.get("portfolio_tp_amount"), 0.0),
         "portfolio_tp_switch": bool(data.get("portfolio_tp_switch", False)),
+        "portfolio_sl_enabled": bool(data.get("portfolio_sl_enabled", False)),
+        "portfolio_sl_mode": data.get("portfolio_sl_mode"),
+        "portfolio_sl_ratio": _safe_float(data.get("portfolio_sl_ratio"), 0.0),
+        "portfolio_sl_amount": _safe_float(data.get("portfolio_sl_amount"), 0.0),
+        "naked_leg_max_minutes": _safe_float(data.get("naked_leg_max_minutes"), 0.0),
+        "net_exposure_band": _safe_float(data.get("net_exposure_band"), 0.0),
         "switch_enabled": switch_enabled,
         "combo_close_enabled": combo_close_enabled,
         "events": events,
@@ -1560,6 +1580,12 @@ def _finish_hedge_joint_result(
         "portfolio_tp_ratio": hedge.get("portfolio_tp_ratio", 0.0),
         "portfolio_tp_amount": hedge.get("portfolio_tp_amount", 0.0),
         "portfolio_tp_switch": hedge.get("portfolio_tp_switch", False),
+        "portfolio_sl_enabled": hedge.get("portfolio_sl_enabled", False),
+        "portfolio_sl_mode": hedge.get("portfolio_sl_mode"),
+        "portfolio_sl_ratio": hedge.get("portfolio_sl_ratio", 0.0),
+        "portfolio_sl_amount": hedge.get("portfolio_sl_amount", 0.0),
+        "naked_leg_max_minutes": hedge.get("naked_leg_max_minutes", 0.0),
+        "net_exposure_band": hedge.get("net_exposure_band", 0.0),
         "target_profit": hedge.get("target_profit") if combo_close_enabled else 0.0,
         "shared_wallet": True,
         "temporary": bool(hedge.get("temporary")),
@@ -1994,12 +2020,22 @@ def _temp_hedge_combo_meta(first_leg: dict) -> dict:
         portfolio_tp_switch = bool(
             grid.get("hedge_portfolio_tp_switch", grid.get("hedge_joint_switch", False))
         )
+        portfolio_sl_enabled = bool(grid.get("hedge_portfolio_sl_enabled"))
+        portfolio_sl_mode = str(grid.get("hedge_portfolio_sl_mode") or "ratio").lower()
+        portfolio_sl_ratio = float(grid.get("hedge_portfolio_sl_ratio") or 0.0)
+        portfolio_sl_amount = float(grid.get("hedge_portfolio_sl_amount") or 0.0)
+        naked_leg_max_minutes = float(grid.get("hedge_naked_leg_max_minutes") or 0.0)
+        net_exposure_band = float(grid.get("hedge_net_exposure_band") or 0.0)
     except (TypeError, ValueError):
         pair_tp_enabled = portfolio_tp_enabled = False
         pair_tp_mode = portfolio_tp_mode = "amount"
         pair_tp_ratio = pair_tp_amount = 0.0
         portfolio_tp_ratio = portfolio_tp_amount = 0.0
         pair_tp_switch = portfolio_tp_switch = False
+        portfolio_sl_enabled = False
+        portfolio_sl_mode = "ratio"
+        portfolio_sl_ratio = portfolio_sl_amount = 0.0
+        naked_leg_max_minutes = net_exposure_band = 0.0
     pair_close_enabled = bool(
         pair_tp_enabled
         and (
@@ -2051,6 +2087,12 @@ def _temp_hedge_combo_meta(first_leg: dict) -> dict:
         "portfolio_tp_ratio": portfolio_tp_ratio,
         "portfolio_tp_amount": portfolio_tp_amount,
         "portfolio_tp_switch": portfolio_tp_switch,
+        "portfolio_sl_enabled": portfolio_sl_enabled,
+        "portfolio_sl_mode": portfolio_sl_mode,
+        "portfolio_sl_ratio": portfolio_sl_ratio,
+        "portfolio_sl_amount": portfolio_sl_amount,
+        "naked_leg_max_minutes": naked_leg_max_minutes,
+        "net_exposure_band": net_exposure_band,
         "shared_wallet": True,
         "temporary": True,
     }
