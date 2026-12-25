@@ -416,9 +416,10 @@ export function useBotSaveFlow(deps) {
       return false
     }
     if (isHedgeMode.value) {
-      if (botBaseInfo.value.pair.length !== 1) {
-        ElMessage.warning('对冲模式仅支持 1 个交易对，请从对冲扫描结果中选择')
-        return false
+      // 对冲支持多对：目标交易对数 = 最大对冲对数；选中数量超过时自动提升
+      const maxPairs = Math.max(1, Number(botBaseInfo.value.maxOpenTrades) || 1)
+      if (botBaseInfo.value.pair.length > maxPairs) {
+        botBaseInfo.value.maxOpenTrades = botBaseInfo.value.pair.length
       }
       if (botBaseInfo.value.tradingMode !== 'futures') {
         ElMessage.warning('对冲模式仅支持合约交易（含做空）')
