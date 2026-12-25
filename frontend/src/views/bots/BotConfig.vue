@@ -72,14 +72,14 @@
           <component
             :is="strategyDef.panel"
             :config="strategyConfig"
-            :capital="isHedgeMode ? (botBaseInfo.capital / 2) : (isScannerMode ? (botBaseInfo.capital / Math.max(1, botBaseInfo.maxOpenTrades)) : botBaseInfo.capital)"
+            :capital="isHedgeMode ? (botBaseInfo.capital / 2 / Math.max(1, botBaseInfo.maxOpenTrades || 1)) : (isScannerMode ? (botBaseInfo.capital / Math.max(1, botBaseInfo.maxOpenTrades)) : botBaseInfo.capital)"
             :pair="botBaseInfo.pair?.[0]?.name || botBaseInfo.pair?.[0] || ''"
             :direction="isHedgeMode ? (strategyConfig.grid?.hedge_side === 'short' ? 'short' : 'long') : botBaseInfo.direction"
             :bot-id="botId"
             :leverage="botBaseInfo.leverage"
             :is-scanner="isScannerLikeMode"
             :hedge-mode="isHedgeMode"
-            :max-open-trades="isHedgeMode ? 1 : (botBaseInfo.maxOpenTrades || 1)"
+            :max-open-trades="botBaseInfo.maxOpenTrades || 1"
             @save="handleSaveStrategy"
             @timeframe-change="onTimeframeChange"
             @min-capital-change="onMinCapitalChange"
@@ -314,11 +314,11 @@ const gridPerGridText = computed(() => {
   const gridCount = Math.max(1, Number(grid.grid_count || 20))
   const capital = Number(botBaseInfo.value.capital || 0)
 
-  // ★ 核心修改：如果是多因子模式，总资金要按最大持仓数（币种数）均摊；
-  //   对冲模式拆分为多/空两个机器人，每个机器人只分到一半资金
+  // ★ 核心修改：多因子模式按最大持仓数均摊；
+  //   对冲模式拆分为多/空两个机器人（各分一半资金），再按交易对上限 N 均摊
   let capitalPerPair = capital
   if (isHedgeMode.value) {
-    capitalPerPair = capital / 2
+    capitalPerPair = capital / 2 / Math.max(1, Number(botBaseInfo.value.maxOpenTrades || 1))
   } else if (pairSelectMode.value === 'scanner') {
     capitalPerPair = capital / Math.max(1, Number(botBaseInfo.value.maxOpenTrades || 1))
   }
@@ -360,7 +360,8 @@ const minGridCapital = computed(() => {
     return singlePairMin * maxTrades
   }
   if (isHedgeMode.value) {
-    return singlePairMin * 2
+    const maxTrades = Math.max(1, Number(botBaseInfo.value.maxOpenTrades || 1))
+    return singlePairMin * 2 * maxTrades
   }
 
   return singlePairMin
@@ -945,7 +946,7 @@ watch(pairSelectMode, (mode, oldMode) => {
     botBaseInfo.value.pair = cachedHedgePairs.value.length > 0
       ? JSON.parse(JSON.stringify(cachedHedgePairs.value))
       : []
-    botBaseInfo.value.maxOpenTrades = 1
+    botBaseInfo.value.maxOpenTrades = Math.max(1, Number(botBaseInfo.value.maxOpenTrades) || 1)
     botBaseInfo.value.direction = 'both'
     if (botBaseInfo.value.tradingMode === 'spot') {
       botBaseInfo.value.tradingMode = 'futures'

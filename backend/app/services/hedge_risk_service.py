@@ -198,7 +198,28 @@ class HedgeRiskService:
         }
 
     @classmethod
+    def _group_pair_count(cls, legs: dict) -> int:
+        """对冲组交易对上限 N（= 每腿 maxOpenTrades，至少 1）。"""
+        for side in ("long", "short"):
+            bot = legs.get(side) or {}
+            try:
+                n = int(bot.get("maxOpenTrades") or 0)
+            except (TypeError, ValueError):
+                n = 0
+            if n > 0:
+                return n
+            grid = cls._leg_grid(bot)
+            try:
+                n = int(grid.get("hedge_max_pairs") or 0)
+            except (TypeError, ValueError):
+                n = 0
+            if n > 0:
+                return n
+        return 1
+
+    @classmethod
     def _pair_budget(cls, legs: dict) -> float:
+        """单个交易对分配资金 = 组合总资金 / 交易对上限 N（两腿合并口径）。"""
         total = 0.0
         for side in ("long", "short"):
             bot = legs.get(side) or {}
@@ -206,7 +227,7 @@ class HedgeRiskService:
                 total += float(bot.get("capital", 0) or 0)
             except (TypeError, ValueError):
                 pass
-        return total
+        return total / max(1, cls._group_pair_count(legs))
 
     @classmethod
     def _threshold_hit(cls, cfg: dict, round_profit: float, budget: float) -> bool:
@@ -512,18 +533,18 @@ class HedgeRiskService:
                 pass
 
     @classmethod
-    def _set_switch_pending(cls, group: str):
+    def _set_switch_pending(cls, group: str, pair: str | None = None):
         try:
             from app.services.risk_service import RiskService
-            RiskService._set_hedge_switch_pending(group)
+            RiskService._set_hedge_switch_pending(group, pair=pair)
         except Exception:
-            logger.warning(f"[HedgeRisk] 写换币挂起标记失败 group={group}")
+            logger.warning(f"[HedgeRisk] 写换币挂起标记失败 group={group} pair={pair}")
 
     @classmethod
-    def _clear_switch_pending(cls, group: str, reason: str):
+    def _clear_switch_pending(cls, group: str, reason: str, pair: str | None = None):
         try:
             from app.services.risk_service import RiskService
-            RiskService._clear_hedge_switch_pending(group, reason)
+            RiskService._clear_hedge_switch_pending(group, reason, pair=pair)
         except Exception:
             pass
 
@@ -622,7 +643,7 @@ class HedgeRiskService:
             state["last_trigger_at"] = time.time()
             cls._save_round(round_key, state)
             if switch:
-                cls._set_switch_pending(group)
+                cls._set_switch_pending(group, pair=pair)
 
             reason = f"hedge_pair_tp_{group}"
             failed = []
@@ -648,7 +669,9 @@ class HedgeRiskService:
                 if closed:
                     cls._trigger_switch(group, legs, pair)
                 else:
-                    cls._clear_switch_pending(group, "pair_positions_not_closed")
+                    cls._clear_switch_pending(
+                        group, "pair_positions_not_closed", pair=pair
+                    )
 
             # 重置该对基线（用平仓后的累计已实现；平仓后下一轮 flat 兜底会再次校准）
             realized, _, _ = cls._group_accounting(legs, cache_seconds=1)

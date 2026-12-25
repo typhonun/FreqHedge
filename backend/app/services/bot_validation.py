@@ -170,10 +170,16 @@ def _clear_manual_grid_kv(bot_id: int, data: dict, previous_bot: dict | None = N
         for key in (
             f"hedge_pending_switch_{group}",
             f"hedge_group_lock_{group}",
+            f"hedge_group_whitelist_{group}",
+            f"hedge_group_scan_lock_{group}",
             f"hedge_portfolio_round_{group}",
         ):
             ConfigManager.set_bot_kv(key, None)
             cleared.append(key)
+        cleared.append(
+            f"hedge_pending_switch_{group}_*("
+            f"{ConfigManager.delete_bot_kv_like(f'hedge_pending_switch_{group}_%')})"
+        )
         cleared.append(
             f"hedge_pair_round_{group}_*("
             f"{ConfigManager.delete_bot_kv_like(f'hedge_pair_round_{group}_%')})"

@@ -564,31 +564,43 @@ class RiskService:
             }
         return switches
 
+    @staticmethod
+    def _hedge_pending_key(hedge_group: str, pair: str | None = None) -> str:
+        if pair:
+            return f"hedge_pending_switch_{hedge_group}_{pair}"
+        return f"hedge_pending_switch_{hedge_group}"
+
     @classmethod
-    def _set_hedge_switch_pending(cls, hedge_group: str):
+    def _set_hedge_switch_pending(cls, hedge_group: str, pair: str | None = None):
         try:
             from app.core.config_manager import ConfigManager
             ConfigManager.set_bot_kv(
-                f"hedge_pending_switch_{hedge_group}",
-                {"pending": True, "source": "combo_tp", "set_at": time.time(), "expire_at": time.time() + 3600},
+                cls._hedge_pending_key(hedge_group, pair),
+                {"pending": True, "source": "hedge_tp", "set_at": time.time(), "expire_at": time.time() + 3600},
             )
         except Exception as e:
-            logger.error(f"[Combo] 写入对冲换币挂起标记失败 group={hedge_group}: {e}")
+            logger.error(f"[HedgeRisk] 写入对冲换币挂起标记失败 group={hedge_group} pair={pair}: {e}")
 
     @classmethod
-    def _clear_hedge_switch_pending(cls, hedge_group: str, reason: str = ""):
-        """显式释放挂起锁：combo 换币失败时不能把两侧冻结到 expire_at。"""
+    def _clear_hedge_switch_pending(cls, hedge_group: str, reason: str = "", pair: str | None = None):
+        """显式释放挂起锁：换币失败时不能把两侧冻结到 expire_at。"""
         if not hedge_group:
             return
         try:
             from app.core.config_manager import ConfigManager
-            ConfigManager.set_bot_kv(
-                f"hedge_pending_switch_{hedge_group}",
-                {"pending": False, "cleared_at": time.time(), "reason": reason},
+            keys = [cls._hedge_pending_key(hedge_group)]
+            if pair:
+                keys.append(cls._hedge_pending_key(hedge_group, pair))
+            for key in keys:
+                ConfigManager.set_bot_kv(
+                    key,
+                    {"pending": False, "cleared_at": time.time(), "reason": reason},
+                )
+            logger.warning(
+                f"[HedgeRisk] 已释放对冲换币挂起锁 group={hedge_group} pair={pair} reason={reason}"
             )
-            logger.warning(f"[Combo] 已释放对冲换币挂起锁 group={hedge_group} reason={reason}")
         except Exception as e:
-            logger.error(f"[Combo] 释放对冲换币挂起锁失败 group={hedge_group}: {e}")
+            logger.error(f"[HedgeRisk] 释放对冲换币挂起锁失败 group={hedge_group}: {e}")
 
     @classmethod
     def _trigger_hedge_combo_switch(cls, hedge_group: str, switch: dict) -> bool:
@@ -596,41 +608,43 @@ class RiskService:
         from app.api.bots import DynamicWhitelistRequest, dynamic_whitelist_scan
 
         bot_id = switch["bot_id"]
+        closed_pair = switch.get("closed_pair") or ""
+        pair = closed_pair or None
         payload = DynamicWhitelistRequest(
             bot_id=bot_id,
             side=switch["side"],
             direction=switch["side"].upper(),
-            closed_pair=switch["closed_pair"],
+            closed_pair=closed_pair,
         )
         last_error = ""
         for attempt in (1, 2):
             if attempt > 1:
-                cls._set_hedge_switch_pending(hedge_group)
+                cls._set_hedge_switch_pending(hedge_group, pair=pair)
                 time.sleep(1)
             try:
                 result = asyncio.run(dynamic_whitelist_scan(bot_id, payload))
             except Exception as e:
                 last_error = str(e)
                 logger.exception(
-                    f"[Combo] combo_tp 对冲换币异常 group={hedge_group} attempt={attempt}"
+                    f"[HedgeRisk] 对冲换币异常 group={hedge_group} attempt={attempt}"
                 )
                 continue
             if result.get("success"):
                 logger.info(
-                    f"[Combo] combo_tp 对冲换币完成 group={hedge_group} "
+                    f"[HedgeRisk] 对冲换币完成 group={hedge_group} "
                     f"pair={result.get('new_pair')} restarted={result.get('restarted')} attempt={attempt}"
                 )
                 return True
             last_error = str(result.get("error", result.get("message", "unknown error")))
             logger.error(
-                f"[Combo] combo_tp 对冲换币失败 group={hedge_group} bot={bot_id} "
+                f"[HedgeRisk] 对冲换币失败 group={hedge_group} bot={bot_id} "
                 f"attempt={attempt}: {last_error}"
             )
             if result.get("deferred"):
-                # 对侧仍有持仓，保留挂起锁等待联合止盈流程，不在这里释放。
+                # 对侧仍持有待移除对，保留挂起锁等待该对平仓后再换。
                 return False
 
-        cls._clear_hedge_switch_pending(hedge_group, f"switch_failed:{last_error}")
+        cls._clear_hedge_switch_pending(hedge_group, f"switch_failed:{last_error}", pair=pair)
         return False
 
     @classmethod
@@ -638,8 +652,10 @@ class RiskService:
         try:
             cls._trigger_hedge_combo_switch(hedge_group, switch)
         except Exception:
-            logger.exception(f"[Combo] combo_tp 对冲换币异常 group={hedge_group}")
-            cls._clear_hedge_switch_pending(hedge_group, "switch_exception")
+            logger.exception(f"[HedgeRisk] 对冲换币异常 group={hedge_group}")
+            cls._clear_hedge_switch_pending(
+                hedge_group, "switch_exception", pair=(switch.get("closed_pair") or None)
+            )
 
     @classmethod
     def check_combo_profit(cls):

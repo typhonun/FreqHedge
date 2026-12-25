@@ -3779,9 +3779,9 @@ class GridBotBase(DcaTpBotBase):
             if self._is_backtesting() and self._historical_scanner_enabled():
                 if not self._historical_pair_allowed(pair, current_time):
                     return False
-            # ★ 门禁 1：动态白名单扫描/配置生效期间，或对冲联合止盈挂起期间，禁止新开仓
+            # ★ 门禁 1：动态白名单扫描/配置生效期间，或对冲换币挂起期间，禁止新开仓
             if not self._is_backtesting() and self._dynamic_whitelist_enabled() and (
-                    self._is_whitelist_scanning() or self._is_hedge_switch_pending()
+                    self._is_whitelist_scanning() or self._is_hedge_switch_pending(pair)
             ):
                 logger.info(f"{GRID_TAG} [{pair}] 动态白名单扫描/生效中或对冲换币挂起，暂缓新开仓")
                 return False
@@ -4238,7 +4238,7 @@ class GridBotBase(DcaTpBotBase):
                     # 否则会绕过 _trigger_dynamic_whitelist_scan 的门禁锁，
                     # 导致"平了又开"永远不换币。
                     if self._dynamic_whitelist_enabled() and (
-                            self._is_whitelist_scanning() or self._is_hedge_switch_pending()
+                            self._is_whitelist_scanning() or self._is_hedge_switch_pending(trade.pair)
                     ):
                         logger.info(
                             f"{GRID_TAG} [{trade.pair}] 动态白名单扫描/生效中或对冲换币挂起，暂缓网格重启"
@@ -5902,7 +5902,12 @@ class GridBotBase(DcaTpBotBase):
             if per_grid <= 0 or pd.isna(per_grid):
                 wallet = float((self.config or {}).get("dry_run_wallet", 0) or 0)
                 grid_count = max(1, self._cfg_int(g, "grid_count", 20))
-                per_grid = wallet / grid_count
+                try:
+                    max_open = max(1, int((self.config or {}).get("max_open_trades", 1) or 1))
+                except (TypeError, ValueError):
+                    max_open = 1
+                # 对冲多对：每腿钱包按交易对上限 N 均摊，每格 = 腿预算 / (网格数 × N)
+                per_grid = wallet / (grid_count * max_open)
 
         # ★ 修改：传交易所真实杠杆上限，避免 min_margin_needed 被低估
         pair = trade.pair if trade is not None else (

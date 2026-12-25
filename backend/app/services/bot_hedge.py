@@ -17,22 +17,98 @@ def _hedge_group_name(grid_cfg: dict, bot_id: int) -> str:
     return str((grid_cfg or {}).get("hedge_group") or f"bot_{bot_id}")
 
 
-def _clear_hedge_pending(hedge_group: str, reason: str = "") -> None:
-    """显式解除对冲换币挂起锁，避免一次失败把两腿冻结到 expire_at。"""
+def _clear_hedge_pending(hedge_group: str, reason: str = "", pair: str | None = None) -> None:
+    """显式解除对冲换币挂起锁，避免一次失败把两腿冻结到 expire_at。
+
+    pair 非空时同时清理该交易对的 per-pair 挂起锁；pair 为空时清理组级锁。
+    """
+    if not hedge_group:
+        return
+    keys = [f"hedge_pending_switch_{hedge_group}"]
+    if pair:
+        keys.append(f"hedge_pending_switch_{hedge_group}_{pair}")
+    try:
+        import time as _time
+        payload = {
+            "pending": False,
+            "cleared_at": _time.time(),
+            "reason": reason,
+        }
+        for key in keys:
+            ConfigManager.set_bot_kv(key, payload)
+    except Exception as e:
+        print(f"[API] 清除对冲换币挂起标记失败 group={hedge_group}: {e}")
+
+
+def _set_hedge_group_whitelist(hedge_group: str, whitelist: list, source: str = "") -> None:
+    """写入对冲组白名单快照（两腿与后端唯一事实来源）。"""
     if not hedge_group:
         return
     try:
         import time as _time
         ConfigManager.set_bot_kv(
-            f"hedge_pending_switch_{hedge_group}",
+            f"hedge_group_whitelist_{hedge_group}",
             {
-                "pending": False,
-                "cleared_at": _time.time(),
-                "reason": reason,
+                "whitelist": [str(p) for p in (whitelist or []) if p],
+                "updated_at": _time.time(),
+                "source": source,
             },
         )
     except Exception as e:
-        print(f"[API] 清除对冲换币挂起标记失败 group={hedge_group}: {e}")
+        print(f"[API] 写入对冲组白名单快照失败 group={hedge_group}: {e}")
+
+
+def _get_hedge_group_whitelist(hedge_group: str) -> list:
+    if not hedge_group:
+        return []
+    try:
+        snap = ConfigManager.get_bot_kv(f"hedge_group_whitelist_{hedge_group}")
+        if isinstance(snap, dict) and isinstance(snap.get("whitelist"), list):
+            return [str(p) for p in snap["whitelist"] if p]
+    except Exception:
+        pass
+    return []
+
+
+def _clear_removed_pair_runtime(removed_pairs: list, leg_refs: list) -> None:
+    """只清理被移出白名单交易对的 per-pair 运行态 KV，避免波及其他持仓对。
+
+    leg_refs: [(bot_id, side), ...]
+    """
+    if not removed_pairs:
+        return
+    try:
+        for pair in removed_pairs:
+            for bot_id, side in leg_refs or []:
+                for suffix in ("lower", "upper", "state"):
+                    ConfigManager.set_bot_kv(
+                        f"grid_runtime_{suffix}_{pair}_{int(bot_id)}_{side}", None
+                    )
+    except Exception as e:
+        print(f"[API] 清理移除交易对运行态失败: {e}")
+
+
+def _evolve_hedge_whitelist(
+    baseline: list,
+    score_map: dict,
+    open_pairs,
+    *,
+    cap: int,
+    closed_pairs=None,
+) -> tuple[list, list]:
+    """对冲多对白名单演化：与普通模式同口径（持仓钉住、空位轮换、容量=交易对数）。"""
+    from app.services.grid_scanner import evolve_whitelist
+
+    cap = max(1, int(cap or 1))
+    return evolve_whitelist(
+        baseline,
+        score_map or {},
+        set(open_pairs or []),
+        cap=cap,
+        mode="normal",
+        target_count=cap,
+        closed_pairs=set(closed_pairs or []),
+    )
 
 
 def _pair_names_from_bot(bot: dict) -> list[str]:

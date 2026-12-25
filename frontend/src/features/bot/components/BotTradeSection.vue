@@ -82,7 +82,7 @@
                   >
                     <template v-if="isHedgeMode">
                       当前配置建议最低总资金：<b>{{ minGridCapital.toFixed(2) }} USDT</b>
-                      <span class="text-secondary">(多/空两个机器人各分一半，单边约 {{ (minGridCapital / 2).toFixed(2) }} U)</span>
+                      <span class="text-secondary">(多/空两个机器人各分一半，共 {{ botBaseInfo.maxOpenTrades }} 对，单对单边约 {{ (minGridCapital / 2 / Math.max(1, botBaseInfo.maxOpenTrades)).toFixed(2) }} U)</span>
                     </template>
                     <template v-else-if="pairSelectMode === 'scanner'">
                       当前配置建议最低总资金：<b>{{ minGridCapital.toFixed(2) }} USDT</b>
@@ -104,7 +104,7 @@
                     <span class="inline-field__label">每格金额 (USDT)</span>
                     <el-input :model-value="gridPerGridText" readonly style="width: 100%" />
                     <span class="inline-field__hint" v-if="isScannerLikeMode">
-                      <template v-if="isHedgeMode">(当前按多/空两个机器人均摊)</template>
+                      <template v-if="isHedgeMode">(当前按多/空两个机器人 × {{ botBaseInfo.maxOpenTrades }} 个交易对均摊)</template>
                       <template v-else>(当前按 {{ botBaseInfo.maxOpenTrades }} 个交易对均摊)</template>
                     </span>
                   </template>
@@ -152,9 +152,9 @@
                   <el-input-number
                       v-model="botBaseInfo.maxOpenTrades"
                       :min="1"
-                      :max="pairSelectMode === 'scanner' ? undefined : 1"
+                      :max="(pairSelectMode === 'scanner' || pairSelectMode === 'hedge') ? undefined : 1"
                       :step="1"
-                      :disabled="strategyType === 'grid' && pairSelectMode !== 'scanner'"
+                      :disabled="strategyType === 'grid' && pairSelectMode !== 'scanner' && pairSelectMode !== 'hedge'"
                       controls-position="right"
                       style="width: 100%"
                     />

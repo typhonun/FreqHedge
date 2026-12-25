@@ -33,6 +33,10 @@ from app.services.bot_hedge import (
     _whitelist_state_key,
     _hedge_group_name,
     _clear_hedge_pending,
+    _set_hedge_group_whitelist,
+    _get_hedge_group_whitelist,
+    _clear_removed_pair_runtime,
+    _evolve_hedge_whitelist,
     _pair_names_from_bot,
     _rollback_hedge_switch,
     _find_hedge_peer,
@@ -541,7 +545,7 @@ async def dynamic_whitelist_scan(bot_id: int, payload: DynamicWhitelistRequest):
     if strategy_type == "grid":
         grid_config = (bot.get("gridConfig") or {}).get("grid") or {}
         whitelist_enabled = bool(grid_config.get("dynamic_whitelist", False))
-        # 对冲模式：多空两个独立机器人共用同一对冲评分榜，固定单币轮换
+        # 对冲模式：多空两个独立机器人共用同一对冲评分榜，支持多对轮换（上限=交易对数）
         is_hedge_grid = bool(grid_config.get("hedge_mode"))
         if is_hedge_grid:
             hedge_group = _hedge_group_name(grid_config, bot_id)
@@ -557,62 +561,68 @@ async def dynamic_whitelist_scan(bot_id: int, payload: DynamicWhitelistRequest):
     if not whitelist_enabled:
         raise HTTPException(400, "该机器人未启用动态白名单模式")
 
-    lock_key = _whitelist_lock_key(bot_id, side)
+    if is_hedge_grid:
+        lock_key = f"hedge_group_scan_lock_{hedge_group}"
+    else:
+        lock_key = _whitelist_lock_key(bot_id, side)
     state_key = _whitelist_state_key(bot_id, side)
     now_ts = _time.time()
+    closed_pair = str(payload.closed_pair or "")
 
     # 1) 写扫描锁（超时 240s 自动视为过期，防止异常卡死）
     ConfigManager.set_bot_kv(lock_key, {
         "scanning": True,
         "started_at": now_ts,
         "expire_at": now_ts + 240,
-        "closed_pair": payload.closed_pair,
+        "closed_pair": closed_pair,
     })
 
     try:
-        # 对冲模式仅在 combo_tp 完成两侧平仓后扫描；仍需防止并发调用时对侧持仓。
-        joint_switch = is_hedge_grid
-        if joint_switch:
+        # 对冲多对模式：对侧持有「本次被移除的交易对」时才挂起等待，
+        # 其他对的持仓属正常并发，不再整组冻结。
+        peer_open_pairs = set()
+        if is_hedge_grid:
             peer_bot = _find_hedge_peer(bot, grid_config, side)
             peer_running = bool(peer_bot and peer_bot.get("status") == "running")
-            peer_has_positions = False
             if peer_bot and peer_running:
                 try:
                     pos = await asyncio.to_thread(
                         PositionService.get_open_positions, peer_bot["id"]
                     )
-                    peer_has_positions = bool(
-                        (pos.get("long") or []) or (pos.get("short") or [])
-                    )
+                    for _k in ("long", "short"):
+                        for t in (pos.get(_k) or []):
+                            p = str(t.get("pair") or "")
+                            if p:
+                                peer_open_pairs.add(p)
                 except Exception as e:
-                    # 查不到持仓时保守按仍有持仓处理，避免多空不同步换币
-                    print(f"[API] 查询对侧机器人 {peer_bot.get('id')} 持仓失败，按仍有持仓处理: {e}")
-                    peer_has_positions = True
+                    # 查不到持仓时保守处理：仅当存在待移除对时按仍持仓挂起
+                    print(f"[API] 查询对侧机器人 {peer_bot.get('id')} 持仓失败: {e}")
+                    if closed_pair:
+                        peer_open_pairs.add(closed_pair)
 
-            if peer_running and peer_has_positions:
-                group = str(grid_config.get("hedge_group") or f"bot_{bot_id}")
-                pending_key = f"hedge_pending_switch_{group}"
+            if closed_pair and closed_pair in peer_open_pairs:
+                pending_key = f"hedge_pending_switch_{hedge_group}_{closed_pair}"
                 ConfigManager.set_bot_kv(pending_key, {
                     "pending": True,
                     "side": side,
                     "bot_id": bot_id,
-                    "closed_pair": payload.closed_pair,
+                    "closed_pair": closed_pair,
                     "set_at": now_ts,
                     "expire_at": now_ts + 7 * 86400,
                 })
                 ConfigManager.set_bot_kv(lock_key, {
                     "scanning": False,
                     "updated_at": now_ts,
-                    "closed_pair": payload.closed_pair,
+                    "closed_pair": closed_pair,
                 })
                 return {
                     "success": False,
                     "deferred": True,
-                    "reason": "hedge_peer_holding",
-                    "error": "对冲对侧仍有持仓，等待联合止盈后换币",
+                    "reason": "hedge_peer_holding_pair",
+                    "error": "对冲对侧仍有该交易对持仓，等待该对平仓后换币",
                 }
 
-        # 2) 基线白名单：优先 state kv（按 side 独立、方向纯净），回退 bot.pair
+        # 2) 基线白名单：对冲优先组快照，其次 state kv，回退 bot.pair
         current_pairs = [
             (item.get("name") if isinstance(item, dict) else item)
             for item in (bot.get("pair") or [])
@@ -620,12 +630,17 @@ async def dynamic_whitelist_scan(bot_id: int, payload: DynamicWhitelistRequest):
         current_pairs = [p for p in current_pairs if isinstance(p, str) and p]
 
         baseline = list(current_pairs)
-        try:
-            prev_state = ConfigManager.get_bot_kv(state_key)
-            if isinstance(prev_state, dict) and prev_state.get("whitelist"):
-                baseline = [str(p) for p in prev_state["whitelist"] if p]
-        except Exception:
-            pass
+        if is_hedge_grid:
+            group_pairs = _get_hedge_group_whitelist(hedge_group)
+            if group_pairs:
+                baseline = list(group_pairs)
+        if not is_hedge_grid or not baseline:
+            try:
+                prev_state = ConfigManager.get_bot_kv(state_key)
+                if isinstance(prev_state, dict) and prev_state.get("whitelist"):
+                    baseline = [str(p) for p in prev_state["whitelist"] if p]
+            except Exception:
+                pass
 
         # 3) 扫描器过滤参数（TopN）：grid 读 gridConfig.grid，DCA 读对应方向 pair_switch
         scanner = GridScanner()
@@ -639,7 +654,7 @@ async def dynamic_whitelist_scan(bot_id: int, payload: DynamicWhitelistRequest):
                 else {}
             )
 
-        # 白名单容量统一为 maxOpenTrades（对冲模式固定 1）；
+        # 白名单容量统一为 maxOpenTrades（对冲模式 = 交易对数）；
         # 普通模式每轮新增 target_count 个，最优筛选模式每轮新增 1 个且需达到最优门槛。
         accumulate = (
             not is_hedge_grid
@@ -654,49 +669,64 @@ async def dynamic_whitelist_scan(bot_id: int, payload: DynamicWhitelistRequest):
         except (TypeError, ValueError):
             optimal_min_score = OPTIMAL_MIN_SCORE
 
-        if is_hedge_grid:
+        try:
+            whitelist_cap = max(1, int(bot.get("maxOpenTrades") or 1))
+        except (TypeError, ValueError):
             whitelist_cap = 1
-        else:
-            try:
-                whitelist_cap = max(1, int(bot.get("maxOpenTrades") or 1))
-            except (TypeError, ValueError):
-                whitelist_cap = 1
-        target_count = _scanner_target_count(bot, payload.direction.upper())
+        target_count = (
+            whitelist_cap if is_hedge_grid
+            else _scanner_target_count(bot, payload.direction.upper())
+        )
 
         try:
             volume_top_n = int(filter_config.get("scanner_volume_top_n", 200))
             mcap_max_rank = int(filter_config.get("scanner_mcap_top_n", 200))
         except (TypeError, ValueError):
             ConfigManager.set_bot_kv(lock_key, {"scanning": False, "updated_at": _time.time()})
-            _clear_hedge_pending(hedge_group, "invalid_scanner_top_n")
+            _clear_hedge_pending(hedge_group, "invalid_scanner_top_n", pair=closed_pair or None)
             raise HTTPException(400, "扫描器 TopN 配置必须是整数")
         if not (0 <= volume_top_n <= 2000 and 0 <= mcap_max_rank <= 2000):
             ConfigManager.set_bot_kv(lock_key, {"scanning": False, "updated_at": _time.time()})
-            _clear_hedge_pending(hedge_group, "scanner_top_n_out_of_range")
+            _clear_hedge_pending(hedge_group, "scanner_top_n_out_of_range", pair=closed_pair or None)
             raise HTTPException(400, "扫描器 TopN 配置范围为 0 至 2000")
 
         added_pairs = []
         if is_hedge_grid:
-            candidates = await asyncio.to_thread(
-                scanner.select_hedge_pairs,
-                whitelist_cap,
-                payload.exclude_pairs,
+            score_map = await asyncio.to_thread(
+                scanner.scan_hedge_scores,
                 top_n=volume_top_n,
                 mcap_max_rank=mcap_max_rank,
             )
-            if not candidates:
+            open_pairs = {str(p) for p in (payload.exclude_pairs or []) if p}
+            open_pairs |= peer_open_pairs
+            try:
+                own_pos = await asyncio.to_thread(
+                    PositionService.get_open_positions, bot_id
+                )
+                for _k in ("long", "short"):
+                    for t in (own_pos.get(_k) or []):
+                        p = str(t.get("pair") or "")
+                        if p:
+                            open_pairs.add(p)
+            except Exception:
+                pass
+            closed_pairs = {closed_pair} if closed_pair else set()
+            new_whitelist, added_pairs = _evolve_hedge_whitelist(
+                baseline,
+                score_map,
+                open_pairs,
+                cap=whitelist_cap,
+                closed_pairs=closed_pairs,
+            )
+            if not new_whitelist:
                 ConfigManager.set_bot_kv(lock_key, {"scanning": False, "updated_at": _time.time()})
-                _clear_hedge_pending(hedge_group, "no_candidate_pair")
+                _clear_hedge_pending(hedge_group, "no_candidate_pair", pair=closed_pair or None)
                 return {"success": False, "error": "未找到符合条件的交易对"}
-
-            new_pair = candidates[0].get("name") or candidates[0].get("symbol")
-            if not new_pair:
-                ConfigManager.set_bot_kv(lock_key, {"scanning": False, "updated_at": _time.time()})
-                _clear_hedge_pending(hedge_group, "invalid_candidate_pair")
-                return {"success": False, "error": "候选交易对名称无效"}
-            new_whitelist = [new_pair]
-            added_pairs = [new_pair]
-            print(f"[API] 对冲扫描到最优币: {new_pair} | 白名单={new_whitelist}")
+            new_pair = added_pairs[0] if added_pairs else new_whitelist[0]
+            print(
+                f"[API] 对冲多对扫描 | 新增={added_pairs} | "
+                f"交易对上限={whitelist_cap} | 白名单={new_whitelist}"
+            )
         else:
             # scan() 一次分析全池，scores 覆盖该方向全部已打分候选（硬过滤后）
             scan_result = await asyncio.to_thread(
@@ -722,7 +752,7 @@ async def dynamic_whitelist_scan(bot_id: int, payload: DynamicWhitelistRequest):
             )
             if not new_whitelist:
                 ConfigManager.set_bot_kv(lock_key, {"scanning": False, "updated_at": _time.time()})
-                _clear_hedge_pending(hedge_group, "no_candidate_pair")
+                _clear_hedge_pending(hedge_group, "no_candidate_pair", pair=closed_pair or None)
                 return {"success": False, "error": "未找到符合条件的交易对"}
             new_pair = added_pairs[0] if added_pairs else new_whitelist[0]
             mode_label = "累积最优" if accumulate else "普通"
@@ -766,7 +796,7 @@ async def dynamic_whitelist_scan(bot_id: int, payload: DynamicWhitelistRequest):
             peer_bot = _find_hedge_peer(bot, grid_config, side)
             if not peer_bot:
                 ConfigManager.set_bot_kv(lock_key, {"scanning": False, "updated_at": _time.time()})
-                _clear_hedge_pending(hedge_group, "hedge_peer_missing")
+                _clear_hedge_pending(hedge_group, "hedge_peer_missing", pair=closed_pair or None)
                 return {"success": False, "error": "未找到对冲对侧机器人，无法同步换币"}
             peer_was_running = bool(peer_bot.get("status") == "running")
             previous_peer_pairs = _pair_names_from_bot(peer_bot)
@@ -802,7 +832,7 @@ async def dynamic_whitelist_scan(bot_id: int, payload: DynamicWhitelistRequest):
             )
             if not success:
                 ConfigManager.set_bot_kv(lock_key, {"scanning": False, "updated_at": _time.time()})
-                _clear_hedge_pending(hedge_group, "whitelist_update_failed")
+                _clear_hedge_pending(hedge_group, "whitelist_update_failed", pair=closed_pair or None)
                 return {"success": False, "error": "白名单更新失败"}
 
         # 同步所有新币区间到 prefetch kv（仅网格需要）
@@ -833,7 +863,7 @@ async def dynamic_whitelist_scan(bot_id: int, payload: DynamicWhitelistRequest):
                 peer_bot = _find_hedge_peer(bot, grid_config, side)
                 if not peer_bot:
                     ConfigManager.set_bot_kv(lock_key, {"scanning": False, "updated_at": _time.time()})
-                    _clear_hedge_pending(hedge_group, "hedge_peer_missing_unchanged")
+                    _clear_hedge_pending(hedge_group, "hedge_peer_missing_unchanged", pair=closed_pair or None)
                     return {"success": False, "error": "未找到对冲对侧机器人，无法同步换币"}
                 peer_side = "short" if side == "long" else "long"
                 peer_ok = await asyncio.to_thread(
@@ -842,7 +872,7 @@ async def dynamic_whitelist_scan(bot_id: int, payload: DynamicWhitelistRequest):
                 )
                 if not peer_ok:
                     ConfigManager.set_bot_kv(lock_key, {"scanning": False, "updated_at": _time.time()})
-                    _clear_hedge_pending(hedge_group, "hedge_peer_sync_failed_unchanged")
+                    _clear_hedge_pending(hedge_group, "hedge_peer_sync_failed_unchanged", pair=closed_pair or None)
                     return {"success": False, "error": "对冲对侧白名单同步失败"}
                 peer_latest = BotManager.get(peer_bot["id"])
                 if peer_latest and peer_latest.get("status") == "running":
@@ -858,7 +888,12 @@ async def dynamic_whitelist_scan(bot_id: int, payload: DynamicWhitelistRequest):
                         "applied_at": _time.time(),
                     },
                 )
-                _clear_hedge_pending(hedge_group, "unchanged_switch_done")
+                _set_hedge_group_whitelist(hedge_group, new_whitelist, source="dynamic_scan")
+                _clear_hedge_pending(hedge_group, "unchanged_switch_done", pair=closed_pair or None)
+                _clear_removed_pair_runtime(
+                    [p for p in baseline if p not in set(new_whitelist)],
+                    [(bot_id, side), (peer_bot["id"], peer_side)],
+                )
             ConfigManager.set_bot_kv(state_key, {
                 "whitelist": new_whitelist,
                 "new_pair": new_pair,
@@ -940,7 +975,12 @@ async def dynamic_whitelist_scan(bot_id: int, payload: DynamicWhitelistRequest):
                     },
                 )
                 print(f"[API] 对冲对侧机器人已同步 | peer={peer_bot['id']} side={peer_side} pairs={new_whitelist}")
-                _clear_hedge_pending(hedge_group, "switch_done")
+                _set_hedge_group_whitelist(hedge_group, new_whitelist, source="dynamic_scan")
+                _clear_hedge_pending(hedge_group, "switch_done", pair=closed_pair or None)
+                _clear_removed_pair_runtime(
+                    [p for p in baseline if p not in set(new_whitelist)],
+                    [(bot_id, side), (peer_bot["id"], peer_side)],
+                )
         except Exception as e:
             rollback_errors = _rollback(f"hedge_switch_failed:{e}")
             ConfigManager.set_bot_kv(lock_key, {
@@ -948,7 +988,7 @@ async def dynamic_whitelist_scan(bot_id: int, payload: DynamicWhitelistRequest):
                 "error_at": _time.time(),
                 "error": str(e),
             })
-            _clear_hedge_pending(hedge_group, f"switch_failed:{e}")
+            _clear_hedge_pending(hedge_group, f"switch_failed:{e}", pair=closed_pair or None)
             return {
                 "success": False,
                 "error": f"对冲换币失败: {e}",
@@ -994,7 +1034,7 @@ async def dynamic_whitelist_scan(bot_id: int, payload: DynamicWhitelistRequest):
                         rollback_errors = rollback_fn(f"exception:{e}")
                     except Exception as rollback_exc:
                         print(f"[API] 对冲换币异常回滚失败: {rollback_exc}")
-            _clear_hedge_pending(hedge_group, f"exception:{e}")
+            _clear_hedge_pending(hedge_group, f"exception:{e}", pair=closed_pair or None)
         ConfigManager.set_bot_kv(lock_key, {
             "scanning": False,
             "error_at": _time.time(),

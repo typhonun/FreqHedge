@@ -934,19 +934,12 @@ class GridScanner:
 
         return score
 
-    def scan_hedge(self, target_count=10, top_n=None, mcap_max_rank=None, exclude_pairs=None):
-        """
-        对冲模式扫描：返回按对冲适配度降序的候选列表。
-        方向中性（direction='HEDGE'），多空两侧共用同一榜单，
-        保证动态白名单轮换时多空始终切换到同一个交易对。
-        """
+    def _hedge_ranked_pool(self, top_n=None, mcap_max_rank=None):
+        """对冲适配度全池评分（按分数降序），多空共用方向中性榜单。"""
         if top_n is None:
             top_n = self.VOLUME_TOP_N
         if mcap_max_rank is None:
             mcap_max_rank = self.MARKET_CAP_TOP_N
-        target_count = max(0, int(target_count or 0))
-        if target_count <= 0:
-            return []
 
         symbols = self._candidate_symbols(top_n, mcap_max_rank)
         funding_map = self._fetch_funding_rates()
@@ -962,11 +955,33 @@ class GridScanner:
                 c['score'] = round(score, 2)
                 c['direction'] = 'HEDGE'
                 pool.append(c)
-
-        exclude = set(exclude_pairs or [])
-        pool = [c for c in pool if c.get('symbol') not in exclude]
         pool.sort(key=lambda x: x['score'], reverse=True)
+        return pool
+
+    def scan_hedge(self, target_count=10, top_n=None, mcap_max_rank=None, exclude_pairs=None):
+        """
+        对冲模式扫描：返回按对冲适配度降序的候选列表。
+        方向中性（direction='HEDGE'），多空两侧共用同一榜单，
+        保证动态白名单轮换时多空始终切换到同一个交易对。
+        """
+        target_count = max(0, int(target_count or 0))
+        if target_count <= 0:
+            return []
+        exclude = set(exclude_pairs or [])
+        pool = [
+            c for c in self._hedge_ranked_pool(top_n, mcap_max_rank)
+            if c.get('symbol') not in exclude
+        ]
         return pool[:target_count]
+
+    def scan_hedge_scores(self, top_n=None, mcap_max_rank=None):
+        """返回 {symbol: score} 全池对冲评分表（供 evolve_whitelist 多对轮换）。"""
+        pool = self._hedge_ranked_pool(top_n, mcap_max_rank)
+        return {
+            str(c.get('symbol')): float(c.get('score'))
+            for c in pool
+            if c.get('symbol')
+        }
 
     def select_hedge_pairs(self, count=1, exclude_pairs=None, **kwargs):
         """动态白名单用：按对冲评分取前 count 个交易对"""

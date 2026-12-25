@@ -588,12 +588,19 @@ class DcaTpBotBase(IStrategy):
                 continue
         return result
 
+    def _hedge_max_pairs(self) -> int:
+        """对冲模式同时持有的交易对数（= max_open_trades，两腿共享上限）。"""
+        try:
+            return max(1, int((self.config or {}).get("max_open_trades", 1) or 1))
+        except (TypeError, ValueError):
+            return 1
+
     def _historical_target_count(self) -> int:
         config = self._historical_scanner_config()
-        # 对冲模式与实盘一致：强制单币（active_pair），忽略 scanner_target_*。
+        # 对冲模式：交易对上限 = max_open_trades（两腿共享同一组交易对）。
         try:
             if bool(config.get("hedge_mode")):
-                return 1
+                return self._hedge_max_pairs()
         except Exception:
             pass
         key = "scanner_target_short" if self._is_short else "scanner_target_long"
@@ -622,10 +629,10 @@ class DcaTpBotBase(IStrategy):
             return OPTIMAL_MIN_SCORE
 
     def _historical_whitelist_cap(self) -> int:
-        """白名单容量统一为最大持仓数（对冲固定 1，弹性仓位取基础最大持仓数）。"""
+        """白名单容量统一为最大持仓数（对冲=交易对数，弹性仓位取基础最大持仓数）。"""
         config = self._historical_scanner_config()
         if bool(config.get("hedge_mode")):
-            return 1
+            return self._hedge_max_pairs()
         elastic = config.get("elastic_slots")
         if isinstance(elastic, dict) and bool(elastic.get("enable")):
             try:
@@ -1021,22 +1028,30 @@ class DcaTpBotBase(IStrategy):
         """对冲组名（仅网格对冲模式非空），用于联合止盈换币协调；DCA 恒为空"""
         return ""
 
-    def _is_hedge_switch_pending(self) -> bool:
+    def _is_hedge_switch_pending(self, pair=None) -> bool:
         """
-        对冲联合止盈挂起：本侧已 flat 但对侧仍有持仓，后端写入
-        hedge_pending_switch_{group} KV。期间禁止在旧币上重新开仓，
-        等对侧 flat 触发联合扫描换币后由后端清除。
+        对冲换币挂起：后端写入 hedge_pending_switch_{group}_{pair}（单对止盈）
+        或 hedge_pending_switch_{group}（组合止盈）。期间禁止在旧币上重新开仓，
+        等换币扫描完成或后端显式释放后解除。
+        pair 非空时同时检查该对与组级挂起；pair 为空时仅检查组级。
         """
         grp = self._hedge_group()
         if not grp:
             return False
         try:
             from core.config_manager import ConfigManager
-            p = ConfigManager.get_bot_kv(f"hedge_pending_switch_{grp}")
-            if not isinstance(p, dict) or not p.get("pending"):
-                return False
-            expire_at = float(p.get("expire_at") or 0.0)
-            return expire_at <= 0 or _time.time() < expire_at
+            keys = [f"hedge_pending_switch_{grp}"]
+            if pair:
+                keys.append(f"hedge_pending_switch_{grp}_{pair}")
+            now = _time.time()
+            for key in keys:
+                p = ConfigManager.get_bot_kv(key)
+                if not isinstance(p, dict) or not p.get("pending"):
+                    continue
+                expire_at = float(p.get("expire_at") or 0.0)
+                if expire_at <= 0 or now < expire_at:
+                    return True
+            return False
         except Exception:
             return False
 
@@ -1044,9 +1059,8 @@ class DcaTpBotBase(IStrategy):
         try:
             if self._bot_id is None or not self._dynamic_whitelist_enabled():
                 return
-            # 对冲模式只由 combo_tp 扫描入口换币，不做定时刷新
-            if self._hedge_group():
-                return
+            # 对冲模式恢复定时换币（与单对止盈/组合止盈事件共同驱动）；
+            # 两腿共用组级扫描锁，避免并发扫描。
             interval_h = self._dynamic_whitelist_interval_hours()
             if interval_h <= 0:
                 return
@@ -1228,6 +1242,9 @@ class DcaTpBotBase(IStrategy):
         return max(0.0, v)
 
     def _whitelist_lock_key(self) -> str:
+        grp = self._hedge_group()
+        if grp:
+            return f"hedge_group_scan_lock_{grp}"
         return f"grid_whitelist_scan_lock_{self._bot_id}_{self._side_str}"
 
     def _whitelist_state_key(self) -> str:
@@ -1269,6 +1286,12 @@ class DcaTpBotBase(IStrategy):
     def _get_effective_whitelist(self) -> list:
         try:
             from core.config_manager import ConfigManager
+            # 对冲模式：组白名单快照为唯一事实来源（两腿镜像），避免多对漂移
+            grp = self._hedge_group()
+            if grp:
+                snap = ConfigManager.get_bot_kv(f"hedge_group_whitelist_{grp}")
+                if isinstance(snap, dict) and isinstance(snap.get("whitelist"), list):
+                    return [str(p) for p in snap["whitelist"] if p]
             state = ConfigManager.get_bot_kv(self._whitelist_state_key())
             if isinstance(state, dict) and isinstance(state.get("whitelist"), list):
                 return [str(p) for p in state["whitelist"] if p]
@@ -1370,7 +1393,7 @@ class DcaTpBotBase(IStrategy):
                 return
             if self._hedge_group():
                 logger.info(
-                    f"{PAIR_SWITCH_TAG} 对冲模式仅由 combo_tp 事件触发换币扫描，忽略普通平仓"
+                    f"{PAIR_SWITCH_TAG} 对冲模式由定时换币与对冲止盈事件触发换币扫描，忽略普通平仓"
                 )
                 return
             if not self._dynamic_whitelist_enabled():
@@ -1985,7 +2008,7 @@ class DcaTpBotBase(IStrategy):
 
         # ★ 门禁 1：动态白名单扫描/生效期间，或对冲联合止盈挂起期间，禁止新开仓
         if not self._is_backtesting() and self._dynamic_whitelist_enabled() and (
-            self._is_whitelist_scanning() or self._is_hedge_switch_pending()
+            self._is_whitelist_scanning() or self._is_hedge_switch_pending(pair)
         ):
             logger.info(f"[{pair}] 动态白名单扫描/生效中或对冲换币挂起，暂缓新开仓")
             return False

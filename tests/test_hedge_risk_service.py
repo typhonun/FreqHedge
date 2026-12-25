@@ -109,11 +109,11 @@ def _patch_actions(monkeypatch, legs, state, *, closed_state):
     monkeypatch.setattr(HedgeRiskService, "_trigger_switch", classmethod(fake_switch))
     monkeypatch.setattr(
         HedgeRiskService, "_set_switch_pending",
-        classmethod(lambda cls, group: None),
+        classmethod(lambda cls, group, pair=None: None),
     )
     monkeypatch.setattr(
         HedgeRiskService, "_clear_switch_pending",
-        classmethod(lambda cls, group, reason: None),
+        classmethod(lambda cls, group, reason, pair=None: None),
     )
     return calls
 

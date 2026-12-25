@@ -302,6 +302,7 @@ export function useBotSaveFlow(deps) {
     const pairName = botBaseInfo.value.pair?.[0]?.name || botBaseInfo.value.pair?.[0] || ''
     const halfCapital = (Number(botBaseInfo.value.capital) || 0) / 2
     const gridCount = Math.max(1, Number(grid.grid_count) || 20)
+    const maxPairs = Math.max(1, Number(botBaseInfo.value.maxOpenTrades) || 1)
     const ownSide = grid.hedge_side === 'short' ? 'short' : 'long'
     const stopVal = ownSide === 'short' ? !!grid.stop_above_upper : !!grid.stop_below_lower
     const peerId = isCopy.value ? null : (grid.hedge_peer_id ?? null)
@@ -312,8 +313,8 @@ export function useBotSaveFlow(deps) {
       p.base.name = `${group}-${side === 'long' ? '多' : '空'}`
       p.base.pair = pairName ? [pairName] : []
       p.base.capital = halfCapital
-      p.base.stakeAmount = halfCapital / gridCount
-      p.base.maxOpenTrades = 1
+      p.base.stakeAmount = halfCapital / gridCount / maxPairs
+      p.base.maxOpenTrades = maxPairs
       p.base.enableLong = side === 'long'
       p.base.enableShort = side === 'short'
       p.base.pairSelectionMode = 'hedge'
@@ -804,7 +805,7 @@ export function useBotSaveFlow(deps) {
       pairSelectMode.value = 'hedge'
     }
     botBaseInfo.value.pair = newPairs
-    botBaseInfo.value.maxOpenTrades = 1
+    botBaseInfo.value.maxOpenTrades = Math.max(1, Number(botBaseInfo.value.maxOpenTrades) || 1)
     botBaseInfo.value.direction = 'both'
     if (botBaseInfo.value.tradingMode === 'spot') {
       botBaseInfo.value.tradingMode = 'futures'
@@ -933,7 +934,7 @@ export function useBotSaveFlow(deps) {
           direction: 'HEDGE'
         }))
         botBaseInfo.value.direction = 'both'
-        botBaseInfo.value.maxOpenTrades = 1
+        botBaseInfo.value.maxOpenTrades = Math.max(1, Number(data.maxOpenTrades) || 1)
         if (botBaseInfo.value.tradingMode === 'spot') {
           botBaseInfo.value.tradingMode = 'futures'
         }
