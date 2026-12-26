@@ -4182,8 +4182,11 @@ class GridBotBase(DcaTpBotBase):
                             **kwargs):
         try:
             g = self._grid_cfg()
+            _dbg = _os.environ.get("GRID_CONFIRM_DEBUG") == "1"
             if self._is_backtesting() and self._historical_scanner_enabled():
                 if not self._historical_pair_allowed(pair, current_time):
+                    if _dbg:
+                        logger.info(f"{GRID_TAG} [DBG] {pair} side={side} 拒绝: historical_pair_allowed=False t={current_time}")
                     return False
             # ★ 门禁 1：动态白名单扫描/配置生效期间，或对冲换币挂起期间，禁止新开仓
             if not self._is_backtesting() and self._dynamic_whitelist_enabled() and (
@@ -4258,8 +4261,12 @@ class GridBotBase(DcaTpBotBase):
 
             candle_str = self._get_candle_str(current_time)
             if self._last_candle_str.get(pair) == candle_str:
+                if _dbg:
+                    logger.info(f"{GRID_TAG} [DBG] {pair} side={side} 拒绝: duplicate candle {candle_str}")
                 return False
             if self._data_is_stale(pair, current_time):
+                if _dbg:
+                    logger.info(f"{GRID_TAG} [DBG] {pair} side={side} 拒绝: stale data t={current_time}")
                 return False
 
             hedge_immediate = self._hedge_immediate_reentry_enabled()
@@ -4276,6 +4283,8 @@ class GridBotBase(DcaTpBotBase):
                 for t in open_trades
             )
             if same_side_open:
+                if _dbg:
+                    logger.info(f"{GRID_TAG} [DBG] {pair} side={side} 拒绝: same_side_open t={current_time}")
                 return False
             hedge_repair = bool(
                 self._hedge_shared_bounds_enabled()
@@ -4291,6 +4300,8 @@ class GridBotBase(DcaTpBotBase):
                     pair, rate, repair=hedge_repair, current_time=current_time
                 )
                 if prepared_bounds is None:
+                    if _dbg:
+                        logger.info(f"{GRID_TAG} [DBG] {pair} side={side} 拒绝: prepare_bounds=None repair={hedge_repair} t={current_time}")
                     return False
                 lower, upper = prepared_bounds
             else:
@@ -4302,6 +4313,8 @@ class GridBotBase(DcaTpBotBase):
             if not pure_hedge_entry_range_ok(
                 hedge_reentry or hedge_repair, lower, upper, rate
             ):
+                if _dbg:
+                    logger.info(f"{GRID_TAG} [DBG] {pair} side={side} 拒绝: range fail rate={rate} bounds=[{lower},{upper}] reentry={hedge_reentry} repair={hedge_repair} t={current_time}")
                 return False
 
             # ★★★ 新增：最小名义价值预校验
@@ -4360,6 +4373,8 @@ class GridBotBase(DcaTpBotBase):
             # ★ 保证金占用风控：全部持仓占用超限时禁止新开仓
             planned_stake = self._calc_grid_amount(trade=None, price=rate)
             if self._grid_margin_limit_block(pair, None, rate, planned_stake):
+                if _dbg:
+                    logger.info(f"{GRID_TAG} [DBG] {pair} side={side} 拒绝: margin_limit_block t={current_time}")
                 return False
 
             # 对冲成对开仓模式：跳过腿方向性入场过滤，避免一侧被过滤导致长期裸腿
@@ -4423,6 +4438,8 @@ class GridBotBase(DcaTpBotBase):
                 self._last_candle_str[pair] = candle_str
             return True
         except Exception:
+            if _os.environ.get("GRID_CONFIRM_DEBUG") == "1":
+                logger.exception(f"{GRID_TAG} [DBG] {pair} side={side} confirm exception t={current_time}")
             return False
 
     # ============================================================

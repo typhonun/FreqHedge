@@ -21,6 +21,7 @@ backtest 中真实模拟（与实盘 Phase 0-2 对齐）：
 
 import copy
 import json
+import os as _os
 from pathlib import Path
 
 import pandas as pd
@@ -1250,6 +1251,18 @@ class HedgeGridBacktest(GridBotBase):
                     rows = [i for i, value in enumerate(out_short) if value]
                     if rows:
                         result.iloc[rows, tag_col] = df_short["enter_tag"].to_numpy()[rows]
+        if _os.environ.get("GRID_CONFIRM_DEBUG") == "1":
+            try:
+                _el = int((result.get("enter_long", 0) == 1).sum())
+                _es = int((result.get("enter_short", 0) == 1).sum())
+                _xl = int((result.get("exit_long", 0) == 1).sum())
+                _xs = int((result.get("exit_short", 0) == 1).sum())
+                logger.info(
+                    f"[DBG-SIG] {metadata.get('pair')} rows={len(result)} "
+                    f"enter_long={_el} enter_short={_es} exit_long={_xl} exit_short={_xs}"
+                )
+            except Exception:
+                pass
         return result
 
     def populate_exit_trend(self, dataframe, metadata):
@@ -1284,6 +1297,8 @@ class HedgeGridBacktest(GridBotBase):
         if str(pair) in self._pair_force_exit:
             return False
         if not self._pair_allowed(pair):
+            if _os.environ.get("GRID_CONFIRM_DEBUG") == "1":
+                logger.info(f"[HedgeGrid] [DBG] {pair} side={side} 拒绝: pair_allowed=False wl={sorted(self._combo_current_whitelist() or [])} t={current_time}")
             return False
         if self._hedge_pair_in_cooldown(pair, current_time):
             logger.info(f"[HedgeGrid] 裸腿重入冷却中，拒绝新开仓 {pair}")

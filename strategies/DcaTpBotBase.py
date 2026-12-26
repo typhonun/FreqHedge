@@ -924,8 +924,39 @@ class DcaTpBotBase(IStrategy):
                 )
                 self._historical_universe_ranked = list(score_map)
             else:
+                # 旧版对冲快照只含单个当值候选（pairs list），不能直接当白名单：
+                # 否则任一时刻只有 1 个交易对可开仓，已持仓对的一腿平仓后
+                # 永远无法补腿，裸腿会一直持有到回测结束。
+                # 按 evolve_whitelist 同口径合成：两腿并集持仓钉住 +
+                # 当值候选补充空位，容量 = max_pairs；刚整体平仓的对不补位。
+                try:
+                    override = getattr(self, "_historical_open_pairs_override", None)
+                    if callable(override):
+                        open_pairs = set(override() or [])
+                    elif override is not None:
+                        open_pairs = set(override)
+                    else:
+                        open_pairs = {
+                            str(t.pair)
+                            for t in Trade.get_trades_proxy(is_open=True)
+                            if getattr(t, "pair", None)
+                        }
+                except Exception:
+                    open_pairs = set()
+                closed_now = set(self._historical_universe_pending_closed or set())
+                cap = self._historical_whitelist_cap()
+                wl = []
+                for p in sorted(open_pairs):
+                    if p not in wl:
+                        wl.append(p)
+                for item in cached or []:
+                    if len(wl) >= cap:
+                        break
+                    name = str(item)
+                    if name and name not in wl and name not in closed_now:
+                        wl.append(name)
                 self._historical_universe_scores = None
-                self._historical_universe_whitelist = set(cached)
+                self._historical_universe_whitelist = set(wl)
                 self._historical_universe_ranked = list(cached)
             self._historical_universe_last_scan = now
             self._historical_universe_pending_at = None
