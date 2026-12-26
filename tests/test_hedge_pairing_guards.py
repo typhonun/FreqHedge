@@ -121,7 +121,6 @@ def test_naked_leg_timeout_closes_single_leg(kv_store, monkeypatch):
     legs = _legs(
         pair,
         hedge_naked_leg_max_minutes=1,
-        hedge_naked_reentry_cooldown_min=30,
         hedge_pair_tp_enabled=False,
     )
     state = {"realized": {pair: 0.0}, "floating": {pair: 0.0}, "open": {pair}}
@@ -135,10 +134,6 @@ def test_naked_leg_timeout_closes_single_leg(kv_store, monkeypatch):
     HedgeRiskService.check_group("g1", legs)
     assert calls["force_pair"] == [(1, pair, "hedge_naked_timeout_g1")]
     assert kv_store[f"hedge_pair_naked_g1_{pair}"] is None
-    # 裸腿超时后写入重入冷却，避免立刻重开再次超时
-    cooldown = kv_store[f"hedge_pair_naked_cooldown_g1_{pair}"]
-    assert cooldown["side"] == "long"
-    assert cooldown["until"] > 0
     # 默认开启「裸腿超时换出该对」→ 触发换币扫描替换该对
     assert calls["switch"] == [pair]
 
@@ -285,7 +280,7 @@ def test_pure_hedge_entry_filter_bypass_and_paired_entry():
         ROOT / "strategies" / "GridBotBase.py", "pure_hedge_entry_filter_bypass"
     )
     assert bypass({"hedge_mode": True}) is True
-    assert bypass({"hedge_mode": True, "hedge_require_paired_entry": False}) is False
+    assert bypass({"hedge_mode": True, "hedge_require_paired_entry": False}) is True
     assert bypass({"hedge_mode": False, "hedge_require_paired_entry": True}) is False
 
     range_ok = _load_ast_fn(
@@ -375,31 +370,16 @@ def test_pure_hedge_adjust_bounds_for_price():
     assert lo4 <= 260.0 <= hi4
 
 
-def test_pure_hedge_naked_cooldown_active():
-    bt_fn = _load_ast_fn(
-        ROOT / "strategies" / "HedgeGridBacktest.py",
-        "pure_hedge_naked_cooldown_active",
-    )
-    assert bt_fn(100.0, 160.0) is True
-    assert bt_fn(160.0, 160.0) is False
-    assert bt_fn(100.0, None) is False
-    live_fn = _load_ast_fn(
-        ROOT / "strategies" / "DcaTpBotBase.py",
-        "pure_hedge_naked_cooldown_active",
-    )
-    assert live_fn(100.0, 160.0) is True
-    assert live_fn(200.0, 160.0) is False
-
-
 def test_hedge_guard_and_pairing_defaults():
     assert GRID_DEFAULTS["hedge_leg_max_float_loss_ratio"] == 15.0
     assert GRID_DEFAULTS["hedge_leg_max_margin_ratio"] == 60.0
     assert GRID_DEFAULTS["hedge_adverse_max_hold_hours"] == 48.0
     assert GRID_DEFAULTS["hedge_naked_leg_max_minutes"] == 120
-    assert GRID_DEFAULTS["hedge_naked_reentry_cooldown_min"] == 60
     assert GRID_DEFAULTS["hedge_net_exposure_band"] == 0.5
     assert GRID_DEFAULTS["hedge_portfolio_sl_enabled"] is True
     assert GRID_DEFAULTS["hedge_portfolio_sl_ratio"] == 8.0
+    assert "hedge_naked_reentry_cooldown_min" not in GRID_DEFAULTS
+    assert "hedge_require_paired_entry" not in GRID_DEFAULTS
 
 
 def test_temp_hedge_meta_and_joint_config_include_guards(monkeypatch, tmp_path):
@@ -413,7 +393,6 @@ def test_temp_hedge_meta_and_joint_config_include_guards(monkeypatch, tmp_path):
         "hedge_portfolio_sl_enabled": True, "hedge_portfolio_sl_mode": "ratio",
         "hedge_portfolio_sl_ratio": 8.0, "hedge_portfolio_sl_amount": 80.0,
         "hedge_naked_leg_max_minutes": 120,
-        "hedge_naked_reentry_cooldown_min": 60,
         "hedge_net_exposure_band": 0.5,
     }
     first_leg = {
@@ -426,7 +405,6 @@ def test_temp_hedge_meta_and_joint_config_include_guards(monkeypatch, tmp_path):
     assert meta["portfolio_sl_mode"] == "ratio"
     assert meta["portfolio_sl_ratio"] == 8.0
     assert meta["naked_leg_max_minutes"] == 120.0
-    assert meta["naked_reentry_cooldown_min"] == 60.0
     assert meta["require_paired_entry"] is True
     assert meta["naked_remove_on_timeout"] is True
     assert meta["net_exposure_band"] == 0.5
@@ -451,7 +429,6 @@ def test_temp_hedge_meta_and_joint_config_include_guards(monkeypatch, tmp_path):
     assert combo["portfolio_sl_enabled"] is True
     assert combo["portfolio_sl_ratio"] == 8.0
     assert combo["naked_leg_max_minutes"] == 120.0
-    assert combo["naked_reentry_cooldown_min"] == 60.0
     assert combo["require_paired_entry"] is True
     assert combo["naked_remove_on_timeout"] is True
     assert combo["net_exposure_band"] == 0.5
@@ -505,7 +482,6 @@ def test_report_hedge_optimal_score_and_portfolio_switch_semantics():
         "hedge_portfolio_sl_mode": "ratio",
         "hedge_portfolio_sl_ratio": 8.0,
         "hedge_naked_leg_max_minutes": 120,
-        "hedge_naked_reentry_cooldown_min": 60,
         "hedge_net_exposure_band": 0.5,
         "hedge_leg_max_float_loss_ratio": 15.0,
         "hedge_leg_max_margin_ratio": 60.0,
@@ -516,7 +492,6 @@ def test_report_hedge_optimal_score_and_portfolio_switch_semantics():
     assert rows["单币对冲止盈"]["configured"] == "启用（3%）"
     assert rows["对冲组合止损"]["configured"] == "启用（8%）"
     assert rows["裸腿超时(分钟)"]["configured"] == "120min"
-    assert rows["裸腿重入冷却(分钟)"]["configured"] == "60min"
 
     bot = {
         "capital": 1000, "leverage": 10, "maxOpenTrades": 5,

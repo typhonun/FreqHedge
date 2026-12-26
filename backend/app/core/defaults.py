@@ -169,9 +169,7 @@ GRID_DEFAULTS = {
     # ★ 强制配对/裸腿/净敞口/组合止损（尾部兜底）
     # 配对规则：单币对冲止盈仅在双腿同时持仓时触发；单腿状态禁止加仓并超时平掉裸腿
     "hedge_naked_leg_max_minutes": 120,        # 裸腿超时分钟（0=关闭）
-    "hedge_naked_reentry_cooldown_min": 60,    # 裸腿超时平仓后该对重入冷却分钟（0=关闭）
-    "hedge_require_paired_entry": True,        # 成对开仓：对冲模式跳过腿方向性入场过滤，回测要求对侧同时可入场
-    "hedge_naked_remove_on_timeout": True,     # 裸腿超时后从白名单移除/轮换该对（否则仅冷却）
+    "hedge_naked_remove_on_timeout": True,     # 裸腿超时后从白名单移除/轮换该对（否则仅平仓不换出）
     "hedge_net_exposure_band": 0.5,            # 单对净敞口容忍带 0~1（超带禁止超重侧加仓；0=关闭）
     "hedge_portfolio_sl_enabled": True,        # 组合止损兜底（整组本轮亏损达阈值 → 全平）
     "hedge_portfolio_sl_mode": "ratio",        # 'ratio'（相对组合总资金%）| 'amount'（USDT）

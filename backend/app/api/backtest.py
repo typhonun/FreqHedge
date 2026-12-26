@@ -1354,7 +1354,6 @@ def _prepare_hedge_joint_config(
     portfolio_sl_ratio = _num("hedge_portfolio_sl_ratio")
     portfolio_sl_amount = _num("hedge_portfolio_sl_amount")
     naked_leg_max_minutes = _num("hedge_naked_leg_max_minutes")
-    naked_reentry_cooldown_min = _num("hedge_naked_reentry_cooldown_min")
     net_exposure_band = _num("hedge_net_exposure_band")
 
     def _both_flag_default(key: str, default: bool = True) -> bool:
@@ -1363,7 +1362,7 @@ def _prepare_hedge_joint_config(
             values.append(bool(g.get(key)) if g.get(key) is not None else bool(default))
         return len(values) == 2 and all(values)
 
-    require_paired_entry = _both_flag_default("hedge_require_paired_entry", True)
+    require_paired_entry = True
     naked_remove_on_timeout = _both_flag_default("hedge_naked_remove_on_timeout", True)
     # 旧外部 combo 目标作为组合止盈金额兜底（单对向后兼容）
     if not portfolio_tp_enabled and target_profit > 0:
@@ -1401,7 +1400,6 @@ def _prepare_hedge_joint_config(
         "portfolio_sl_ratio": portfolio_sl_ratio,
         "portfolio_sl_amount": portfolio_sl_amount,
         "naked_leg_max_minutes": naked_leg_max_minutes,
-        "naked_reentry_cooldown_min": naked_reentry_cooldown_min,
         "require_paired_entry": require_paired_entry,
         "naked_remove_on_timeout": naked_remove_on_timeout,
         "net_exposure_band": net_exposure_band,
@@ -1542,10 +1540,7 @@ def _load_hedge_combo_report(report_path) -> dict | None:
         "portfolio_sl_ratio": _safe_float(data.get("portfolio_sl_ratio"), 0.0),
         "portfolio_sl_amount": _safe_float(data.get("portfolio_sl_amount"), 0.0),
         "naked_leg_max_minutes": _safe_float(data.get("naked_leg_max_minutes"), 0.0),
-        "naked_reentry_cooldown_min": _safe_float(
-            data.get("naked_reentry_cooldown_min"), 0.0
-        ),
-        "require_paired_entry": bool(data.get("require_paired_entry", True)),
+        "require_paired_entry": True,
         "naked_remove_on_timeout": bool(data.get("naked_remove_on_timeout", True)),
         "net_exposure_band": _safe_float(data.get("net_exposure_band"), 0.0),
         "switch_enabled": switch_enabled,
@@ -1627,8 +1622,7 @@ def _finish_hedge_joint_result(
         "portfolio_sl_ratio": hedge.get("portfolio_sl_ratio", 0.0),
         "portfolio_sl_amount": hedge.get("portfolio_sl_amount", 0.0),
         "naked_leg_max_minutes": hedge.get("naked_leg_max_minutes", 0.0),
-        "naked_reentry_cooldown_min": hedge.get("naked_reentry_cooldown_min", 0.0),
-        "require_paired_entry": hedge.get("require_paired_entry", True),
+        "require_paired_entry": True,
         "naked_remove_on_timeout": hedge.get("naked_remove_on_timeout", True),
         "net_exposure_band": hedge.get("net_exposure_band", 0.0),
         "target_profit": hedge.get("target_profit") if combo_close_enabled else 0.0,
@@ -2070,10 +2064,7 @@ def _temp_hedge_combo_meta(first_leg: dict) -> dict:
         portfolio_sl_ratio = float(grid.get("hedge_portfolio_sl_ratio") or 0.0)
         portfolio_sl_amount = float(grid.get("hedge_portfolio_sl_amount") or 0.0)
         naked_leg_max_minutes = float(grid.get("hedge_naked_leg_max_minutes") or 0.0)
-        naked_reentry_cooldown_min = float(
-            grid.get("hedge_naked_reentry_cooldown_min") or 0.0
-        )
-        require_paired_entry = bool(grid.get("hedge_require_paired_entry", True))
+        require_paired_entry = True
         naked_remove_on_timeout = bool(grid.get("hedge_naked_remove_on_timeout", True))
         net_exposure_band = float(grid.get("hedge_net_exposure_band") or 0.0)
     except (TypeError, ValueError):
@@ -2086,8 +2077,8 @@ def _temp_hedge_combo_meta(first_leg: dict) -> dict:
         portfolio_sl_mode = "ratio"
         portfolio_sl_ratio = portfolio_sl_amount = 0.0
         naked_leg_max_minutes = net_exposure_band = 0.0
-        naked_reentry_cooldown_min = 0.0
-        require_paired_entry = naked_remove_on_timeout = True
+        require_paired_entry = True
+        naked_remove_on_timeout = True
     pair_close_enabled = bool(
         pair_tp_enabled
         and (
@@ -2144,7 +2135,6 @@ def _temp_hedge_combo_meta(first_leg: dict) -> dict:
         "portfolio_sl_ratio": portfolio_sl_ratio,
         "portfolio_sl_amount": portfolio_sl_amount,
         "naked_leg_max_minutes": naked_leg_max_minutes,
-        "naked_reentry_cooldown_min": naked_reentry_cooldown_min,
         "require_paired_entry": require_paired_entry,
         "naked_remove_on_timeout": naked_remove_on_timeout,
         "net_exposure_band": net_exposure_band,

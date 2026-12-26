@@ -64,8 +64,6 @@ export const GRID_DEFAULTS = Object.freeze({
   hedge_adverse_max_hold_hours: 48.0,
   // 强制配对/裸腿/净敞口/组合止损兜底
   hedge_naked_leg_max_minutes: 120,
-  hedge_naked_reentry_cooldown_min: 60,
-  hedge_require_paired_entry: true,
   hedge_naked_remove_on_timeout: true,
   hedge_net_exposure_band: 0.5,
   hedge_portfolio_sl_enabled: true,

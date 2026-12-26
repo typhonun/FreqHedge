@@ -132,14 +132,6 @@ def pure_hedge_paired_entry_allowed(require, counterpart_open, counterpart_ok):
     return bool(counterpart_ok)
 
 
-def pure_hedge_naked_cooldown_active(now, until):
-    """裸腿超时后的重入冷却是否生效（纯函数）。"""
-    try:
-        return float(now) < float(until or 0.0)
-    except (TypeError, ValueError):
-        return False
-
-
 def pure_hedge_union_cap_blocked(open_pairs, pair, max_pairs):
     """两腿并集交易对数上限门禁（纯函数）：新交易对超过 max_pairs 时拒绝。"""
     try:
@@ -307,12 +299,7 @@ class HedgeGridBacktest(GridBotBase):
         self._naked_leg_max_minutes = self._safe_float(
             _combo_or_grid("hedge_naked_leg_max_minutes", 0.0)
         )
-        self._naked_reentry_cooldown_min = self._safe_float(
-            _combo_or_grid("hedge_naked_reentry_cooldown_min", 0.0)
-        )
-        self._require_paired_entry = bool(
-            _combo_or_grid("hedge_require_paired_entry", True)
-        )
+        self._require_paired_entry = True
         self._naked_remove_on_timeout = bool(
             _combo_or_grid("hedge_naked_remove_on_timeout", True)
         )
@@ -343,7 +330,6 @@ class HedgeGridBacktest(GridBotBase):
         self._pair_baseline = {}
         self._pair_closed_profit = {}
         self._pair_naked_since = {}
-        self._pair_naked_cooldown_until = {}
         self._pair_exit_reason = {}
         self._combo_active_pair = None
         self._combo_events = []
@@ -633,17 +619,6 @@ class HedgeGridBacktest(GridBotBase):
         fixed = set(self._combo_fixed_pairs_from_config())
         return not fixed or str(pair) in fixed
 
-    def _hedge_pair_in_cooldown(self, pair, current_time) -> bool:
-        key = str(pair)
-        until = self._pair_naked_cooldown_until.get(key)
-        if not until:
-            return False
-        now = self._event_timestamp(current_time) / 1000.0
-        if pure_hedge_naked_cooldown_active(now, until):
-            return True
-        self._pair_naked_cooldown_until.pop(key, None)
-        return False
-
     def _refresh_universe(self, current_time, closed_pairs=None):
         """立即刷新一帧历史扫描快照（持仓钉住、closed_pairs 被替换/移除）。"""
         self._ensure_legs()
@@ -714,7 +689,6 @@ class HedgeGridBacktest(GridBotBase):
             "portfolio_sl_ratio": self._portfolio_sl_ratio,
             "portfolio_sl_amount": self._portfolio_sl_amount,
             "naked_leg_max_minutes": self._naked_leg_max_minutes,
-            "naked_reentry_cooldown_min": self._naked_reentry_cooldown_min,
             "require_paired_entry": self._require_paired_entry,
             "naked_remove_on_timeout": self._naked_remove_on_timeout,
             "net_exposure_band": self._net_exposure_band,
@@ -804,11 +778,6 @@ class HedgeGridBacktest(GridBotBase):
         """裸腿超时：单腿持仓超过 hedge_naked_leg_max_minutes 强制平仓（不换币）。"""
         # 立即清除裸腿计时，避免平仓后重开被旧时间戳再次判超时
         self._pair_naked_since.pop(pair, None)
-        if self._naked_reentry_cooldown_min > 0:
-            now_sec = self._event_timestamp(current_time) / 1000.0
-            self._pair_naked_cooldown_until[pair] = (
-                now_sec + self._naked_reentry_cooldown_min * 60.0
-            )
         open_count = open_counts.get(pair, 0)
         event = {
             "index": len(self._combo_events) + 1,
@@ -1299,9 +1268,6 @@ class HedgeGridBacktest(GridBotBase):
         if not self._pair_allowed(pair):
             if _os.environ.get("GRID_CONFIRM_DEBUG") == "1":
                 logger.info(f"[HedgeGrid] [DBG] {pair} side={side} 拒绝: pair_allowed=False wl={sorted(self._combo_current_whitelist() or [])} t={current_time}")
-            return False
-        if self._hedge_pair_in_cooldown(pair, current_time):
-            logger.info(f"[HedgeGrid] 裸腿重入冷却中，拒绝新开仓 {pair}")
             return False
         # max_pairs 语义 = 两腿并集同时持有的对冲交易对数上限
         open_pairs = self._combo_open_pair_set()

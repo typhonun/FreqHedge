@@ -180,16 +180,6 @@ class HedgeRiskService:
         return value if value > 0 else 0.0
 
     @classmethod
-    def _naked_reentry_cooldown_minutes(cls, legs: dict) -> float:
-        try:
-            value = float(
-                cls._cfg_value(legs, "hedge_naked_reentry_cooldown_min", 0) or 0
-            )
-        except (TypeError, ValueError):
-            value = 0.0
-        return value if value > 0 else 0.0
-
-    @classmethod
     def _group_leg_state(cls, legs: dict) -> tuple[set, set, dict]:
         """返回 (long_open_pairs, short_open_pairs, exposure_by_pair)。
 
@@ -667,13 +657,6 @@ class HedgeRiskService:
         cls._force_exit_pair(bot.get("id"), pair, f"hedge_naked_timeout_{group}")
         cls._wait_pair_closed(bot.get("id"), pair)
         cls._clear_naked(group, pair)
-        # 裸腿超时后设置该对重入冷却，避免平仓后立刻重开再次超时
-        cooldown_min = cls._naked_reentry_cooldown_minutes(legs)
-        if cooldown_min > 0:
-            cls._save_round(
-                f"hedge_pair_naked_cooldown_{group}_{pair}",
-                {"until": now + cooldown_min * 60.0, "side": open_side},
-            )
         # 裸腿超时后默认把该对从白名单移除/轮换，避免反复单腿循环
         if bool(cls._cfg_value(legs, "hedge_naked_remove_on_timeout", True)):
             try:
@@ -691,7 +674,7 @@ class HedgeRiskService:
 
     @classmethod
     def _clear_group_naked(cls, group: str, legs: dict):
-        """清理组内所有裸腿计时/冷却残留，避免平仓后重开立即被判超时。"""
+        """清理组内所有裸腿计时残留，避免平仓后重开立即被判超时。"""
         try:
             pairs = set()
             for side in ("long", "short"):

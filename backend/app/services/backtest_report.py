@@ -2490,10 +2490,6 @@ def _cfg_grid_rows(configured_grid: dict, effective_grid: dict) -> list[dict]:
         row("单腿保证金上限(%)", lambda g: hedge_leg_guard(g, "hedge_leg_max_margin_ratio", "%")),
         row("逆势最长持有(h)", lambda g: hedge_leg_guard(g, "hedge_adverse_max_hold_hours", "h")),
         row("裸腿超时(分钟)", lambda g: hedge_leg_guard(g, "hedge_naked_leg_max_minutes", "min")),
-        row("裸腿重入冷却(分钟)", lambda g: hedge_leg_guard(g, "hedge_naked_reentry_cooldown_min", "min")),
-        row("成对开仓", lambda g: _cfg_bool_text(
-            g.get("hedge_require_paired_entry") if isinstance(g, dict) else None
-        )),
         row("裸腿超时换出该对", lambda g: _cfg_bool_text(
             g.get("hedge_naked_remove_on_timeout") if isinstance(g, dict) else None
         )),
@@ -2802,32 +2798,6 @@ def _build_strategy_config_summary(
                 "note": "同一交易对仅单腿持仓超时 → 平掉裸腿（强制配对）",
             },
             {
-                "label": "裸腿重入冷却(分钟)",
-                "configured": _cfg_value(
-                    _leg_grid_value("hedge_naked_reentry_cooldown_min")
-                ),
-                "effective": _cfg_value(
-                    combo.get(
-                        "naked_reentry_cooldown_min",
-                        hedge.get("naked_reentry_cooldown_min"),
-                    )
-                ),
-                "note": "裸腿超时平仓后冷却期内禁止该对重新开仓",
-            },
-            {
-                "label": "成对开仓",
-                "configured": _cfg_bool_text(
-                    _leg_grid_value("hedge_require_paired_entry", True)
-                ),
-                "effective": _cfg_bool_text(
-                    combo.get(
-                        "require_paired_entry",
-                        hedge.get("require_paired_entry", True),
-                    )
-                ),
-                "note": "跳过腿方向性入场过滤，回测要求对侧同时可入场",
-            },
-            {
                 "label": "裸腿超时换出该对",
                 "configured": _cfg_bool_text(
                     _leg_grid_value("hedge_naked_remove_on_timeout", True)
@@ -3034,8 +3004,6 @@ def _build_backtest_report_text(job) -> str:
             f"- 对冲组合止盈换币: {'已启用' if portfolio_tp_switch else '未启用'}",
             f"- {_tp_desc('portfolio_sl', portfolio_sl_enabled, '对冲组合止损')}",
             f"- 裸腿超时: {_report_number(hedge_meta.get('naked_leg_max_minutes'), 0)} 分钟；"
-            f"重入冷却: {_report_number(hedge_meta.get('naked_reentry_cooldown_min'), 0)} 分钟；"
-            f"成对开仓: {'开启' if hedge_meta.get('require_paired_entry', True) else '关闭'}；"
             f"超时换出: {'开启' if hedge_meta.get('naked_remove_on_timeout', True) else '关闭'}；"
             f"净敞口带: {_report_number(hedge_meta.get('net_exposure_band'), 2)}",
             f"- 单币对冲止盈平仓: {'已启用' if pair_tp_enabled else '未启用'}",
