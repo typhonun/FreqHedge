@@ -374,6 +374,127 @@
           </div>
         </div>
 
+        <!-- 对冲止盈与止损（单币 / 组合两级，开关 + 参数卡片并排） -->
+        <div v-if="isScanner && isHedgeMode" class="hedge-config">
+          <div class="form-row hedge-config__switches">
+            <el-form-item label="单币对冲止盈" class="form-item-half">
+              <div class="input-with-icon">
+                <el-switch v-model="config.grid.hedge_pair_tp_enabled" />
+                <el-tooltip placement="top" effect="dark" content="同一交易对多空两腿合并的本轮净利（本轮已实现+浮盈）达到阈值时，市价全平该交易对双腿">
+                  <el-icon class="section-label__info"><InfoFilled /></el-icon>
+                </el-tooltip>
+              </div>
+            </el-form-item>
+            <el-form-item label="对冲组合止盈" class="form-item-half">
+              <div class="input-with-icon">
+                <el-switch v-model="config.grid.hedge_portfolio_tp_enabled" />
+                <el-tooltip placement="top" effect="dark" content="整个对冲组合所有交易对合并的本轮净利达到阈值时，市价全平全部持仓">
+                  <el-icon class="section-label__info"><InfoFilled /></el-icon>
+                </el-tooltip>
+              </div>
+            </el-form-item>
+            <el-form-item label="对冲组合止损" class="form-item-half">
+              <div class="input-with-icon">
+                <el-switch v-model="config.grid.hedge_portfolio_sl_enabled" />
+                <el-tooltip placement="top" effect="dark" content="整个对冲组合本轮亏损达到阈值时，市价全平全部持仓（尾部兜底，不换币）">
+                  <el-icon class="section-label__info"><InfoFilled /></el-icon>
+                </el-tooltip>
+              </div>
+            </el-form-item>
+          </div>
+
+          <div
+            v-if="config.grid.hedge_pair_tp_enabled || config.grid.hedge_portfolio_tp_enabled || config.grid.hedge_portfolio_sl_enabled"
+            class="hedge-config__grid"
+          >
+            <div v-if="config.grid.hedge_pair_tp_enabled" class="hedge-tp-card">
+              <div class="hedge-tp-card__title">单币对冲止盈</div>
+              <div class="hedge-tp-card__row">
+                <el-radio-group v-model="config.grid.hedge_pair_tp_mode" size="small">
+                  <el-radio-button value="ratio">收益率 (%)</el-radio-button>
+                  <el-radio-button value="amount">金额 (USDT)</el-radio-button>
+                </el-radio-group>
+              </div>
+              <div class="hedge-tp-card__row">
+                <span class="smart-label hedge-tp-card__label">止盈阈值</span>
+                <el-input-number
+                  v-if="config.grid.hedge_pair_tp_mode === 'amount'"
+                  v-model="config.grid.hedge_pair_tp_amount"
+                  :min="0.1" :step="1" :precision="2"
+                  controls-position="right" class="num-input"
+                />
+                <el-input-number
+                  v-else
+                  v-model="config.grid.hedge_pair_tp_ratio"
+                  :min="0.1" :step="0.5" :precision="2"
+                  controls-position="right" class="num-input"
+                />
+                <span class="unit-text">{{ config.grid.hedge_pair_tp_mode === 'amount' ? 'USDT' : '%' }}</span>
+              </div>
+              <div class="hedge-tp-card__row">
+                <span class="smart-label hedge-tp-card__label">达标后换币</span>
+                <el-switch v-model="config.grid.hedge_pair_tp_switch" />
+              </div>
+            </div>
+
+            <div v-if="config.grid.hedge_portfolio_tp_enabled" class="hedge-tp-card">
+              <div class="hedge-tp-card__title">对冲组合止盈</div>
+              <div class="hedge-tp-card__row">
+                <el-radio-group v-model="config.grid.hedge_portfolio_tp_mode" size="small">
+                  <el-radio-button value="ratio">收益率 (%)</el-radio-button>
+                  <el-radio-button value="amount">金额 (USDT)</el-radio-button>
+                </el-radio-group>
+              </div>
+              <div class="hedge-tp-card__row">
+                <span class="smart-label hedge-tp-card__label">止盈阈值</span>
+                <el-input-number
+                  v-if="config.grid.hedge_portfolio_tp_mode === 'amount'"
+                  v-model="config.grid.hedge_portfolio_tp_amount"
+                  :min="0.1" :step="1" :precision="2"
+                  controls-position="right" class="num-input"
+                />
+                <el-input-number
+                  v-else
+                  v-model="config.grid.hedge_portfolio_tp_ratio"
+                  :min="0.1" :step="0.5" :precision="2"
+                  controls-position="right" class="num-input"
+                />
+                <span class="unit-text">{{ config.grid.hedge_portfolio_tp_mode === 'amount' ? 'USDT' : '%' }}</span>
+              </div>
+              <div class="hedge-tp-card__row">
+                <span class="smart-label hedge-tp-card__label">达标后换币</span>
+                <el-switch v-model="config.grid.hedge_portfolio_tp_switch" />
+              </div>
+            </div>
+
+            <div v-if="config.grid.hedge_portfolio_sl_enabled" class="hedge-tp-card">
+              <div class="hedge-tp-card__title">对冲组合止损（尾部兜底）</div>
+              <div class="hedge-tp-card__row">
+                <el-radio-group v-model="config.grid.hedge_portfolio_sl_mode" size="small">
+                  <el-radio-button value="ratio">收益率 (%)</el-radio-button>
+                  <el-radio-button value="amount">金额 (USDT)</el-radio-button>
+                </el-radio-group>
+              </div>
+              <div class="hedge-tp-card__row">
+                <span class="smart-label hedge-tp-card__label">止损阈值</span>
+                <el-input-number
+                  v-if="config.grid.hedge_portfolio_sl_mode === 'amount'"
+                  v-model="config.grid.hedge_portfolio_sl_amount"
+                  :min="0.1" :step="10" :precision="2"
+                  controls-position="right" class="num-input"
+                />
+                <el-input-number
+                  v-else
+                  v-model="config.grid.hedge_portfolio_sl_ratio"
+                  :min="0.1" :step="1" :precision="2"
+                  controls-position="right" class="num-input"
+                />
+                <span class="unit-text">{{ config.grid.hedge_portfolio_sl_mode === 'amount' ? 'USDT' : '%' }}</span>
+              </div>
+            </div>
+          </div>
+        </div>
+
         <!-- 行2（所有模式）：超时释放一格 -->
         <div class="form-row">
           <el-form-item label="超时释放" class="form-item-half">
@@ -538,125 +659,6 @@
               </el-tooltip>
             </div>
           </el-form-item>
-        </div>
-
-        <!-- 对冲止盈与换币（单币 / 组合两级，开关 + 参数卡片并排） -->
-        <div v-if="isScanner && isHedgeMode" class="hedge-config">
-          <div class="form-row hedge-config__switches">
-            <el-form-item label="单币对冲止盈" class="form-item-half">
-              <div class="input-with-icon">
-                <el-switch v-model="config.grid.hedge_pair_tp_enabled" />
-                <el-tooltip placement="top" effect="dark" content="同一交易对多空两腿合并的本轮净利（本轮已实现+浮盈）达到阈值时，市价全平该交易对双腿">
-                  <el-icon class="section-label__info"><InfoFilled /></el-icon>
-                </el-tooltip>
-              </div>
-            </el-form-item>
-            <el-form-item label="对冲组合止盈" class="form-item-half">
-              <div class="input-with-icon">
-                <el-switch v-model="config.grid.hedge_portfolio_tp_enabled" />
-                <el-tooltip placement="top" effect="dark" content="整个对冲组合所有交易对合并的本轮净利达到阈值时，市价全平全部持仓">
-                  <el-icon class="section-label__info"><InfoFilled /></el-icon>
-                </el-tooltip>
-              </div>
-            </el-form-item>
-          </div>
-
-          <div
-            v-if="config.grid.hedge_pair_tp_enabled || config.grid.hedge_portfolio_tp_enabled || config.grid.hedge_portfolio_sl_enabled"
-            class="hedge-config__grid"
-          >
-            <div v-if="config.grid.hedge_pair_tp_enabled" class="hedge-tp-card">
-              <div class="hedge-tp-card__title">单币对冲止盈</div>
-              <div class="hedge-tp-card__row">
-                <el-radio-group v-model="config.grid.hedge_pair_tp_mode" size="small">
-                  <el-radio-button value="ratio">收益率 (%)</el-radio-button>
-                  <el-radio-button value="amount">金额 (USDT)</el-radio-button>
-                </el-radio-group>
-              </div>
-              <div class="hedge-tp-card__row">
-                <span class="smart-label hedge-tp-card__label">止盈阈值</span>
-                <el-input-number
-                  v-if="config.grid.hedge_pair_tp_mode === 'amount'"
-                  v-model="config.grid.hedge_pair_tp_amount"
-                  :min="0.1" :step="1" :precision="2"
-                  controls-position="right" class="num-input"
-                />
-                <el-input-number
-                  v-else
-                  v-model="config.grid.hedge_pair_tp_ratio"
-                  :min="0.1" :step="0.5" :precision="2"
-                  controls-position="right" class="num-input"
-                />
-                <span class="unit-text">{{ config.grid.hedge_pair_tp_mode === 'amount' ? 'USDT' : '%' }}</span>
-              </div>
-              <div class="hedge-tp-card__row">
-                <span class="smart-label hedge-tp-card__label">达标后换币</span>
-                <el-switch v-model="config.grid.hedge_pair_tp_switch" />
-              </div>
-            </div>
-
-            <div v-if="config.grid.hedge_portfolio_tp_enabled" class="hedge-tp-card">
-              <div class="hedge-tp-card__title">对冲组合止盈</div>
-              <div class="hedge-tp-card__row">
-                <el-radio-group v-model="config.grid.hedge_portfolio_tp_mode" size="small">
-                  <el-radio-button value="ratio">收益率 (%)</el-radio-button>
-                  <el-radio-button value="amount">金额 (USDT)</el-radio-button>
-                </el-radio-group>
-              </div>
-              <div class="hedge-tp-card__row">
-                <span class="smart-label hedge-tp-card__label">止盈阈值</span>
-                <el-input-number
-                  v-if="config.grid.hedge_portfolio_tp_mode === 'amount'"
-                  v-model="config.grid.hedge_portfolio_tp_amount"
-                  :min="0.1" :step="1" :precision="2"
-                  controls-position="right" class="num-input"
-                />
-                <el-input-number
-                  v-else
-                  v-model="config.grid.hedge_portfolio_tp_ratio"
-                  :min="0.1" :step="0.5" :precision="2"
-                  controls-position="right" class="num-input"
-                />
-                <span class="unit-text">{{ config.grid.hedge_portfolio_tp_mode === 'amount' ? 'USDT' : '%' }}</span>
-              </div>
-              <div class="hedge-tp-card__row">
-                <span class="smart-label hedge-tp-card__label">达标后换币</span>
-                <el-switch v-model="config.grid.hedge_portfolio_tp_switch" />
-              </div>
-            </div>
-
-            <div class="hedge-tp-card">
-              <div class="hedge-tp-card__title">对冲组合止损（尾部兜底）</div>
-              <div class="hedge-tp-card__row">
-                <span class="smart-label hedge-tp-card__label">启用</span>
-                <el-switch v-model="config.grid.hedge_portfolio_sl_enabled" />
-              </div>
-              <template v-if="config.grid.hedge_portfolio_sl_enabled">
-                <div class="hedge-tp-card__row">
-                  <el-radio-group v-model="config.grid.hedge_portfolio_sl_mode" size="small">
-                    <el-radio-button value="ratio">收益率 (%)</el-radio-button>
-                    <el-radio-button value="amount">金额 (USDT)</el-radio-button>
-                  </el-radio-group>
-                </div>
-                <div class="hedge-tp-card__row">
-                  <span class="smart-label hedge-tp-card__label">止损阈值</span>
-                  <el-input-number
-                    v-if="config.grid.hedge_portfolio_sl_mode === 'amount'"
-                    v-model="config.grid.hedge_portfolio_sl_amount"
-                    :min="0.1" :step="10" :precision="2"
-                    controls-position="right" class="num-input"
-                  />
-                  <el-input-number
-                    v-else
-                    v-model="config.grid.hedge_portfolio_sl_ratio"
-                    :min="0.1" :step="1" :precision="2"
-                    controls-position="right" class="num-input"
-                  />
-                  <span class="unit-text">{{ config.grid.hedge_portfolio_sl_mode === 'amount' ? 'USDT' : '%' }}</span>
-                </div>
-              </template>
-            </div>
-          </div>
         </div>
 
         <!-- 对冲换币：定时轮换 + 成本门 -->
@@ -1788,7 +1790,7 @@ watch(
         delete g.hedge_joint_switch
       }
       if (g.hedge_portfolio_tp_switch == null) g.hedge_portfolio_tp_switch = false
-      if (g.hedge_pair_tp_enabled == null) g.hedge_pair_tp_enabled = true
+      if (g.hedge_pair_tp_enabled == null) g.hedge_pair_tp_enabled = false
       if (!g.hedge_pair_tp_mode) g.hedge_pair_tp_mode = 'ratio'
       if (g.hedge_pair_tp_ratio == null) g.hedge_pair_tp_ratio = 3.0
       if (g.hedge_pair_tp_amount == null) g.hedge_pair_tp_amount = 10
@@ -1805,7 +1807,7 @@ watch(
       if (g.hedge_naked_leg_max_minutes == null) g.hedge_naked_leg_max_minutes = 120
       if (g.hedge_naked_remove_on_timeout == null) g.hedge_naked_remove_on_timeout = true
       if (g.hedge_net_exposure_band == null) g.hedge_net_exposure_band = 0.5
-      if (g.hedge_portfolio_sl_enabled == null) g.hedge_portfolio_sl_enabled = true
+      if (g.hedge_portfolio_sl_enabled == null) g.hedge_portfolio_sl_enabled = false
       if (!g.hedge_portfolio_sl_mode) g.hedge_portfolio_sl_mode = 'ratio'
       if (g.hedge_portfolio_sl_ratio == null) g.hedge_portfolio_sl_ratio = 8.0
       if (g.hedge_portfolio_sl_amount == null) g.hedge_portfolio_sl_amount = 80

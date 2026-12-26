@@ -354,7 +354,7 @@ export function useBotSaveFlow(deps) {
       if (g.hedge_naked_leg_max_minutes == null) g.hedge_naked_leg_max_minutes = 120
       if (g.hedge_naked_remove_on_timeout == null) g.hedge_naked_remove_on_timeout = true
       if (g.hedge_net_exposure_band == null) g.hedge_net_exposure_band = 0.5
-      if (g.hedge_portfolio_sl_enabled == null) g.hedge_portfolio_sl_enabled = true
+      if (g.hedge_portfolio_sl_enabled == null) g.hedge_portfolio_sl_enabled = false
       if (!g.hedge_portfolio_sl_mode) g.hedge_portfolio_sl_mode = 'ratio'
       if (g.hedge_portfolio_sl_ratio == null) g.hedge_portfolio_sl_ratio = 8.0
       if (g.hedge_portfolio_sl_amount == null) g.hedge_portfolio_sl_amount = 80

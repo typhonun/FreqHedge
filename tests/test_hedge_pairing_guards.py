@@ -376,7 +376,7 @@ def test_hedge_guard_and_pairing_defaults():
     assert GRID_DEFAULTS["hedge_adverse_max_hold_hours"] == 48.0
     assert GRID_DEFAULTS["hedge_naked_leg_max_minutes"] == 120
     assert GRID_DEFAULTS["hedge_net_exposure_band"] == 0.5
-    assert GRID_DEFAULTS["hedge_portfolio_sl_enabled"] is True
+    assert GRID_DEFAULTS["hedge_portfolio_sl_enabled"] is False
     assert GRID_DEFAULTS["hedge_portfolio_sl_ratio"] == 8.0
     assert "hedge_naked_reentry_cooldown_min" not in GRID_DEFAULTS
     assert "hedge_require_paired_entry" not in GRID_DEFAULTS

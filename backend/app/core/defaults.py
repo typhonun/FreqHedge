@@ -145,7 +145,7 @@ GRID_DEFAULTS = {
 
     # ★ 对冲专用止盈（与外部 combo 联合止盈解耦，Phase 0）
     # 单币对冲止盈：同一交易对多空两腿合并的本轮净利达标 → 平该对并可选换币
-    "hedge_pair_tp_enabled": True,      # 主推：单对止盈 + 定时换币
+    "hedge_pair_tp_enabled": False,     # 单对止盈（默认关闭）
     "hedge_pair_tp_mode": "ratio",      # 'ratio'（相对该对分配资金%）| 'amount'（USDT）
     "hedge_pair_tp_ratio": 3.0,
     "hedge_pair_tp_amount": 10,
@@ -171,7 +171,7 @@ GRID_DEFAULTS = {
     "hedge_naked_leg_max_minutes": 120,        # 裸腿超时分钟（0=关闭）
     "hedge_naked_remove_on_timeout": True,     # 裸腿超时后从白名单移除/轮换该对（否则仅平仓不换出）
     "hedge_net_exposure_band": 0.5,            # 单对净敞口容忍带 0~1（超带禁止超重侧加仓；0=关闭）
-    "hedge_portfolio_sl_enabled": True,        # 组合止损兜底（整组本轮亏损达阈值 → 全平）
+    "hedge_portfolio_sl_enabled": False,       # 组合止损兜底（整组本轮亏损达阈值 → 全平，默认关闭）
     "hedge_portfolio_sl_mode": "ratio",        # 'ratio'（相对组合总资金%）| 'amount'（USDT）
     "hedge_portfolio_sl_ratio": 8.0,
     "hedge_portfolio_sl_amount": 80,

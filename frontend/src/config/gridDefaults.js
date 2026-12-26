@@ -45,7 +45,7 @@ export const GRID_DEFAULTS = Object.freeze({
   hedge_group: '',       // 对冲组名（主配置名称）
   hedge_peer_id: null,   // 对侧机器人 bot_id
   // ★ 对冲专用止盈（与外部 combo 联合止盈解耦）
-  hedge_pair_tp_enabled: true,    // 单币对冲止盈（主推）：同交易对多空合并本轮净利达标
+  hedge_pair_tp_enabled: false,   // 单币对冲止盈：同交易对多空合并本轮净利达标
   hedge_pair_tp_mode: 'ratio',    // 'ratio' | 'amount'
   hedge_pair_tp_ratio: 3.0,
   hedge_pair_tp_amount: 10,
@@ -66,7 +66,7 @@ export const GRID_DEFAULTS = Object.freeze({
   hedge_naked_leg_max_minutes: 120,
   hedge_naked_remove_on_timeout: true,
   hedge_net_exposure_band: 0.5,
-  hedge_portfolio_sl_enabled: true,
+  hedge_portfolio_sl_enabled: false,
   hedge_portfolio_sl_mode: 'ratio',
   hedge_portfolio_sl_ratio: 8.0,
   hedge_portfolio_sl_amount: 80,

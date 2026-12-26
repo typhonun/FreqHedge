@@ -127,10 +127,11 @@ def test_pure_hedge_should_timed_scan_only_long_leg():
     assert fn("g1", True) is False
 
 
-def test_grid_defaults_recommend_pair_tp_and_timed_swap():
-    # 主推单对止盈 + 定时换币；组合止盈默认关闭作为兜底
-    assert GRID_DEFAULTS["hedge_pair_tp_enabled"] is True
+def test_grid_defaults_hedge_tp_sl_disabled_by_default():
+    # 单币/组合止盈与组合止损默认均关闭
+    assert GRID_DEFAULTS["hedge_pair_tp_enabled"] is False
     assert GRID_DEFAULTS["hedge_pair_tp_switch"] is True
     assert GRID_DEFAULTS["hedge_portfolio_tp_enabled"] is False
     assert GRID_DEFAULTS["hedge_portfolio_tp_switch"] is False
+    assert GRID_DEFAULTS["hedge_portfolio_sl_enabled"] is False
     assert GRID_DEFAULTS["dynamic_whitelist_interval_hours"] == 2
