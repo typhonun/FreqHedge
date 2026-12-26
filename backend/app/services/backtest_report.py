@@ -3130,7 +3130,7 @@ def _build_backtest_report_text(job) -> str:
         _normalized_exit_rows(strategy, parsed),
         "退出原因",
     )
-    lines.append("- 说明: force_exit 为回测结束时未平仓位的强制平仓（非策略主动退出）")
+    lines.append("- 说明: force_exit 为回测结束时未平仓位的强制平仓")
     left_open_rows = _normalized_left_open_rows(strategy)
     if left_open_rows:
         _append_group_stats(

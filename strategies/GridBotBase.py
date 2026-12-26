@@ -331,6 +331,75 @@ def pure_grid_time_stop_cfg(grid, guard):
     return {}
 
 
+def pure_hedge_adjust_bounds_for_price(
+    lower,
+    upper,
+    price,
+    *,
+    step=0.0,
+    trailing_up=False,
+    trailing_down=False,
+    geometric=False,
+    ratio=0.0,
+    allow_reanchor=False,
+):
+    """对冲共享区间按现价做追踪平移/补腿重锚（纯函数）。
+
+    返回 (new_lower, new_upper, action)；action ∈ {"", "trailing_up",
+    "trailing_down", "repair_reanchor"}。
+    """
+    try:
+        lo = float(lower or 0.0)
+        hi = float(upper or 0.0)
+        px = float(price or 0.0)
+        step = float(step or 0.0)
+        ratio = float(ratio or 0.0)
+    except (TypeError, ValueError):
+        return lower, upper, ""
+    if not (
+        np.isfinite(lo) and np.isfinite(hi) and np.isfinite(px)
+        and px > 0 and lo > 0 and hi > lo
+    ):
+        return lower, upper, ""
+
+    action = ""
+    if geometric and np.isfinite(ratio) and ratio > 1:
+        if trailing_up and px > hi + hi * (ratio - 1) * 0.5:
+            n = max(1, math.ceil(math.log(px / hi) / math.log(ratio) - 1e-12))
+            factor = ratio ** n
+            lo *= factor
+            hi *= factor
+            action = "trailing_up"
+        elif trailing_down and px < lo - lo * (1 - 1 / ratio) * 0.5:
+            n = max(1, math.ceil(math.log(lo / px) / math.log(ratio) - 1e-12))
+            factor = ratio ** n
+            lo /= factor
+            hi /= factor
+            action = "trailing_down"
+    elif step > 0:
+        if trailing_up and px > hi + step * 0.5:
+            n = int((px - hi) / step) + 1
+            lo += n * step
+            hi += n * step
+            action = "trailing_up"
+        elif trailing_down and px < lo - step * 0.5:
+            n = int((lo - px) / step) + 1
+            lo -= n * step
+            hi -= n * step
+            action = "trailing_down"
+
+    if not action and (px < lo or px > hi) and allow_reanchor:
+        width = hi - lo
+        if width > 0:
+            lo = px - width * 0.5
+            hi = px + width * 0.5
+            action = "repair_reanchor"
+
+    if lo <= 0 or hi <= lo:
+        return lower, upper, ""
+    return lo, hi, action
+
+
 def pure_hedge_entry_filter_bypass(grid):
     """对冲成对开仓模式：跳过腿方向性入场过滤（纯函数）。"""
     if not isinstance(grid, dict) or not bool(grid.get("hedge_mode")):
@@ -1624,6 +1693,11 @@ class GridBotBase(DcaTpBotBase):
         else:
             runtime = self._runtime_grid_bounds(pair)
             dyn_lower, dyn_upper = runtime
+        # 对冲模式：以两腿共享动态区间为基准，避免两腿各自追踪错位
+        if self._hedge_shared_bounds_enabled() and pair:
+            shared = self._get_hedge_shared_bounds(pair)
+            if shared:
+                dyn_lower, dyn_upper = shared
         step = self._get_grid_step_for_bounds(dyn_lower, dyn_upper)
 
         if step <= 0:
@@ -1713,6 +1787,10 @@ class GridBotBase(DcaTpBotBase):
                 })
 
             self._set_bot_grid_runtime(dyn_lower, dyn_upper, **runtime_state)
+            if self._hedge_shared_bounds_enabled() and pair:
+                self._set_hedge_shared_bounds(
+                    pair, dyn_lower, dyn_upper, source="trailing", trade=trade
+                )
             return True
         return False
 
@@ -3600,6 +3678,129 @@ class GridBotBase(DcaTpBotBase):
     def _clear_hedge_reentry(self, pair):
         self._hedge_reentry_pending.pop(str(pair or ""), None)
 
+    # ── 对冲共享动态区间（两腿共享 bounds；仅 hedge_mode 生效）──────────
+    def _hedge_shared_bounds_enabled(self) -> bool:
+        g = self._grid_cfg()
+        return bool(isinstance(g, dict) and g.get("hedge_mode"))
+
+    def _hedge_pair_bounds_kv_key(self, pair) -> str:
+        grp = str(self._hedge_group() or "")
+        return f"hedge_pair_bounds_{grp}_{pair}"
+
+    def _get_hedge_shared_bounds(self, pair):
+        if not self._hedge_shared_bounds_enabled() or not pair:
+            return None
+        pair_key = str(pair)
+        store = getattr(self, "_hedge_shared_bounds", None)
+        if isinstance(store, dict):
+            value = store.get(pair_key)
+            if isinstance(value, dict):
+                try:
+                    lo = float(value.get("lower") or 0.0)
+                    hi = float(value.get("upper") or 0.0)
+                    if lo > 0 and hi > lo:
+                        return lo, hi
+                except (TypeError, ValueError):
+                    pass
+            return None
+        try:
+            from core.config_manager import ConfigManager
+            data = ConfigManager.get_bot_kv(self._hedge_pair_bounds_kv_key(pair_key))
+            if isinstance(data, dict):
+                lo = float(data.get("lower") or 0.0)
+                hi = float(data.get("upper") or 0.0)
+                if lo > 0 and hi > lo:
+                    return lo, hi
+        except Exception:
+            pass
+        return None
+
+    def _set_hedge_shared_bounds(self, pair, lower, upper, source="", trade=None):
+        if not self._hedge_shared_bounds_enabled() or not pair:
+            return
+        try:
+            lo = float(lower)
+            hi = float(upper)
+        except (TypeError, ValueError):
+            return
+        if not (np.isfinite(lo) and np.isfinite(hi) and lo > 0 and hi > lo):
+            return
+        pair_key = str(pair)
+        payload = {
+            "lower": lo,
+            "upper": hi,
+            "source": str(source or ""),
+            "pair": pair_key,
+            "updated_at": time.time(),
+        }
+        store = getattr(self, "_hedge_shared_bounds", None)
+        if isinstance(store, dict):
+            # 回测：两腿引擎共享同一内存字典，不写全局 KV，避免跨回测污染
+            store[pair_key] = payload
+        else:
+            try:
+                from core.config_manager import ConfigManager
+                ConfigManager.set_bot_kv(
+                    self._hedge_pair_bounds_kv_key(pair_key), payload
+                )
+            except Exception:
+                pass
+    def _sync_trade_bounds_from_hedge_shared(self, trade):
+        """实盘跨进程：对侧腿更新共享区间后，本腿持仓在下一根 K 线对齐。"""
+        if not self._hedge_shared_bounds_enabled():
+            return False
+        pair = str(getattr(trade, "pair", "") or "")
+        shared = self._get_hedge_shared_bounds(pair)
+        if not shared:
+            return False
+        lo, hi = shared
+        cur_lo = self._get_float(trade, "grid_dyn_lower", 0.0)
+        cur_hi = self._get_float(trade, "grid_dyn_upper", 0.0)
+        if cur_lo > 0 and cur_hi > cur_lo and abs(cur_lo - lo) < 1e-9 and abs(cur_hi - hi) < 1e-9:
+            return False
+        self._set(trade, "grid_dyn_lower", lo)
+        self._set(trade, "grid_dyn_upper", hi)
+        anchor_levels = self._grid_anchor_levels(trade, lo, hi)
+        if anchor_levels:
+            _, _, next_add_p, next_reduce_p = anchor_levels
+            self._set(trade, "grid_next_add_price", next_add_p)
+            self._set(trade, "grid_next_reduce_price", next_reduce_p)
+        logger.info(
+            f"{GRID_TAG} 对齐对冲共享区间 | pair={pair} | 区间=[{lo:.4f}, {hi:.4f}]"
+        )
+        return True
+
+    def _hedge_prepare_entry_bounds(self, pair, price, repair: bool, current_time=None):
+        """对冲入场前：取共享区间；追踪平移/补腿重锚使其包含现价。"""
+        shared = self._get_hedge_shared_bounds(pair)
+        if shared is None:
+            historical = self._historical_bounds_at(pair, current_time)
+            base = historical or self._runtime_grid_bounds(pair)
+            if not (base and base[0] > 0 and base[1] > base[0]):
+                return None
+            shared = (float(base[0]), float(base[1]))
+            self._set_hedge_shared_bounds(pair, shared[0], shared[1], source="init")
+        lo, hi = shared
+        g = self._grid_cfg()
+        trailing_up = bool(g.get("trailing_up", False))
+        trailing_down = bool(g.get("trailing_down", False))
+        step = self._get_grid_step_for_bounds(lo, hi)
+        geometric = str(g.get("spacing_algo", "arithmetic")).lower() == "geometric"
+        count = self._cfg_int(g, "grid_count", 0)
+        ratio = (hi / lo) ** (1.0 / count) if geometric and count > 0 and lo > 0 else 0.0
+        new_lo, new_hi, action = pure_hedge_adjust_bounds_for_price(
+            lo, hi, price,
+            step=step, trailing_up=trailing_up, trailing_down=trailing_down,
+            geometric=geometric, ratio=ratio, allow_reanchor=repair,
+        )
+        if action:
+            self._set_hedge_shared_bounds(pair, new_lo, new_hi, source=action)
+            logger.info(
+                f"{GRID_TAG} 对冲共享区间调整 | pair={pair} | action={action} | "
+                f"现价={price:.4f} | 新区间=[{new_lo:.4f}, {new_hi:.4f}]"
+            )
+        return new_lo, new_hi
+
     def _current_full_reduce_reason(self, trade) -> str:
         """整笔平仓原因：时间止损/对冲逆势护栏输出独立标签，便于报告区分。"""
         source = self._time_stop_active.get(getattr(trade, "id", None))
@@ -3877,7 +4078,11 @@ class GridBotBase(DcaTpBotBase):
                     & (dataframe['close'] <= upper)
             )
             signal_mask = in_range
-            if self._is_backtesting() and self._hedge_immediate_reentry_enabled():
+            if self._hedge_shared_bounds_enabled():
+                # 对冲：所有有效区间K线都发信号，由 confirm_trade_entry 统一做
+                # 共享动态区间/追踪平移/补腿重锚门禁（实盘/回测一致）。
+                signal_mask = valid_bounds
+            elif self._is_backtesting() and self._hedge_immediate_reentry_enabled():
                 # 回测向量化：区间内多空都发信号（由 confirm 校验区间/立即重开标记）；
                 # 区间外只发顺势一侧（下破只发空、上破只发多），保证平仓腿在区间外
                 # 重开时不会因同根双方向调度被顺延，能在下一根 K 线立即入场。
@@ -4062,13 +4267,6 @@ class GridBotBase(DcaTpBotBase):
                 hedge_immediate and self._hedge_reentry_pending_for(pair, current_time)
             )
 
-            historical_bounds = self._historical_bounds_at(pair, current_time)
-            lower, upper = historical_bounds or self._runtime_grid_bounds(pair)
-            # 一腿 grid_reduce_full 后的立即重开标记：允许在网格区间外直接重开
-            # （否则价格离开区间后该腿会长期无法重开，形成单腿裸奔）
-            if not pure_hedge_entry_range_ok(hedge_reentry, lower, upper, rate):
-                return False
-
             try:
                 open_trades = list(Trade.get_trades_proxy(pair=pair, is_open=True))
             except Exception:
@@ -4078,6 +4276,32 @@ class GridBotBase(DcaTpBotBase):
                 for t in open_trades
             )
             if same_side_open:
+                return False
+            hedge_repair = bool(
+                self._hedge_shared_bounds_enabled()
+                and any(
+                    bool(getattr(t, "is_short", False)) != bool(self._is_short)
+                    for t in open_trades
+                )
+            )
+
+            if self._hedge_shared_bounds_enabled():
+                # 对冲共享动态区间：追踪平移/补腿重锚使区间包含现价
+                prepared_bounds = self._hedge_prepare_entry_bounds(
+                    pair, rate, repair=hedge_repair, current_time=current_time
+                )
+                if prepared_bounds is None:
+                    return False
+                lower, upper = prepared_bounds
+            else:
+                historical_bounds = self._historical_bounds_at(pair, current_time)
+                lower, upper = historical_bounds or self._runtime_grid_bounds(pair)
+
+            # 一腿 grid_reduce_full 后的立即重开标记/补腿：允许在网格区间外直接重开
+            # （补腿已先由共享区间 trailing/重锚把现价纳入区间）
+            if not pure_hedge_entry_range_ok(
+                hedge_reentry or hedge_repair, lower, upper, rate
+            ):
                 return False
 
             # ★★★ 新增：最小名义价值预校验
@@ -4197,8 +4421,6 @@ class GridBotBase(DcaTpBotBase):
 
             if not kwargs.get("_hedge_probe"):
                 self._last_candle_str[pair] = candle_str
-                if hedge_reentry:
-                    self._clear_hedge_reentry(pair)
             return True
         except Exception:
             return False
@@ -4272,6 +4494,8 @@ class GridBotBase(DcaTpBotBase):
 
             positions = self._get_grid_positions(trade)
             self._refresh_vol_step_factor(trade, current_time)
+            if self._hedge_shared_bounds_enabled():
+                self._sync_trade_bounds_from_hedge_shared(trade)
             self._check_and_apply_trailing(trade, close_price)
 
             # ★ 趋势过滤：暂停/恢复均为持久化状态机（trend_paused 存于 trade）
@@ -5243,11 +5467,27 @@ class GridBotBase(DcaTpBotBase):
                 self._set(trade, "grid_last_add_time", current_time.timestamp())
                 self._refresh_vol_step_factor(trade, current_time)
                 g = self._grid_cfg()
-                # 动态白名单新币优先使用后端预取的专属区间
-                historical_bounds = self._historical_bounds_at(pair, current_time)
-                runtime_lower, runtime_upper = (
-                        historical_bounds or self._runtime_grid_bounds(trade.pair)
-                )
+                if self._hedge_shared_bounds_enabled():
+                    # 对冲：首仓按两腿共享动态区间初始化（补腿/追踪后的区间）
+                    shared_bounds = self._get_hedge_shared_bounds(pair)
+                    if shared_bounds:
+                        runtime_lower, runtime_upper = shared_bounds
+                    else:
+                        historical_bounds = self._historical_bounds_at(pair, current_time)
+                        runtime_lower, runtime_upper = (
+                            historical_bounds or self._runtime_grid_bounds(trade.pair)
+                        )
+                        if runtime_lower > 0 and runtime_upper > runtime_lower:
+                            self._set_hedge_shared_bounds(
+                                pair, runtime_lower, runtime_upper, source="first_fill"
+                            )
+                    self._clear_hedge_reentry(pair)
+                else:
+                    # 动态白名单新币优先使用后端预取的专属区间
+                    historical_bounds = self._historical_bounds_at(pair, current_time)
+                    runtime_lower, runtime_upper = (
+                            historical_bounds or self._runtime_grid_bounds(trade.pair)
+                    )
                 self._set(trade, "grid_dyn_lower", runtime_lower)
                 self._set(trade, "grid_dyn_upper", runtime_upper)
                 step = self._get_grid_step_for_bounds(runtime_lower, runtime_upper)

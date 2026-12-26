@@ -238,6 +238,8 @@ class HedgeGridBacktest(GridBotBase):
         self._hedge_legs = {}
         self._hedge_legs_ready = False
         self._legs_identical = False
+        # 对冲两腿共享动态区间（回测内存版，等价实盘 hedge_pair_bounds KV）
+        self._hedge_shared_bounds = {}
 
         custom = (self.config or {}).get("custom_params", {}) or {}
         combo = custom.get("hedge_combo") or {}
@@ -426,6 +428,7 @@ class HedgeGridBacktest(GridBotBase):
             engine._historical_active_pair = None
             # 历史白名单演化时用两腿并集持仓对钉住，避免单腿视角导致白名单/持仓对膨胀
             engine._historical_open_pairs_override = self._combo_open_pair_set
+            engine._hedge_shared_bounds = self._hedge_shared_bounds
             self._hedge_legs[side] = engine
         if "long" not in self._hedge_legs:
             raise RuntimeError("HedgeGridBacktest 缺少 long 腿配置")

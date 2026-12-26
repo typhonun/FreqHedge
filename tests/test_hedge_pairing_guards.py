@@ -1,5 +1,6 @@
 """强制配对/裸腿/净敞口/组合止损/报告口径 测试。"""
 import ast
+import math
 from pathlib import Path
 
 import numpy as np
@@ -249,7 +250,7 @@ def _load_ast_fn(path: Path, name: str, ns=None):
         if isinstance(n, ast.FunctionDef) and n.name == name
     ]
     assert nodes, name
-    env = {"np": np}
+    env = {"np": np, "math": math}
     if ns:
         env.update(ns)
     exec(compile(ast.Module(body=nodes, type_ignores=[]), str(path), "exec"), env)  # noqa: S102
@@ -330,6 +331,48 @@ def test_pure_hedge_immediate_reentry_and_time_stop_source():
     assert cfg2["source"] == "hedge_adverse_timeout"
     assert cfg2["slot_rule"] == "max_loss"
     assert ts({}, {}) == {}
+
+
+def test_pure_hedge_adjust_bounds_for_price():
+    fn = _load_ast_fn(
+        ROOT / "strategies" / "GridBotBase.py",
+        "pure_hedge_adjust_bounds_for_price",
+    )
+    # 区间内不动
+    assert fn(100.0, 200.0, 150.0, step=5.0, trailing_up=True, trailing_down=True) == (
+        100.0, 200.0, ""
+    )
+    # 向上突破缓冲带 → 按格上移并包含现价
+    lo, hi, action = fn(
+        100.0, 200.0, 218.0, step=5.0, trailing_up=True, trailing_down=True
+    )
+    assert action == "trailing_up"
+    assert lo <= 218.0 <= hi
+    # 向下突破 → 下移
+    lo2, hi2, action2 = fn(
+        100.0, 200.0, 82.0, step=5.0, trailing_up=True, trailing_down=True
+    )
+    assert action2 == "trailing_down"
+    assert lo2 <= 82.0 <= hi2
+    # 追踪关闭且区间外：补腿重锚（保持宽度、以现价居中）
+    lo3, hi3, action3 = fn(
+        100.0, 200.0, 260.0, step=5.0, trailing_up=False, trailing_down=False,
+        allow_reanchor=True,
+    )
+    assert action3 == "repair_reanchor"
+    assert (lo3, hi3) == (210.0, 310.0)
+    # 追踪关闭且非补腿：不越界放行
+    assert fn(
+        100.0, 200.0, 260.0, step=5.0, trailing_up=False, trailing_down=False,
+        allow_reanchor=False,
+    ) == (100.0, 200.0, "")
+    # 几何网格向上追踪
+    lo4, hi4, action4 = fn(
+        100.0, 200.0, 260.0, geometric=True, ratio=1.1,
+        trailing_up=True, trailing_down=True,
+    )
+    assert action4 == "trailing_up"
+    assert lo4 <= 260.0 <= hi4
 
 
 def test_pure_hedge_naked_cooldown_active():

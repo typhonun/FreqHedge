@@ -194,6 +194,10 @@ def _clear_manual_grid_kv(bot_id: int, data: dict, previous_bot: dict | None = N
             f"hedge_pair_naked_{group}_*("
             f"{ConfigManager.delete_bot_kv_like(f'hedge_pair_naked_{group}_%')})"
         )
+        cleared.append(
+            f"hedge_pair_bounds_{group}_*("
+            f"{ConfigManager.delete_bot_kv_like(f'hedge_pair_bounds_{group}_%')})"
+        )
 
     print(f"[manual-grid] 已清理动态白名单/换币运行态 bot={bot_id}: {cleared}")
 
