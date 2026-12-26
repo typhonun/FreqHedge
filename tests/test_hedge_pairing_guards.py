@@ -303,6 +303,92 @@ def test_pure_hedge_entry_filter_bypass_and_paired_entry():
     assert paired(True, False, False) is False  # 对侧不可入场 → 拒绝单腿
 
 
+def test_pure_hedge_live_paired_entry_and_peer_ready_decision():
+    paired = _load_ast_fn(
+        ROOT / "strategies" / "GridBotBase.py", "pure_hedge_paired_entry_allowed"
+    )
+    assert paired(False, False, False) is True
+    assert paired(True, True, False) is True
+    assert paired(True, False, True) is True
+    assert paired(True, False, False) is False
+
+    decide = _load_ast_fn(
+        ROOT / "strategies" / "GridBotBase.py", "pure_hedge_peer_ready_decision"
+    )
+    # 无记录 → 未知
+    assert decide(None, "c1", 1000.0, 600.0) == (False, False, False)
+    # 对侧已持仓
+    assert decide({"open": True, "ready": False}, "c1", 1000.0, 600.0) == (True, True, True)
+    # 同 K 线 ready 值
+    assert decide({"candle": "c1", "ts": 900.0, "ready": True}, "c1", 1000.0, 600.0) == (False, True, True)
+    assert decide({"candle": "c1", "ts": 900.0, "ready": False}, "c1", 1000.0, 600.0) == (False, False, True)
+    # 不同 K 线但未过期仍采信 ready
+    assert decide({"candle": "c0", "ts": 900.0, "ready": True}, "c1", 1000.0, 600.0) == (False, True, True)
+    # 过期 → 未知
+    assert decide({"candle": "c0", "ts": 100.0, "ready": True}, "c1", 1000.0, 600.0) == (False, False, False)
+
+
+def test_live_hedge_peer_paired_entry_ok_uses_kv_readiness(kv_store):
+    import time as _time
+
+    tree = ast.parse((ROOT / "strategies" / "GridBotBase.py").read_text(encoding="utf-8"))
+    cls = next(
+        n for n in tree.body
+        if isinstance(n, ast.ClassDef) and n.name == "GridBotBase"
+    )
+    nodes = [
+        n for n in cls.body
+        if isinstance(n, ast.FunctionDef) and n.name == "_hedge_peer_paired_entry_ok"
+    ]
+    assert nodes
+    paired = _load_ast_fn(
+        ROOT / "strategies" / "GridBotBase.py", "pure_hedge_paired_entry_allowed"
+    )
+    decide = _load_ast_fn(
+        ROOT / "strategies" / "GridBotBase.py", "pure_hedge_peer_ready_decision"
+    )
+    ns = {
+        "ConfigManager": ConfigManager,
+        "time": _time,
+        "pure_hedge_peer_ready_decision": decide,
+        "pure_hedge_paired_entry_allowed": paired,
+    }
+    exec(compile(ast.Module(body=nodes, type_ignores=[]), "GridBotBase.py", "exec"), ns)  # noqa: S102
+    fn = ns["_hedge_peer_paired_entry_ok"]
+
+    class _Stub:
+        def _hedge_shared_bounds_enabled(self):
+            return True
+
+        def _hedge_group(self):
+            return "g1"
+
+        def _hedge_peer_side(self):
+            return "short"
+
+        def _hedge_entry_ready_kv_key(self, pair, side=None):
+            return f"hedge_entry_ready_g1_{side or 'long'}_{pair}"
+
+        def _hedge_ready_max_age(self):
+            return 600.0
+
+    stub = _Stub()
+    pair = "A/USDT:USDT"
+    key = "hedge_entry_ready_g1_short_A/USDT:USDT"
+
+    # 对侧未发布就绪状态 → 视为未就绪，拒绝单腿开仓
+    assert fn(stub, pair, None, "c1") is False
+    # 对侧就绪 → 允许
+    kv_store[key] = {"candle": "c1", "ts": _time.time(), "ready": True, "open": False}
+    assert fn(stub, pair, None, "c1") is True
+    # 对侧不可入场 → 拒绝
+    kv_store[key] = {"candle": "c1", "ts": _time.time(), "ready": False, "open": False}
+    assert fn(stub, pair, None, "c1") is False
+    # 对侧已持仓 → 允许（不是裸腿）
+    kv_store[key] = {"candle": "c1", "ts": 0.0, "ready": False, "open": True}
+    assert fn(stub, pair, None, "c1") is True
+
+
 def test_pure_hedge_immediate_reentry_and_time_stop_source():
     reentry = _load_ast_fn(
         ROOT / "strategies" / "GridBotBase.py",

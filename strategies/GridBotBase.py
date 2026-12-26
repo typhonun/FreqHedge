@@ -407,6 +407,35 @@ def pure_hedge_entry_filter_bypass(grid):
     return True
 
 
+def pure_hedge_paired_entry_allowed(require, counterpart_open, counterpart_ok):
+    """成对开仓门禁（纯函数）：要求成对时，对侧已持仓或对侧此刻可入场才允许。"""
+    if not require:
+        return True
+    return bool(counterpart_open) or bool(counterpart_ok)
+
+
+def pure_hedge_peer_ready_decision(record, candle_str, now, max_age_secs):
+    """解析对侧就绪记录 → (counterpart_open, counterpart_ok, known)。
+
+    - 记录 open=True → 对侧已持仓；
+    - 同 K 线或未过期 → 使用对侧 ready 值；
+    - 缺失/过期 → known=False（调用方按未就绪处理）。
+    """
+    if not isinstance(record, dict):
+        return False, False, False
+    if bool(record.get("open")):
+        return True, True, True
+    same_candle = str(record.get("candle") or "") == str(candle_str or "")
+    try:
+        age = float(now) - float(record.get("ts") or 0.0)
+    except (TypeError, ValueError):
+        age = float("inf")
+    fresh = age >= 0 and age <= float(max_age_secs or 0.0)
+    if same_candle or fresh:
+        return False, bool(record.get("ready")), True
+    return False, False, False
+
+
 def pure_hedge_entry_range_ok(hedge_reentry, lower, upper, rate):
     """对冲入场区间门禁（纯函数）：立即重开标记可绕过网格区间限制。"""
     if hedge_reentry:
@@ -508,6 +537,7 @@ class GridBotBase(DcaTpBotBase):
         self._pending_add = {}  # {trade_id: {"idx": list, "timestamp": float}}
         self._full_reduce_retry_after = {}  # {trade_id: unix timestamp}
         self._hedge_reentry_pending = {}  # {pair: {"ts": unix}} 对冲一腿 grid_reduce_full 后立即重开标记
+        self._hedge_ready_published = {}  # {pair: candle_str} 对冲本腿入场就绪已发布 K 线
         self._time_stop_active = {}  # {trade_id: "grid_time_stop" | "hedge_adverse_timeout"}
         self._margin_limit_active = {}  # {pair: set(['pair','total'])} 保证金占用限制命中状态（用于限频日志）
         self._whitelist_entry_block_logged = set()
@@ -3801,6 +3831,132 @@ class GridBotBase(DcaTpBotBase):
             )
         return new_lo, new_hi
 
+    # ── 对冲成对开仓：实盘跨 bot 就绪探测（KV 共享，对齐回测对侧 probe）──────
+
+    def bot_loop_start(self, current_time, **kwargs) -> None:
+        super().bot_loop_start(current_time, **kwargs)
+        self._maybe_publish_hedge_entry_readiness(current_time)
+
+    def _hedge_peer_side(self) -> str:
+        return "short" if not self._is_short else "long"
+
+    def _hedge_entry_ready_kv_key(self, pair, side=None) -> str:
+        grp = str(self._hedge_group() or "")
+        sd = str(side or self._side_str or ("short" if self._is_short else "long"))
+        return f"hedge_entry_ready_{grp}_{sd}_{pair}"
+
+    def _hedge_ready_max_age(self) -> float:
+        try:
+            tf_secs = float(self._timeframe_seconds())
+        except Exception:
+            tf_secs = 300.0
+        return max(600.0, tf_secs * 3.0)
+
+    def _publish_hedge_entry_readiness(self, pair, candle_str, ready, open_flag):
+        if self._is_backtesting() or not self._hedge_shared_bounds_enabled():
+            return
+        if not self._hedge_group() or not pair:
+            return
+        try:
+            ConfigManager.set_bot_kv(
+                self._hedge_entry_ready_kv_key(pair),
+                {
+                    "pair": str(pair),
+                    "side": "short" if self._is_short else "long",
+                    "candle": str(candle_str or ""),
+                    "ts": time.time(),
+                    "ready": bool(ready),
+                    "open": bool(open_flag),
+                },
+            )
+        except Exception:
+            pass
+
+    def _hedge_entry_ready_snapshot(self, pair, rate, current_time):
+        """本腿此刻是否可入场（轻量门禁，无区间平移等副作用）→ (ready, open)。"""
+        try:
+            if self._is_whitelist_scanning() or self._is_hedge_switch_pending(pair):
+                return False, False
+            if not self._is_pair_in_whitelist(pair):
+                return False, False
+            if self._data_is_stale(pair, current_time):
+                return False, False
+            try:
+                open_trades = list(Trade.get_trades_proxy(pair=pair, is_open=True))
+            except Exception:
+                open_trades = []
+            same_side_open = any(
+                bool(getattr(t, "is_short", False)) == bool(self._is_short)
+                for t in open_trades
+            )
+            if same_side_open:
+                return False, True
+            shared = self._get_hedge_shared_bounds(pair)
+            if shared:
+                lo, hi = shared
+                if not pure_hedge_entry_range_ok(False, lo, hi, rate):
+                    return False, False
+            planned_stake = self._calc_grid_amount(trade=None, price=rate)
+            if self._grid_margin_limit_block(pair, None, rate, planned_stake):
+                return False, False
+            if self._elastic_slot_state(pair, current_time) == "blocked":
+                return False, False
+            return True, False
+        except Exception:
+            return False, False
+
+    def _maybe_publish_hedge_entry_readiness(self, current_time):
+        if self._is_backtesting() or not self._hedge_shared_bounds_enabled():
+            return
+        if not self._hedge_group():
+            return
+        candle_str = self._get_candle_str(current_time)
+        try:
+            pairs = list(self._get_effective_whitelist() or [])
+        except Exception:
+            pairs = []
+        if not pairs:
+            try:
+                pairs = list(
+                    (self.config.get("exchange", {}) or {}).get("pair_whitelist", []) or []
+                )
+            except Exception:
+                pairs = []
+        for pair in pairs:
+            if self._hedge_ready_published.get(pair) == candle_str:
+                continue
+            try:
+                df, _ = self.dp.get_analyzed_dataframe(pair, self.timeframe)
+                if df is None or df.empty:
+                    continue
+                rate = float(df.iloc[-1].get("close") or 0.0)
+                if rate <= 0:
+                    continue
+            except Exception:
+                continue
+            ready, open_flag = self._hedge_entry_ready_snapshot(pair, rate, current_time)
+            self._publish_hedge_entry_readiness(pair, candle_str, ready, open_flag)
+            self._hedge_ready_published[pair] = candle_str
+
+    def _hedge_peer_paired_entry_ok(self, pair, current_time, candle_str) -> bool:
+        if not self._hedge_shared_bounds_enabled() or not self._hedge_group():
+            return True
+        peer_side = self._hedge_peer_side()
+        try:
+            record = ConfigManager.get_bot_kv(
+                self._hedge_entry_ready_kv_key(pair, side=peer_side)
+            )
+        except Exception:
+            record = None
+        counterpart_open, counterpart_ok, known = pure_hedge_peer_ready_decision(
+            record, candle_str, time.time(), self._hedge_ready_max_age()
+        )
+        if counterpart_open:
+            return True
+        if not known:
+            return False
+        return pure_hedge_paired_entry_allowed(True, False, counterpart_ok)
+
     def _current_full_reduce_reason(self, trade) -> str:
         """整笔平仓原因：时间止损/对冲逆势护栏输出独立标签，便于报告区分。"""
         source = self._time_stop_active.get(getattr(trade, "id", None))
@@ -4432,6 +4588,19 @@ class GridBotBase(DcaTpBotBase):
                     self._trend_entry_block_logged.add(elastic_log_key)
                 return False
             self._trend_entry_block_logged.discard(f"elastic_block_{pair}")
+
+            # 对冲成对开仓（实盘跨 bot probe）：对侧未持仓时要求对侧此刻可入场
+            if (
+                not self._is_backtesting()
+                and not kwargs.get("_hedge_probe")
+                and self._hedge_shared_bounds_enabled()
+            ):
+                if not self._hedge_peer_paired_entry_ok(pair, current_time, candle_str):
+                    logger.info(
+                        f"{GRID_TAG} [{pair}] side={side} 拒绝: 对侧不可入场（成对开仓）t={current_time}"
+                    )
+                    return False
+                self._publish_hedge_entry_readiness(pair, candle_str, True, False)
 
             if not kwargs.get("_hedge_probe"):
                 self._last_candle_str[pair] = candle_str

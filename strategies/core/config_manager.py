@@ -68,6 +68,7 @@ class ConfigManager:
         "hedge_group_scan_lock_",
         "hedge_group_exposure_",
         "hedge_pair_bounds_",
+        "hedge_entry_ready_",
         "hedge_pair_naked_",
         "hedge_swap_meta_",
         "grid_whitelist_scan_lock_",
