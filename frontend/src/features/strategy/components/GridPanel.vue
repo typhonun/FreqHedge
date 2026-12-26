@@ -221,12 +221,12 @@
             <div class="input-with-icon">
               <el-switch v-model="config.grid.pair_margin_limit_enable" />
               <el-input-number
+                v-if="config.grid.pair_margin_limit_enable"
                 v-model="config.grid.pair_margin_ratio"
                 :min="0.1" :max="100" :step="1" :precision="1"
                 controls-position="right" class="num-input"
-                :disabled="!config.grid.pair_margin_limit_enable"
               />
-              <span class="unit-text">%</span>
+              <span v-if="config.grid.pair_margin_limit_enable" class="unit-text">%</span>
               <el-tooltip placement="top" effect="dark">
                 <template #content>
                   单个交易对的保证金占用超过「机器人可用资金 × 占用率」时，<br/>
@@ -237,19 +237,35 @@
             </div>
           </el-form-item>
 
+          <!-- 对冲模式：单腿保证金占用上限（相对该对腿预算） -->
+          <el-form-item v-if="isScanner && isHedgeMode" label="单腿保证金(%)" class="form-item-half">
+            <div class="input-with-icon">
+              <el-switch v-model="hedgeLegMaxMarginOn" />
+              <el-input-number
+                v-if="hedgeLegMaxMarginOn"
+                v-model="config.grid.hedge_leg_max_margin_ratio"
+                :min="1" :step="5" :controls="false" class="num-input"
+              />
+              <span v-if="hedgeLegMaxMarginOn" class="unit-text">%</span>
+              <el-tooltip placement="top" effect="dark" content="单腿保证金占用上限：达到该对腿预算的百分比时暂停加仓；关闭时不生效">
+                <el-icon class="section-label__info"><InfoFilled /></el-icon>
+              </el-tooltip>
+            </div>
+          </el-form-item>
+
           <!-- 所有持仓最大保证金占用比例（仅多因子模式：手动模式单币无需总量限制） -->
           <el-form-item v-if="isScanner && !isHedgeMode" label="全部持仓占用率" class="form-item-half">
             <div class="input-with-icon">
               <el-switch v-model="config.grid.total_margin_limit_enable" />
               <el-input-number
+                v-if="config.grid.total_margin_limit_enable"
                 v-model="config.grid.total_margin_ratio"
                 :min="0" :max="1000" :step="1" :precision="1"
                 controls-position="right" class="num-input"
-                :disabled="!config.grid.total_margin_limit_enable"
                 placeholder="自动"
                 @change="onTotalRatioManual"
               />
-              <span class="unit-text">%</span>
+              <span v-if="config.grid.total_margin_limit_enable" class="unit-text">%</span>
               <el-tooltip placement="top" effect="dark">
                 <template #content>
                   全部持仓的保证金占用超过「机器人可用资金 × 占用率」时，<br/>
@@ -653,7 +669,7 @@
           </el-form-item>
         </div>
 
-        <!-- 止盈后换币 / 定时换币 -->
+        <!-- 止盈后换币 + 换币评分增益 -->
         <div v-if="isScanner && isHedgeMode" class="form-row hedge-config__row">
           <el-form-item label="止盈后换币" class="form-item-half">
             <div class="input-with-icon">
@@ -663,6 +679,18 @@
               </el-tooltip>
             </div>
           </el-form-item>
+          <el-form-item label="换币评分增益" class="form-item-half">
+            <div class="input-with-icon">
+              <el-input-number v-model="config.grid.hedge_swap_min_score_gain" :min="0" :step="1" :precision="1" :controls="false" class="num-input hedge-guard-input" />
+              <el-tooltip placement="top" effect="dark" content="新对评分需高出被换对至少该增益才换币；0=关闭。不满足时原地重置，避免高频换手">
+                <el-icon class="section-label__info"><InfoFilled /></el-icon>
+              </el-tooltip>
+            </div>
+          </el-form-item>
+        </div>
+
+        <!-- 定时换币 + 间隔 -->
+        <div v-if="isScanner && isHedgeMode" class="form-row hedge-config__row">
           <el-form-item label="定时换币" class="form-item-half">
             <div class="input-with-icon">
               <el-switch v-model="hedgeTimedSwapOn" />
@@ -671,89 +699,31 @@
               </el-tooltip>
             </div>
           </el-form-item>
-        </div>
-
-        <!-- 对冲换币：定时轮换 + 成本门 -->
-        <div v-if="isScanner && isHedgeMode" class="form-row hedge-config__row">
-          <el-form-item label="定时换币间隔(h)" class="form-item-half">
+          <el-form-item v-if="hedgeTimedSwapOn" label="定时换币间隔(h)" class="form-item-half">
             <div class="input-with-icon">
               <el-input-number
                 v-model="config.grid.dynamic_whitelist_interval_hours"
-                :min="hedgeTimedSwapOn ? 1 : 0" :max="24" :step="1" :precision="0"
+                :min="1" :max="24" :step="1" :precision="0"
                 controls-position="right" class="num-input"
-                :disabled="!hedgeTimedSwapOn"
               />
-              <el-tooltip placement="top" effect="dark" content="定时换币开启时的扫描间隔（小时，1~24）；关闭定时换币时为 0">
+              <el-tooltip placement="top" effect="dark" content="定时换币开启时的扫描间隔（小时，1~24）">
                 <el-icon class="section-label__info"><InfoFilled /></el-icon>
               </el-tooltip>
             </div>
           </el-form-item>
-          <el-form-item label="换币最小评分增益" class="form-item-half">
-            <div class="input-with-icon">
-              <el-input-number v-model="config.grid.hedge_swap_min_score_gain" :min="0" :step="1" :precision="1" controls-position="right" class="num-input" />
-              <el-tooltip placement="top" effect="dark" content="新对评分需高出被换对至少该增益才换币；0=关闭。不满足时原地重置，避免高频换手">
-                <el-icon class="section-label__info"><InfoFilled /></el-icon>
-              </el-tooltip>
-            </div>
-          </el-form-item>
-        </div>
-
-        <!-- 对冲组动态白名单可观测状态（编辑已有对冲机器人时展示） -->
-        <div v-if="isScanner && isHedgeMode && hedgeStatus" class="hedge-status-box">
-          <div class="hedge-status-row">
-            <span class="hedge-status-label">组白名单 ({{ hedgeStatus.whitelist.length }}/{{ hedgeStatus.max_pairs }})</span>
-            <span class="hedge-status-value">
-              <template v-if="hedgeStatus.whitelist.length">
-                <span class="hedge-status-tags">
-                  <el-tag
-                    v-for="p in hedgeStatus.whitelist"
-                    :key="p"
-                    size="small"
-                    :type="hedgeStatus.open_pairs.includes(p) ? 'success' : 'info'"
-                  >{{ p }}</el-tag>
-                </span>
-              </template>
-              <span v-else class="text-secondary">尚未扫描</span>
-            </span>
-          </div>
-          <div class="hedge-status-row">
-            <span class="hedge-status-label">上次扫描</span>
-            <span class="hedge-status-value">
-              <span>{{ hedgeStatus.last_scan_at ? formatHedgeTime(hedgeStatus.last_scan_at) : '—' }}</span>
-              <span v-if="hedgeStatus.scanning" class="text-warning">（扫描中…）</span>
-              <span v-if="hedgeScanResultText" class="text-secondary">· {{ hedgeScanResultText }}</span>
-              <span v-if="hedgeBlockedText" class="text-warning">· 拦截: {{ hedgeBlockedText }}</span>
-            </span>
-          </div>
-          <div class="hedge-status-row">
-            <span class="hedge-status-label">本次变更</span>
-            <span class="hedge-status-value">
-              <span v-if="hedgeStatus.added_pairs.length">新增: {{ hedgeStatus.added_pairs.join(', ') }}</span>
-              <span v-else class="text-secondary">无新增</span>
-              <span v-if="hedgeStatus.removed_pairs.length" class="hedge-status-sep">移除: {{ hedgeStatus.removed_pairs.join(', ') }}</span>
-              <span v-if="hedgeStatus.open_pairs.length" class="hedge-status-sep">钉住(持仓): {{ hedgeStatus.open_pairs.join(', ') }}</span>
-            </span>
-          </div>
-          <div v-if="hedgeStatus.last_swap_at" class="hedge-status-row">
-            <span class="hedge-status-label">上次换币</span>
-            <span class="hedge-status-value">{{ formatHedgeTime(hedgeStatus.last_swap_at) }}</span>
-          </div>
         </div>
 
         <!-- 对冲单腿护栏 -->
         <div v-if="isScanner && isHedgeMode" class="form-row hedge-config__row">
           <el-form-item label="单腿浮亏止损(%)" class="form-item-half">
             <div class="input-with-icon">
-              <el-input-number v-model="config.grid.hedge_leg_max_float_loss_ratio" :min="0" :step="1" :controls="false" class="num-input" />
-              <el-tooltip placement="top" effect="dark" content="单腿浮亏达到该对腿预算的百分比时整笔止损；0=关闭">
-                <el-icon class="section-label__info"><InfoFilled /></el-icon>
-              </el-tooltip>
-            </div>
-          </el-form-item>
-          <el-form-item label="单腿保证金上限(%)" class="form-item-half">
-            <div class="input-with-icon">
-              <el-input-number v-model="config.grid.hedge_leg_max_margin_ratio" :min="0" :step="5" :controls="false" class="num-input" />
-              <el-tooltip placement="top" effect="dark" content="单腿保证金占用达到该对腿预算的百分比时暂停加仓；0=关闭">
+              <el-switch v-model="hedgeLegFloatLossOn" />
+              <el-input-number
+                v-if="hedgeLegFloatLossOn"
+                v-model="config.grid.hedge_leg_max_float_loss_ratio"
+                :min="0.1" :step="1" :controls="false" class="num-input"
+              />
+              <el-tooltip placement="top" effect="dark" content="单腿浮亏达到该对腿预算的百分比时整笔止损；关闭时不生效">
                 <el-icon class="section-label__info"><InfoFilled /></el-icon>
               </el-tooltip>
             </div>
@@ -763,16 +733,26 @@
         <div v-if="isScanner && isHedgeMode" class="form-row hedge-config__row">
           <el-form-item label="逆势最长持有(h)" class="form-item-half">
             <div class="input-with-icon">
-              <el-input-number v-model="config.grid.hedge_adverse_max_hold_hours" :min="0" :step="1" :controls="false" class="num-input" />
-              <el-tooltip placement="top" effect="dark" content="逆势腿超过该时长未成交后，按最大浮亏释放一格减仓；0=关闭">
+              <el-switch v-model="hedgeAdverseHoldOn" />
+              <el-input-number
+                v-if="hedgeAdverseHoldOn"
+                v-model="config.grid.hedge_adverse_max_hold_hours"
+                :min="1" :step="1" :controls="false" class="num-input"
+              />
+              <el-tooltip placement="top" effect="dark" content="逆势腿超过该时长未成交后，按最大浮亏释放一格减仓；关闭时不生效">
                 <el-icon class="section-label__info"><InfoFilled /></el-icon>
               </el-tooltip>
             </div>
           </el-form-item>
-          <el-form-item label="裸腿超时(分钟)" class="form-item-half">
+          <el-form-item label="裸腿超时" class="form-item-half">
             <div class="input-with-icon">
-              <el-input-number v-model="config.grid.hedge_naked_leg_max_minutes" :min="0" :step="10" :controls="false" class="num-input" />
-              <el-tooltip placement="top" effect="dark" content="同一交易对只有单腿持仓超过该时长时，平掉裸腿（0=关闭）；单币对冲止盈仅在双腿同时持仓时触发">
+              <el-switch v-model="hedgeNakedTimeoutOn" />
+              <el-input-number
+                v-if="hedgeNakedTimeoutOn"
+                v-model="config.grid.hedge_naked_leg_max_minutes"
+                :min="1" :step="10" :controls="false" class="num-input hedge-guard-input"
+              />
+              <el-tooltip placement="top" effect="dark" content="同一交易对只有单腿持仓超过该时长（分钟）时，平掉裸腿并换出该对；关闭时不生效；单币对冲止盈仅在双腿同时持仓时触发">
                 <el-icon class="section-label__info"><InfoFilled /></el-icon>
               </el-tooltip>
             </div>
@@ -782,8 +762,13 @@
         <div v-if="isScanner && isHedgeMode" class="form-row hedge-config__row">
           <el-form-item label="净敞口带" class="form-item-half">
             <div class="input-with-icon">
-              <el-input-number v-model="config.grid.hedge_net_exposure_band" :min="0" :max="1" :step="0.1" :precision="2" :controls="false" class="num-input" />
-              <el-tooltip placement="top" effect="dark" content="单对 |多-空|/max(多,空) 超过该带时禁止超重侧继续加仓（0=关闭）；单腿状态敞口=1 会禁止该腿加仓">
+              <el-switch v-model="hedgeNetExposureOn" />
+              <el-input-number
+                v-if="hedgeNetExposureOn"
+                v-model="config.grid.hedge_net_exposure_band"
+                :min="0.01" :max="1" :step="0.1" :precision="2" :controls="false" class="num-input"
+              />
+              <el-tooltip placement="top" effect="dark" content="单对 |多-空|/max(多,空) 超过该带时禁止超重侧继续加仓；单腿状态敞口=1 会禁止该腿加仓；关闭时不生效">
                 <el-icon class="section-label__info"><InfoFilled /></el-icon>
               </el-tooltip>
             </div>
@@ -957,6 +942,39 @@ const hedgeTimedSwapOn = computed({
   },
 })
 
+// 对冲数值护栏：0 = 关闭；开关开启时恢复上次正值或默认值
+const HEDGE_GUARD_DEFAULTS = {
+  hedge_leg_max_float_loss_ratio: 15,
+  hedge_leg_max_margin_ratio: 60,
+  hedge_adverse_max_hold_hours: 48,
+  hedge_naked_leg_max_minutes: 120,
+  hedge_net_exposure_band: 0.5,
+}
+const hedgeGuardLast = ref({ ...HEDGE_GUARD_DEFAULTS })
+const makeHedgeGuardToggle = (key) => computed({
+  get() {
+    return Number(props.config?.grid?.[key]) > 0
+  },
+  set(v) {
+    const g = props.config?.grid
+    if (!g) return
+    const cur = Number(g[key])
+    if (v) {
+      const last = Number(hedgeGuardLast.value[key])
+      const def = Number(HEDGE_GUARD_DEFAULTS[key])
+      g[key] = cur > 0 ? cur : (last > 0 ? last : def)
+    } else {
+      if (cur > 0) hedgeGuardLast.value[key] = cur
+      g[key] = 0
+    }
+  },
+})
+const hedgeLegFloatLossOn = makeHedgeGuardToggle('hedge_leg_max_float_loss_ratio')
+const hedgeLegMaxMarginOn = makeHedgeGuardToggle('hedge_leg_max_margin_ratio')
+const hedgeAdverseHoldOn = makeHedgeGuardToggle('hedge_adverse_max_hold_hours')
+const hedgeNakedTimeoutOn = makeHedgeGuardToggle('hedge_naked_leg_max_minutes')
+const hedgeNetExposureOn = makeHedgeGuardToggle('hedge_net_exposure_band')
+
 // 趋势过滤（完全耦合）：前端只有一个按钮，后端以 enabled 为总开关。
 // 打开时同步启用动量层（fast/slow 窗口）与 EMA 结构层（4h ema_enable + 日线 daily_enable）；
 // 关闭时全部子开关同步复位。旧配置任一子层开启即视为总开关开启（与后端 normalize_trend_filter 同口径）。
@@ -1111,61 +1129,6 @@ const runtimeGrid = ref({ active: false })
 const manualPreviewOverride = ref(false)
 const runtimeSyncReady = ref(false)
 let runtimeGridTimer = null
-
-// ==========================================
-// 对冲组动态白名单可观测状态
-// ==========================================
-const hedgeStatus = ref(null)
-let hedgeStatusTimer = null
-const HEDGE_SCAN_RESULT_TEXT = {
-  updated: '已更新',
-  unchanged: '无变化',
-  deferred_peer_holding: '对侧仍持有待移除对，已挂起',
-  error: '失败',
-}
-const HEDGE_BLOCKED_TEXT = {
-  cost_gate: '成本门未通过（评分增益不足）',
-  peer_holding_pair: '对侧仍持有该交易对',
-  no_candidate_pair: '无合格候选',
-}
-const hedgeScanResultText = computed(() => {
-  const v = hedgeStatus.value?.last_scan_result
-  if (!v) return ''
-  return HEDGE_SCAN_RESULT_TEXT[v] || v
-})
-const hedgeBlockedText = computed(() => {
-  const v = hedgeStatus.value?.blocked_reason
-  if (!v) return ''
-  return HEDGE_BLOCKED_TEXT[v] || v
-})
-const formatHedgeTime = (ts) => {
-  const n = Number(ts)
-  if (!Number.isFinite(n) || n <= 0) return '—'
-  const ms = n > 1e12 ? n : n * 1000
-  try {
-    return new Date(ms).toLocaleString('zh-CN', { hour12: false })
-  } catch {
-    return new Date(ms).toISOString()
-  }
-}
-const loadHedgeStatus = async () => {
-  if (
-    !isHedgeMode.value ||
-    !props.botId ||
-    Number(props.botId) === 0 ||
-    String(props.botId).trim() === ''
-  ) {
-    hedgeStatus.value = null
-    return
-  }
-  try {
-    const { data } = await axios.get(`${API}/bots/${props.botId}/hedge-group-status`)
-    hedgeStatus.value = data?.available ? data : null
-  } catch (e) {
-    if (e?.response?.status !== 404) console.warn('[loadHedgeStatus] failed', e)
-    hedgeStatus.value = null
-  }
-}
 
 const perGrid = computed(() => {
   const c = props.config?.grid || {}
@@ -1547,17 +1510,13 @@ onMounted(async () => {
   await initDefaultRange()
   await refreshCurrentPrice()
   await refreshRuntimeGrid()
-  await loadHedgeStatus()
   runtimeSyncReady.value = true
   priceRefreshTimer = setInterval(refreshCurrentPrice, PRICE_REFRESH_INTERVAL)
   runtimeGridTimer = setInterval(refreshRuntimeGrid, PRICE_REFRESH_INTERVAL)
-  hedgeStatusTimer = setInterval(loadHedgeStatus, PRICE_REFRESH_INTERVAL)
 })
 
 // 交易对/机器人/方向变化时重新拉取 tick 精度
 watch([() => props.pair, () => props.botId, () => props.direction], loadPricePrecision)
-// 对冲模式/机器人变化时刷新组白名单状态
-watch([() => props.botId, isHedgeMode], loadHedgeStatus)
 
 onBeforeUnmount(() => {
   if (priceRefreshTimer) {
@@ -1567,10 +1526,6 @@ onBeforeUnmount(() => {
   if (runtimeGridTimer) {
     clearInterval(runtimeGridTimer)
     runtimeGridTimer = null
-  }
-  if (hedgeStatusTimer) {
-    clearInterval(hedgeStatusTimer)
-    hedgeStatusTimer = null
   }
   priceRequestId += 1
 })
@@ -2213,6 +2168,16 @@ const pairTpHintText = computed(() => {
   margin-bottom: 12px;
 }
 
+/* 开关 + 紧凑数字输入，避免整行拉伸留白 */
+.hedge-config__row .el-form-item__label {
+  white-space: nowrap;
+}
+
+.hedge-config__row .input-with-icon .num-input {
+  flex: 0 1 110px;
+  min-width: 0;
+}
+
 .hedge-config__grid {
   display: flex;
   gap: 12px;
@@ -2247,46 +2212,5 @@ const pairTpHintText = computed(() => {
 .hedge-tp-card__label {
   flex: 0 0 72px;
   white-space: nowrap;
-}
-
-.hedge-status-box {
-  background: var(--el-fill-color-extra-light);
-  border: 1px dashed var(--el-border-color-lighter);
-  border-radius: 6px;
-  padding: 8px 12px;
-  margin-bottom: 14px;
-  font-size: 12px;
-  line-height: 1.6;
-}
-
-.hedge-status-row {
-  display: flex;
-  align-items: flex-start;
-  gap: 10px;
-  padding: 1px 0;
-}
-
-.hedge-status-label {
-  flex: 0 0 110px;
-  color: var(--el-text-color-secondary);
-  white-space: nowrap;
-}
-
-.hedge-status-value {
-  flex: 1;
-  min-width: 0;
-  color: var(--el-text-color-regular);
-  overflow-wrap: anywhere;
-}
-
-.hedge-status-tags {
-  display: inline-flex;
-  flex-wrap: wrap;
-  gap: 4px;
-  vertical-align: middle;
-}
-
-.hedge-status-sep {
-  margin-left: 8px;
 }
 </style>
