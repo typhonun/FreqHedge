@@ -112,8 +112,9 @@ def test_pair_budget_divides_by_pair_count():
         "short": {"id": 2, "capital": 500.0, "maxOpenTrades": 3,
                   "gridConfig": {"grid": {}}},
     }
-    # 组合总资金 1000 / 3 对
+    # 组合总资金 1000 / 3 对；组合预算不按对数拆分
     assert HedgeRiskService._group_pair_count(legs) == 3
+    assert HedgeRiskService._portfolio_budget(legs) == pytest.approx(1000.0)
     assert HedgeRiskService._pair_budget(legs) == pytest.approx(1000.0 / 3)
 
 
@@ -196,3 +197,47 @@ def test_multi_pair_tp_closes_one_pair_and_leaves_other_open(kv_store, monkeypat
     assert calls == [(1, pair_b), (2, pair_b)]
     assert pair_a not in state["open"]
     assert pair_b not in state["open"]
+
+
+def test_portfolio_ratio_uses_total_budget_not_pair_budget(kv_store, monkeypatch):
+    pairs = [f"P{i}/USDT:USDT" for i in range(3)]
+    legs = _multi_pair_legs(
+        pairs,
+        hedge_pair_tp_enabled=False,
+        hedge_portfolio_sl_enabled=True,
+        hedge_portfolio_sl_mode="ratio",
+        hedge_portfolio_sl_ratio=5.0,
+    )
+    state = {
+        "realized": {p: 0.0 for p in pairs},
+        "floating": {pairs[0]: -20.0, pairs[1]: 0.0, pairs[2]: 0.0},
+        "open": set(pairs),
+    }
+    calls = []
+
+    def fake_accounting(cls, _legs, cache_seconds=None):
+        return dict(state["realized"]), dict(state["floating"]), set(state["open"])
+
+    def fake_leg_state(cls, _legs):
+        return set(state["open"]), set(state["open"]), {}
+
+    def fake_force_all(cls, bot_id, reason):
+        calls.append((bot_id, reason))
+        return []
+
+    monkeypatch.setattr(HedgeRiskService, "_group_accounting", classmethod(fake_accounting))
+    monkeypatch.setattr(HedgeRiskService, "_group_leg_state", classmethod(fake_leg_state))
+    monkeypatch.setattr(HedgeRiskService, "_force_exit_all", classmethod(fake_force_all))
+    monkeypatch.setattr(
+        HedgeRiskService, "_wait_bot_closed",
+        classmethod(lambda cls, *a, **k: True),
+    )
+
+    # 总资金 1000，5% = 50；亏 20（相对每对预算 333 是 6%）按总资金口径不触发
+    HedgeRiskService.check_group("g1", legs)
+    assert calls == []
+
+    # 亏 50 = 总资金 5% → 触发组合止损
+    state["floating"][pairs[0]] = -50.0
+    HedgeRiskService.check_group("g1", legs)
+    assert calls == [(1, "hedge_portfolio_sl_g1"), (2, "hedge_portfolio_sl_g1")]

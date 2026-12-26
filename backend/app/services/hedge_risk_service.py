@@ -305,8 +305,8 @@ class HedgeRiskService:
         return 1
 
     @classmethod
-    def _pair_budget(cls, legs: dict) -> float:
-        """单个交易对分配资金 = 组合总资金 / 交易对上限 N（两腿合并口径）。"""
+    def _portfolio_budget(cls, legs: dict) -> float:
+        """对冲组合总资金 = 两腿 capital 之和（组合 ratio 阈值基准）。"""
         total = 0.0
         for side in ("long", "short"):
             bot = legs.get(side) or {}
@@ -314,7 +314,12 @@ class HedgeRiskService:
                 total += float(bot.get("capital", 0) or 0)
             except (TypeError, ValueError):
                 pass
-        return total / max(1, cls._group_pair_count(legs))
+        return total
+
+    @classmethod
+    def _pair_budget(cls, legs: dict) -> float:
+        """单个交易对分配资金 = 组合总资金 / 交易对上限 N（两腿合并口径）。"""
+        return cls._portfolio_budget(legs) / max(1, cls._group_pair_count(legs))
 
     @classmethod
     def _threshold_hit(cls, cfg: dict, round_profit: float, budget: float) -> bool:
@@ -895,7 +900,7 @@ class HedgeRiskService:
         state["peak_profit"] = max(float(state.get("peak_profit", 0.0) or 0.0), round_profit)
         state["trough_profit"] = min(float(state.get("trough_profit", 0.0) or 0.0), round_profit)
         cls._save_round(key, state)
-        budget = cls._pair_budget(legs)
+        budget = cls._portfolio_budget(legs)
         if kind == "sl":
             threshold = float(cfg.get("threshold", 0) or 0)
             if threshold <= 0:
