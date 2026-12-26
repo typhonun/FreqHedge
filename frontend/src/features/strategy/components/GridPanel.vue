@@ -653,12 +653,20 @@
           </el-form-item>
         </div>
 
-        <!-- 止盈后换币（单币/组合止盈共用） -->
+        <!-- 止盈后换币 / 定时换币 -->
         <div v-if="isScanner && isHedgeMode" class="form-row hedge-config__row">
           <el-form-item label="止盈后换币" class="form-item-half">
             <div class="input-with-icon">
               <el-switch v-model="config.grid.hedge_tp_switch" />
               <el-tooltip placement="top" effect="dark" content="单币对冲止盈或对冲组合止盈达标平仓后，立即扫描并轮换交易对；关闭则原地等待重新开仓">
+                <el-icon class="section-label__info"><InfoFilled /></el-icon>
+              </el-tooltip>
+            </div>
+          </el-form-item>
+          <el-form-item label="定时换币" class="form-item-half">
+            <div class="input-with-icon">
+              <el-switch v-model="hedgeTimedSwapOn" />
+              <el-tooltip placement="top" effect="dark" content="按设定间隔扫描对冲评分榜并轮换未持仓交易对（持仓对钉住）；关闭则不自动轮换，仅保留现有白名单（空白名单启动需已有组白名单快照）">
                 <el-icon class="section-label__info"><InfoFilled /></el-icon>
               </el-tooltip>
             </div>
@@ -671,10 +679,11 @@
             <div class="input-with-icon">
               <el-input-number
                 v-model="config.grid.dynamic_whitelist_interval_hours"
-                :min="0" :max="24" :step="1" :precision="0"
+                :min="hedgeTimedSwapOn ? 1 : 0" :max="24" :step="1" :precision="0"
                 controls-position="right" class="num-input"
+                :disabled="!hedgeTimedSwapOn"
               />
-              <el-tooltip placement="top" effect="dark" content="按设定间隔扫描对冲评分榜并轮换未持仓交易对（持仓对钉住）；设为 0 则仅由单币/组合止盈事件触发换币">
+              <el-tooltip placement="top" effect="dark" content="定时换币开启时的扫描间隔（小时，1~24）；关闭定时换币时为 0">
                 <el-icon class="section-label__info"><InfoFilled /></el-icon>
               </el-tooltip>
             </div>
@@ -926,6 +935,27 @@ const props = defineProps({
 })
 
 const isHedgeMode = computed(() => props.hedgeMode)
+
+// 对冲定时换币：以 dynamic_whitelist_interval_hours > 0 表示开启，0 表示关闭
+const lastHedgeTimedSwapHours = ref(2)
+const hedgeTimedSwapOn = computed({
+  get() {
+    return Number(props.config?.grid?.dynamic_whitelist_interval_hours) > 0
+  },
+  set(v) {
+    const g = props.config?.grid
+    if (!g) return
+    const cur = Number(g.dynamic_whitelist_interval_hours)
+    if (v) {
+      g.dynamic_whitelist_interval_hours = cur > 0
+        ? cur
+        : (lastHedgeTimedSwapHours.value > 0 ? lastHedgeTimedSwapHours.value : 2)
+    } else {
+      if (cur > 0) lastHedgeTimedSwapHours.value = cur
+      g.dynamic_whitelist_interval_hours = 0
+    }
+  },
+})
 
 // 趋势过滤（完全耦合）：前端只有一个按钮，后端以 enabled 为总开关。
 // 打开时同步启用动量层（fast/slow 窗口）与 EMA 结构层（4h ema_enable + 日线 daily_enable）；

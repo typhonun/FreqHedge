@@ -434,6 +434,56 @@ def test_temp_hedge_meta_and_joint_config_include_guards(monkeypatch, tmp_path):
     assert combo["net_exposure_band"] == 0.5
 
 
+def test_hedge_empty_pair_start_requires_group_whitelist_when_timed_swap_off(monkeypatch):
+    grid = {
+        "hedge_mode": True,
+        "hedge_group": "g1",
+        "dynamic_whitelist": True,
+        "dynamic_whitelist_interval_hours": 0,
+    }
+
+    monkeypatch.setattr(
+        ConfigManager, "get_bot_kv",
+        classmethod(lambda cls, key, default=None: default),
+    )
+    # 空名单 + 关闭定时换币 + 无组快照 → 拒绝
+    with pytest.raises(ValueError) as exc:
+        bot_hedge._validate_hedge_empty_whitelist(
+            grid, {"pair": [], "name": "g1-多"}
+        )
+    assert "已有对冲组白名单快照" in str(exc.value)
+
+    # 空名单 + 关闭定时换币 + 已有组快照 → 允许
+    def fake_get(cls, key, default=None):
+        if key == "hedge_group_whitelist_g1":
+            return {"whitelist": ["A/USDT:USDT"]}
+        return default
+
+    monkeypatch.setattr(ConfigManager, "get_bot_kv", classmethod(fake_get))
+    bot_hedge._validate_hedge_empty_whitelist(grid, {"pair": [], "name": "g1-多"})
+
+    # 空名单 + 开启定时换币（间隔>0）→ 允许
+    monkeypatch.setattr(
+        ConfigManager, "get_bot_kv",
+        classmethod(lambda cls, key, default=None: default),
+    )
+    bot_hedge._validate_hedge_empty_whitelist(
+        {**grid, "dynamic_whitelist_interval_hours": 2},
+        {"pair": [], "name": "g1-多"},
+    )
+
+    # 非空名单 + 关闭定时换币 → 允许
+    bot_hedge._validate_hedge_empty_whitelist(
+        grid, {"pair": ["A/USDT:USDT"], "name": "g1-多"}
+    )
+
+    # 组名缺失时从机器人名称推导（组名-多）
+    with pytest.raises(ValueError):
+        bot_hedge._validate_hedge_empty_whitelist(
+            {**grid, "hedge_group": ""}, {"pair": [], "name": "g2-多"}
+        )
+
+
 def test_report_counts_by_event_subtype(tmp_path):
     import json
     from app.api import backtest as bt

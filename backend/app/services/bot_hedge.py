@@ -116,6 +116,30 @@ def _get_hedge_group_whitelist(hedge_group: str) -> list:
     return []
 
 
+def _validate_hedge_empty_whitelist(grid: dict, base: dict) -> None:
+    """对冲模式空白名单启动校验：关闭定时换币时必须已有组白名单快照。"""
+    grid = grid if isinstance(grid, dict) else {}
+    base = base if isinstance(base, dict) else {}
+    if base.get("pair"):
+        return
+    try:
+        interval = float(grid.get("dynamic_whitelist_interval_hours") or 0)
+    except (TypeError, ValueError):
+        interval = 0.0
+    if interval > 0:
+        return
+    group = str(grid.get("hedge_group") or "").strip()
+    if not group:
+        name = str(base.get("name") or "").strip()
+        for suffix in ("-多", "-空"):
+            if name.endswith(suffix):
+                group = name[: -len(suffix)].strip()
+                break
+    snapshot = _get_hedge_group_whitelist(group) if group else []
+    if not snapshot:
+        raise ValueError("关闭定时换币时空白名单启动需要已有对冲组白名单快照")
+
+
 def _build_hedge_group_status(bot: dict) -> dict:
     """汇总对冲组动态白名单可观测状态（供 API 端点与测试复用）。"""
     if not isinstance(bot, dict):

@@ -35,6 +35,7 @@ from app.services.bot_hedge import (
     _clear_hedge_pending,
     _set_hedge_group_whitelist,
     _get_hedge_group_whitelist,
+    _validate_hedge_empty_whitelist,
     _clear_removed_pair_runtime,
     _apply_swap_cost_gate,
     _resolve_optimal_min_score,
@@ -158,6 +159,9 @@ class BotPayload(BaseModel):
         base = self.base
         grid = (self.gridConfig or {}).get("grid") or {}
         if base.pairSelectionMode == "hedge" or bool(grid.get("hedge_mode")):
+            _validate_hedge_empty_whitelist(
+                grid, {"pair": base.pair, "name": base.name}
+            )
             return self
 
         is_scanner = (

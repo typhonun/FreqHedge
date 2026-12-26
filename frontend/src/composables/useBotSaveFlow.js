@@ -184,7 +184,11 @@ export function useBotSaveFlow(deps) {
         strategyConfig.grid.scanner_enabled = true
         if (botBaseInfo.value.pair.length === 0) {
           strategyConfig.grid.dynamic_whitelist = true
-          if (!(Number(strategyConfig.grid.dynamic_whitelist_interval_hours) > 0)) {
+          // 对冲模式允许显式关闭定时换币（间隔=0），仅在非对冲多因子下强制补默认间隔
+          if (
+            pairSelectMode.value !== 'hedge'
+            && !(Number(strategyConfig.grid.dynamic_whitelist_interval_hours) > 0)
+          ) {
             strategyConfig.grid.dynamic_whitelist_interval_hours = 2
           }
         }
