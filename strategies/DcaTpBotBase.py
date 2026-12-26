@@ -72,6 +72,7 @@ from event_logger import record_event
 from HistoricalScanner import (
     OPTIMAL_MIN_SCORE,
     append_snapshot,
+    apply_swap_cost_gate,
     evolve_whitelist,
     historical_direction_scores,
     historical_hedge_scores,
@@ -651,6 +652,17 @@ class DcaTpBotBase(IStrategy):
     def _historical_optimal_min_score(self) -> float:
         return pure_historical_optimal_min_score(self._historical_scanner_config())
 
+    def _hedge_swap_min_score_gain(self) -> float:
+        """对冲换币成本门：新对评分相对被换对的最小增益（仅对冲模式生效）。"""
+        config = self._historical_scanner_config()
+        if not bool(config.get("hedge_mode")):
+            return 0.0
+        try:
+            value = float(config.get("hedge_swap_min_score_gain", 0.0) or 0.0)
+        except (TypeError, ValueError):
+            value = 0.0
+        return value if value > 0 else 0.0
+
     def _historical_whitelist_cap(self) -> int:
         """白名单容量统一为最大持仓数（对冲=交易对数，弹性仓位取基础最大持仓数）。"""
         config = self._historical_scanner_config()
@@ -702,7 +714,7 @@ class DcaTpBotBase(IStrategy):
                 }
             except Exception:
                 open_pairs = set()
-        whitelist, _added = evolve_whitelist(
+        whitelist, added = evolve_whitelist(
             baseline,
             score_map or {},
             open_pairs,
@@ -712,6 +724,16 @@ class DcaTpBotBase(IStrategy):
             closed_pairs=closed_pairs or set(),
             optimal_min_score=self._historical_optimal_min_score(),
         )
+        min_gain = self._hedge_swap_min_score_gain()
+        if min_gain > 0 and added:
+            whitelist, added = apply_swap_cost_gate(
+                baseline,
+                whitelist,
+                added,
+                score_map or {},
+                closed_pairs=closed_pairs or set(),
+                min_gain=min_gain,
+            )
         return whitelist
 
     def _accumulate_whitelist(self, scores: dict, current_time=None) -> list:

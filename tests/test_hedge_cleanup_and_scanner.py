@@ -208,3 +208,105 @@ def test_evolve_whitelist_closed_pair_removed_and_live_backtest_parity():
             cap=5, mode="normal", target_count=1, closed_pairs={"B"},
         )
         assert wl == ["A", "C"] and added == ["C"]
+
+
+def test_apply_swap_cost_gate_parity_live_and_backtest():
+    pytest.importorskip("ccxt")
+    from app.services.bot_hedge import _apply_swap_cost_gate as live_gate
+    from strategies.HistoricalScanner import apply_swap_cost_gate as bt_gate
+
+    for fn in (live_gate, bt_gate):
+        # 定时轮换：最弱成员 B=50，新对 C=53，增益 3 < 5 → 拦截，保留 baseline
+        wl, added = fn(
+            ["A", "B"], ["A", "C"], ["C"], {"A": 90.0, "B": 50.0, "C": 53.0},
+            min_gain=5.0,
+        )
+        assert wl == ["A", "B"] and added == []
+
+        # 增益 6 >= 5 → 放行
+        wl, added = fn(
+            ["A", "B"], ["A", "C"], ["C"], {"A": 90.0, "B": 50.0, "C": 56.0},
+            min_gain=5.0,
+        )
+        assert wl == ["A", "C"] and added == ["C"]
+
+        # 单对止盈：被平 B=55，新对 C=58，增益 3 < 5 → 拦截
+        wl, added = fn(
+            ["A", "B"], ["A", "C"], ["C"], {"A": 90.0, "B": 55.0, "C": 58.0},
+            closed_pairs={"B"}, min_gain=5.0,
+        )
+        assert wl == ["A", "B"] and added == []
+
+        # 增益 6 >= 5 → 放行
+        wl, added = fn(
+            ["A", "B"], ["A", "C"], ["C"], {"A": 90.0, "B": 55.0, "C": 61.0},
+            closed_pairs={"B"}, min_gain=5.0,
+        )
+        assert wl == ["A", "C"] and added == ["C"]
+
+
+def test_backtest_evolve_historical_whitelist_applies_swap_cost_gate():
+    pytest.importorskip("ccxt")
+    from strategies.HistoricalScanner import (
+        apply_swap_cost_gate,
+        evolve_whitelist,
+    )
+
+    tree = ast.parse((ROOT / "strategies" / "DcaTpBotBase.py").read_text(encoding="utf-8"))
+    cls = next(
+        n for n in tree.body
+        if isinstance(n, ast.ClassDef) and n.name == "DcaTpBotBase"
+    )
+    nodes = [
+        n for n in cls.body
+        if isinstance(n, ast.FunctionDef)
+        and n.name in ("_evolve_historical_whitelist", "_hedge_swap_min_score_gain")
+    ]
+    assert len(nodes) == 2
+    ns = {
+        "evolve_whitelist": evolve_whitelist,
+        "apply_swap_cost_gate": apply_swap_cost_gate,
+        "Trade": type("Trade", (), {"get_open_trades": staticmethod(lambda: [])}),
+    }
+    exec(compile(ast.Module(body=nodes, type_ignores=[]), "DcaTpBotBase.py", "exec"), ns)  # noqa: S102
+    evolve_fn = ns["_evolve_historical_whitelist"]
+    gain_fn = ns["_hedge_swap_min_score_gain"]
+
+    class _Stub:
+        def __init__(self, hedge=True):
+            self._historical_universe_whitelist = ["A", "B"]
+            self._historical_open_pairs_override = set()
+            self._hedge = hedge
+
+        def _historical_scanner_config(self):
+            return {
+                "hedge_mode": self._hedge,
+                "hedge_swap_min_score_gain": 5.0,
+            }
+
+        def _historical_whitelist_cap(self):
+            return 2
+
+        def _historical_accumulate_enabled(self):
+            return False
+
+        def _historical_target_count(self):
+            return 2
+
+        def _historical_optimal_min_score(self):
+            return 65.0
+
+        def _hedge_swap_min_score_gain(self):
+            return gain_fn(self)
+
+    # 对冲：C=53 相对被替换最弱 B=50 增益 3 < 5 → 不换币
+    stub = _Stub(hedge=True)
+    assert evolve_fn(stub, {"A": 90.0, "B": 50.0, "C": 53.0}, None, None) == ["A", "B"]
+
+    # 对冲：C=56 增益 6 >= 5 → 放行替换 B
+    stub = _Stub(hedge=True)
+    assert evolve_fn(stub, {"A": 90.0, "B": 50.0, "C": 56.0}, None, None) == ["A", "C"]
+
+    # 非对冲：不应用换币成本门
+    stub = _Stub(hedge=False)
+    assert evolve_fn(stub, {"A": 90.0, "B": 50.0, "C": 53.0}, None, None) == ["A", "C"]

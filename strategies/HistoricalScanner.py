@@ -142,6 +142,51 @@ def evolve_whitelist(
 
     return current, added
 
+
+def apply_swap_cost_gate(
+    baseline,
+    new_whitelist,
+    added_pairs,
+    score_map,
+    *,
+    closed_pairs=None,
+    min_gain=0.0,
+):
+    """换币成本门（与实盘 bot_hedge._apply_swap_cost_gate 同口径）。
+
+    - 单对止盈（closed_pairs 非空）：对比新对与被平对评分；
+    - 定时轮换（closed_pairs 为空）：对比新对与被替换的最弱白名单成员评分；
+    - 不满足则原地保留原白名单，added=[]（避免为微弱增益频繁换手）。
+    """
+    try:
+        min_gain = float(min_gain or 0.0)
+    except (TypeError, ValueError):
+        min_gain = 0.0
+    if min_gain <= 0 or not added_pairs:
+        return new_whitelist, added_pairs
+
+    baseline = list(baseline or [])
+    new_set = set(new_whitelist or [])
+    removed = [p for p in baseline if p not in new_set]
+    if not removed:
+        return new_whitelist, added_pairs
+
+    def _score(pair):
+        try:
+            return float((score_map or {}).get(pair, float("-inf")))
+        except (TypeError, ValueError):
+            return float("-inf")
+
+    closed_set = {str(p) for p in (closed_pairs or []) if p}
+    if closed_set:
+        old_score = max((_score(p) for p in closed_set), default=float("-inf"))
+    else:
+        old_score = min((_score(p) for p in removed), default=float("-inf"))
+    min_added_score = min((_score(p) for p in added_pairs), default=float("-inf"))
+    if min_added_score - old_score < min_gain:
+        return baseline, []
+    return new_whitelist, added_pairs
+
 # EMA 小/中/大周期排列（与实盘 grid_scanner._EMA_* 及策略侧 trend_filter.ema_* 同参数）
 EMA_FAST = 20
 EMA_MID = 50
