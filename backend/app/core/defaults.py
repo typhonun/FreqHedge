@@ -45,18 +45,28 @@ def normalize_grid_trend_filter(grid: dict) -> bool:
 
 
 def normalize_hedge_tp_config(grid: dict) -> None:
-    """对冲止盈配置改名迁移：hedge_joint_switch -> hedge_portfolio_tp_switch。
+    """对冲止盈换币开关迁移：合并为单一 hedge_tp_switch。
 
-    旧配置若只写了 hedge_joint_switch，则迁移到新键；两键同时存在以新键为准。
-    新键为「对冲组合止盈换币」开关，与外部 combo 联合止盈解耦。
+    旧键 hedge_pair_tp_switch / hedge_portfolio_tp_switch / hedge_joint_switch
+    按优先级迁移到 hedge_tp_switch；新键已存在时以新键为准，旧键统一清理。
     """
     if not isinstance(grid, dict):
         return
-    if "hedge_joint_switch" in grid:
-        legacy = bool(grid.get("hedge_joint_switch"))
-        if grid.get("hedge_portfolio_tp_switch") is None:
-            grid["hedge_portfolio_tp_switch"] = legacy
-        grid.pop("hedge_joint_switch", None)
+    if grid.get("hedge_tp_switch") is None:
+        for legacy in (
+            "hedge_pair_tp_switch",
+            "hedge_portfolio_tp_switch",
+            "hedge_joint_switch",
+        ):
+            if grid.get(legacy) is not None:
+                grid["hedge_tp_switch"] = bool(grid.get(legacy))
+                break
+    for legacy in (
+        "hedge_pair_tp_switch",
+        "hedge_portfolio_tp_switch",
+        "hedge_joint_switch",
+    ):
+        grid.pop(legacy, None)
 
 
 BOT_DEFAULTS = {
@@ -149,13 +159,12 @@ GRID_DEFAULTS = {
     "hedge_pair_tp_mode": "ratio",      # 'ratio'（相对该对分配资金%）| 'amount'（USDT）
     "hedge_pair_tp_ratio": 3.0,
     "hedge_pair_tp_amount": 10,
-    "hedge_pair_tp_switch": True,       # 单对止盈后是否换币
-    # 对冲组合止盈：整组所有交易对合并的本轮净利达标 → 平全组并可选换币
+    # 对冲组合止盈：整组所有交易对合并的本轮净利达标 → 平全组
     "hedge_portfolio_tp_enabled": False,
     "hedge_portfolio_tp_mode": "amount",  # 'ratio' | 'amount'
     "hedge_portfolio_tp_ratio": 3.0,
     "hedge_portfolio_tp_amount": 10,
-    "hedge_portfolio_tp_switch": False,   # 原 hedge_joint_switch（联合止盈换币）
+    "hedge_tp_switch": True,              # 单币/组合止盈达标平仓后是否换币（共用）
 
     # ★ 对冲最优筛选模式（复用 scanner_accumulate 开关，评分门槛独立标定）
     "hedge_optimal_min_score": HEDGE_OPTIMAL_MIN_SCORE,
@@ -169,7 +178,6 @@ GRID_DEFAULTS = {
     # ★ 强制配对/裸腿/净敞口/组合止损（尾部兜底）
     # 配对规则：单币对冲止盈仅在双腿同时持仓时触发；单腿状态禁止加仓并超时平掉裸腿
     "hedge_naked_leg_max_minutes": 120,        # 裸腿超时分钟（0=关闭）
-    "hedge_naked_remove_on_timeout": True,     # 裸腿超时后从白名单移除/轮换该对（否则仅平仓不换出）
     "hedge_net_exposure_band": 0.5,            # 单对净敞口容忍带 0~1（超带禁止超重侧加仓；0=关闭）
     "hedge_portfolio_sl_enabled": False,       # 组合止损兜底（整组本轮亏损达阈值 → 全平，默认关闭）
     "hedge_portfolio_sl_mode": "ratio",        # 'ratio'（相对组合总资金%）| 'amount'（USDT）

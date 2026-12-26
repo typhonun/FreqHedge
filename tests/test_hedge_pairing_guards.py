@@ -36,7 +36,7 @@ def _legs(pair="A/USDT:USDT", **grid_overrides):
         "hedge_pair_tp_enabled": True,
         "hedge_pair_tp_mode": "amount",
         "hedge_pair_tp_amount": 5.0,
-        "hedge_pair_tp_switch": False,
+        "hedge_tp_switch": False,
         "hedge_portfolio_tp_enabled": False,
         "hedge_portfolio_sl_enabled": False,
         "hedge_naked_leg_max_minutes": 0,
@@ -134,16 +134,15 @@ def test_naked_leg_timeout_closes_single_leg(kv_store, monkeypatch):
     HedgeRiskService.check_group("g1", legs)
     assert calls["force_pair"] == [(1, pair, "hedge_naked_timeout_g1")]
     assert kv_store[f"hedge_pair_naked_g1_{pair}"] is None
-    # 默认开启「裸腿超时换出该对」→ 触发换币扫描替换该对
+    # 裸腿超时固定换出该对 → 触发换币扫描替换该对
     assert calls["switch"] == [pair]
 
 
-def test_naked_timeout_without_remove_does_not_switch(kv_store, monkeypatch):
+def test_naked_timeout_always_switches(kv_store, monkeypatch):
     pair = "B2/USDT:USDT"
     legs = _legs(
         pair,
         hedge_naked_leg_max_minutes=1,
-        hedge_naked_remove_on_timeout=False,
         hedge_pair_tp_enabled=False,
     )
     state = {"realized": {pair: 0.0}, "floating": {pair: 0.0}, "open": {pair}}
@@ -155,7 +154,7 @@ def test_naked_timeout_without_remove_does_not_switch(kv_store, monkeypatch):
     kv_store[f"hedge_pair_naked_g1_{pair}"] = {"side": "long", "since": 1.0}
     HedgeRiskService.check_group("g1", legs)
     assert calls["force_pair"] == [(1, pair, "hedge_naked_timeout_g1")]
-    assert calls["switch"] == []
+    assert calls["switch"] == [pair]
 
 
 def test_check_group_clears_stale_naked_state_for_flat_pair(kv_store, monkeypatch):
@@ -388,8 +387,9 @@ def test_temp_hedge_meta_and_joint_config_include_guards(monkeypatch, tmp_path):
     grid = {
         "hedge_mode": True, "hedge_group": "g1", "dynamic_whitelist": True,
         "hedge_pair_tp_enabled": True, "hedge_pair_tp_mode": "ratio",
-        "hedge_pair_tp_ratio": 3.0, "hedge_pair_tp_switch": True,
-        "hedge_portfolio_tp_enabled": False, "hedge_portfolio_tp_switch": False,
+        "hedge_pair_tp_ratio": 3.0,
+        "hedge_portfolio_tp_enabled": False,
+        "hedge_tp_switch": True,
         "hedge_portfolio_sl_enabled": True, "hedge_portfolio_sl_mode": "ratio",
         "hedge_portfolio_sl_ratio": 8.0, "hedge_portfolio_sl_amount": 80.0,
         "hedge_naked_leg_max_minutes": 120,
@@ -475,9 +475,8 @@ def test_report_hedge_optimal_score_and_portfolio_switch_semantics():
         "hedge_pair_tp_enabled": True,
         "hedge_pair_tp_mode": "ratio",
         "hedge_pair_tp_ratio": 3.0,
-        "hedge_pair_tp_switch": True,
+        "hedge_tp_switch": True,
         "hedge_portfolio_tp_enabled": False,
-        "hedge_portfolio_tp_switch": False,
         "hedge_portfolio_sl_enabled": True,
         "hedge_portfolio_sl_mode": "ratio",
         "hedge_portfolio_sl_ratio": 8.0,
@@ -509,13 +508,14 @@ def test_report_hedge_optimal_score_and_portfolio_switch_semantics():
             "hedge_combo": {
                 "target_profit": 0.0,
                 "combo_close_enabled": True,
-                "switch_enabled": True,  # 仅因 pair switch 为 True
+                "switch_enabled": True,
                 "portfolio_tp_enabled": False,
-                "portfolio_tp_switch": False,
+                "portfolio_tp_switch": True,
                 "pair_tp_enabled": True,
                 "pair_tp_mode": "ratio",
                 "pair_tp_ratio": 3.0,
                 "pair_tp_switch": True,
+                "tp_switch": True,
                 "portfolio_sl_enabled": True,
                 "portfolio_sl_mode": "ratio",
                 "portfolio_sl_ratio": 8.0,
@@ -535,8 +535,8 @@ def test_report_hedge_optimal_score_and_portfolio_switch_semantics():
         "target_profit": 0.0, "combo_close_enabled": True, "switch_enabled": True,
         "max_pairs": 5,
         "pair_tp_enabled": True, "pair_tp_mode": "ratio", "pair_tp_ratio": 3.0,
-        "pair_tp_switch": True,
-        "portfolio_tp_enabled": False, "portfolio_tp_switch": False,
+        "pair_tp_switch": True, "tp_switch": True,
+        "portfolio_tp_enabled": False, "portfolio_tp_switch": True,
         "portfolio_sl_enabled": True, "portfolio_sl_mode": "ratio",
         "portfolio_sl_ratio": 8.0,
         "naked_leg_max_minutes": 120, "net_exposure_band": 0.5,
@@ -550,12 +550,11 @@ def test_report_hedge_optimal_score_and_portfolio_switch_semantics():
         effective_config=effective_config, hedge=hedge_meta,
     )
     global_rows = {r["label"]: r for r in summary["groups"][0]["rows"]}
-    # 顶层「对冲组合止盈换币」只反映组合止盈开关，不应被单币换币置真
-    assert global_rows["对冲组合止盈换币"]["effective"] == "未启用"
-    assert global_rows["单币止盈换币"]["effective"] == "启用"
+    # 止盈换币已合并为单一开关
+    assert global_rows["止盈后换币"]["effective"] == "启用"
     assert global_rows["对冲组合止损"]["effective"] == "开启（8%）"
     text = "\n".join(_format_strategy_config_lines(summary))
-    assert "对冲组合止盈换币: 未启用" in text
+    assert "止盈后换币: 启用" in text
     assert "对冲组合止损: 开启（8%）" in text
     assert "单币对冲止盈平仓: 启用" in text
     assert "对冲组合止盈平仓: 未启用" in text

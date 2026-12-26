@@ -170,11 +170,10 @@ def test_temp_hedge_scanner_and_combo_meta():
         "hedge_pair_tp_enabled": True,
         "hedge_pair_tp_mode": "ratio",
         "hedge_pair_tp_ratio": 2.5,
-        "hedge_pair_tp_switch": True,
         "hedge_portfolio_tp_enabled": True,
         "hedge_portfolio_tp_mode": "amount",
         "hedge_portfolio_tp_amount": 30.0,
-        "hedge_portfolio_tp_switch": False,
+        "hedge_tp_switch": True,
     }
     assert bt._temp_hedge_scanner_enabled(grid) is True
     assert bt._temp_hedge_scanner_enabled({"hedge_mode": False}) is False
@@ -196,12 +195,13 @@ def test_temp_hedge_scanner_and_combo_meta():
     assert meta["pair_tp_enabled"] is True
     assert meta["pair_tp_mode"] == "ratio"
     assert meta["pair_tp_ratio"] == 2.5
+    assert meta["tp_switch"] is True
     assert meta["pair_tp_switch"] is True
     assert meta["portfolio_tp_enabled"] is True
     assert meta["portfolio_tp_amount"] == 30.0
-    assert meta["portfolio_tp_switch"] is False
+    assert meta["portfolio_tp_switch"] is True
     assert meta["combo_close_enabled"] is True
-    assert meta["switch_enabled"] is True  # pair switch 开启
+    assert meta["switch_enabled"] is True  # 止盈后换币开启
     assert meta["mode_label"] == "joint_switch"
     assert meta["group_name"] == "g1"
 

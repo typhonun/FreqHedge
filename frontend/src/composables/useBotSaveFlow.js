@@ -211,15 +211,21 @@ export function useBotSaveFlow(deps) {
       strategyConfig.grid.dynamic_whitelist = true
       strategyConfig.grid.pair_tp_enabled = false
       strategyConfig.grid.total_margin_limit_enable = false
-      // 旧配置迁移：hedge_joint_switch -> hedge_portfolio_tp_switch
-      if (strategyConfig.grid.hedge_joint_switch != null) {
-        if (strategyConfig.grid.hedge_portfolio_tp_switch == null) {
-          strategyConfig.grid.hedge_portfolio_tp_switch = !!strategyConfig.grid.hedge_joint_switch
+      // 旧配置迁移：合并止盈换币开关为 hedge_tp_switch
+      if (strategyConfig.grid.hedge_tp_switch == null) {
+        if (strategyConfig.grid.hedge_pair_tp_switch != null) {
+          strategyConfig.grid.hedge_tp_switch = !!strategyConfig.grid.hedge_pair_tp_switch
+        } else if (strategyConfig.grid.hedge_portfolio_tp_switch != null) {
+          strategyConfig.grid.hedge_tp_switch = !!strategyConfig.grid.hedge_portfolio_tp_switch
+        } else if (strategyConfig.grid.hedge_joint_switch != null) {
+          strategyConfig.grid.hedge_tp_switch = !!strategyConfig.grid.hedge_joint_switch
         }
-        delete strategyConfig.grid.hedge_joint_switch
       }
-      if (strategyConfig.grid.hedge_portfolio_tp_switch == null) {
-        strategyConfig.grid.hedge_portfolio_tp_switch = false
+      delete strategyConfig.grid.hedge_pair_tp_switch
+      delete strategyConfig.grid.hedge_portfolio_tp_switch
+      delete strategyConfig.grid.hedge_joint_switch
+      if (strategyConfig.grid.hedge_tp_switch == null) {
+        strategyConfig.grid.hedge_tp_switch = true
       }
     }
 
@@ -229,7 +235,7 @@ export function useBotSaveFlow(deps) {
       delete strategyConfig.grid.hedge_group
       delete strategyConfig.grid.hedge_peer_id
       delete strategyConfig.grid.hedge_joint_switch
-      delete strategyConfig.grid.hedge_portfolio_tp_switch
+      delete strategyConfig.grid.hedge_tp_switch
       delete strategyConfig.grid.hedge_pair_tp_enabled
       delete strategyConfig.grid.hedge_pair_tp_mode
       delete strategyConfig.grid.hedge_pair_tp_ratio
@@ -239,6 +245,7 @@ export function useBotSaveFlow(deps) {
       delete strategyConfig.grid.hedge_portfolio_tp_mode
       delete strategyConfig.grid.hedge_portfolio_tp_ratio
       delete strategyConfig.grid.hedge_portfolio_tp_amount
+      delete strategyConfig.grid.hedge_portfolio_tp_switch
       delete strategyConfig.grid.hedge_swap_min_score_gain
       delete strategyConfig.grid.hedge_optimal_min_score
       delete strategyConfig.grid.hedge_leg_max_float_loss_ratio
@@ -339,20 +346,22 @@ export function useBotSaveFlow(deps) {
       g.dynamic_whitelist = true
       g.pair_tp_enabled = false
       g.total_margin_limit_enable = false
-      if (g.hedge_joint_switch != null) {
-        if (g.hedge_portfolio_tp_switch == null) {
-          g.hedge_portfolio_tp_switch = !!g.hedge_joint_switch
-        }
-        delete g.hedge_joint_switch
+      if (g.hedge_tp_switch == null) {
+        if (g.hedge_pair_tp_switch != null) g.hedge_tp_switch = !!g.hedge_pair_tp_switch
+        else if (g.hedge_portfolio_tp_switch != null) g.hedge_tp_switch = !!g.hedge_portfolio_tp_switch
+        else if (g.hedge_joint_switch != null) g.hedge_tp_switch = !!g.hedge_joint_switch
       }
-      if (g.hedge_portfolio_tp_switch == null) g.hedge_portfolio_tp_switch = false
+      delete g.hedge_pair_tp_switch
+      delete g.hedge_portfolio_tp_switch
+      delete g.hedge_joint_switch
+      delete g.hedge_naked_remove_on_timeout
+      if (g.hedge_tp_switch == null) g.hedge_tp_switch = true
       if (g.scanner_accumulate == null) g.scanner_accumulate = false
       if (g.hedge_optimal_min_score == null) g.hedge_optimal_min_score = 65
       if (g.hedge_leg_max_float_loss_ratio == null) g.hedge_leg_max_float_loss_ratio = 15.0
       if (g.hedge_leg_max_margin_ratio == null) g.hedge_leg_max_margin_ratio = 60.0
       if (g.hedge_adverse_max_hold_hours == null) g.hedge_adverse_max_hold_hours = 48.0
       if (g.hedge_naked_leg_max_minutes == null) g.hedge_naked_leg_max_minutes = 120
-      if (g.hedge_naked_remove_on_timeout == null) g.hedge_naked_remove_on_timeout = true
       if (g.hedge_net_exposure_band == null) g.hedge_net_exposure_band = 0.5
       if (g.hedge_portfolio_sl_enabled == null) g.hedge_portfolio_sl_enabled = false
       if (!g.hedge_portfolio_sl_mode) g.hedge_portfolio_sl_mode = 'ratio'

@@ -11,8 +11,8 @@
 
 兼容：旧的外部 combo 组（combo_profit.json）若同时包含某对冲组两腿且
 enabled + target_profit>0，则作为组合止盈的兜底目标（source=legacy_combo），
-保证升级后单对（N=1）旧配置仍可触发；组合止盈开关沿用 hedge_joint_switch
-（已改名为 hedge_portfolio_tp_switch）的旧值。
+保证升级后单对（N=1）旧配置仍可触发；止盈换币开关统一读取 hedge_tp_switch
+（兼容旧 hedge_pair_tp_switch / hedge_portfolio_tp_switch / hedge_joint_switch）。
 """
 import json
 import logging
@@ -93,6 +93,25 @@ class HedgeRiskService:
         return len(values) == 2 and all(values)
 
     @classmethod
+    def _tp_switch(cls, legs: dict) -> bool:
+        """止盈换币开关：hedge_tp_switch 优先，兼容旧键。"""
+        values = []
+        for side in ("long", "short"):
+            grid = cls._leg_grid(legs.get(side) or {})
+            val = None
+            for key in (
+                "hedge_tp_switch",
+                "hedge_pair_tp_switch",
+                "hedge_portfolio_tp_switch",
+                "hedge_joint_switch",
+            ):
+                if grid.get(key) is not None:
+                    val = bool(grid.get(key))
+                    break
+            values.append(bool(val) if val is not None else False)
+        return len(values) == 2 and all(values)
+
+    @classmethod
     def _cfg_value(cls, legs: dict, key: str, default=None):
         for side in ("long", "short"):
             grid = cls._leg_grid(legs.get(side) or {})
@@ -112,7 +131,7 @@ class HedgeRiskService:
             "enabled": enabled,
             "mode": mode,
             "threshold": threshold,
-            "switch": cls._flag(legs, "hedge_pair_tp_switch"),
+            "switch": cls._tp_switch(legs),
             "source": "config",
         }
 
@@ -226,9 +245,7 @@ class HedgeRiskService:
 
     @classmethod
     def _portfolio_cfg(cls, group: str, legs: dict) -> dict:
-        switch = cls._flag(
-            legs, "hedge_portfolio_tp_switch", legacy="hedge_joint_switch"
-        )
+        switch = cls._tp_switch(legs)
         enabled = cls._flag(legs, "hedge_portfolio_tp_enabled")
         mode = str(cls._cfg_value(legs, "hedge_portfolio_tp_mode", "amount") or "amount").lower()
         if enabled:
@@ -657,14 +674,13 @@ class HedgeRiskService:
         cls._force_exit_pair(bot.get("id"), pair, f"hedge_naked_timeout_{group}")
         cls._wait_pair_closed(bot.get("id"), pair)
         cls._clear_naked(group, pair)
-        # 裸腿超时后默认把该对从白名单移除/轮换，避免反复单腿循环
-        if bool(cls._cfg_value(legs, "hedge_naked_remove_on_timeout", True)):
-            try:
-                cls._trigger_switch(group, legs, pair)
-            except Exception:
-                logger.warning(
-                    f"[HedgeRisk] 裸腿超时后触发换币扫描失败 group={group} pair={pair}"
-                )
+        # 裸腿超时后把该对从白名单移除/轮换，避免反复单腿循环
+        try:
+            cls._trigger_switch(group, legs, pair)
+        except Exception:
+            logger.warning(
+                f"[HedgeRisk] 裸腿超时后触发换币扫描失败 group={group} pair={pair}"
+            )
         realized, _, _ = cls._group_accounting(legs, cache_seconds=1)
         cls._save_round(
             f"{cls.PAIR_ROUND_PREFIX}{group}_{pair}",

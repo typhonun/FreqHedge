@@ -523,12 +523,18 @@ class RiskService:
             hedge_group = str(grid.get("hedge_group") or f"bot_{bot_id}")
             hedge_side = str(grid.get("hedge_side") or "long").lower()
             switch_on = grid.get(
-                "hedge_portfolio_tp_switch",
-                grid.get("hedge_joint_switch", False),
+                "hedge_tp_switch",
+                grid.get(
+                    "hedge_pair_tp_switch",
+                    grid.get(
+                        "hedge_portfolio_tp_switch",
+                        grid.get("hedge_joint_switch", False),
+                    ),
+                ),
             )
             if not switch_on:
                 logger.info(
-                    f"[Combo] 对冲组 {hedge_group} 机器人 {bot_id} 关闭了对冲组合止盈换币，跳过"
+                    f"[Combo] 对冲组 {hedge_group} 机器人 {bot_id} 关闭了止盈换币，跳过"
                 )
                 continue
             hedge_bots.setdefault(hedge_group, {})[hedge_side] = {

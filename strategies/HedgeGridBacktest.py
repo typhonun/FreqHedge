@@ -252,7 +252,9 @@ class HedgeGridBacktest(GridBotBase):
         self._pair_tp_mode = str(combo.get("pair_tp_mode") or "ratio").lower()
         self._pair_tp_ratio = self._safe_float(combo.get("pair_tp_ratio"))
         self._pair_tp_amount = self._safe_float(combo.get("pair_tp_amount"))
-        self._pair_tp_switch = bool(combo.get("pair_tp_switch", False))
+        self._pair_tp_switch = bool(
+            combo.get("tp_switch", combo.get("pair_tp_switch", False))
+        )
 
         # 对冲组合止盈（per-portfolio；兼容旧 target_profit 作为金额目标）
         legacy_target = self._combo_target
@@ -277,8 +279,11 @@ class HedgeGridBacktest(GridBotBase):
             self._portfolio_tp_ratio = 0.0
         self._portfolio_tp_switch = bool(
             combo.get(
-                "portfolio_tp_switch",
-                combo.get("switch_enabled", legacy_target > 0),
+                "tp_switch",
+                combo.get(
+                    "portfolio_tp_switch",
+                    combo.get("switch_enabled", legacy_target > 0),
+                ),
             )
         )
         self._combo_close_enabled = bool(
@@ -300,9 +305,7 @@ class HedgeGridBacktest(GridBotBase):
             _combo_or_grid("hedge_naked_leg_max_minutes", 0.0)
         )
         self._require_paired_entry = True
-        self._naked_remove_on_timeout = bool(
-            _combo_or_grid("hedge_naked_remove_on_timeout", True)
-        )
+        self._naked_remove_on_timeout = True
         self._net_exposure_band = self._safe_float(
             _combo_or_grid("hedge_net_exposure_band", 0.0)
         )
@@ -678,6 +681,7 @@ class HedgeGridBacktest(GridBotBase):
             "pair_tp_mode": self._pair_tp_mode,
             "pair_tp_ratio": self._pair_tp_ratio,
             "pair_tp_amount": self._pair_tp_amount,
+            "tp_switch": self._pair_tp_switch,
             "pair_tp_switch": self._pair_tp_switch,
             "portfolio_tp_enabled": self._portfolio_tp_enabled,
             "portfolio_tp_mode": self._portfolio_tp_mode,

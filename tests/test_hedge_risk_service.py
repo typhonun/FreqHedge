@@ -42,12 +42,11 @@ def _grid(**overrides):
         "hedge_pair_tp_mode": "amount",
         "hedge_pair_tp_amount": 5.0,
         "hedge_pair_tp_ratio": 1.0,
-        "hedge_pair_tp_switch": False,
         "hedge_portfolio_tp_enabled": False,
         "hedge_portfolio_tp_mode": "amount",
         "hedge_portfolio_tp_amount": 10.0,
         "hedge_portfolio_tp_ratio": 1.0,
-        "hedge_portfolio_tp_switch": False,
+        "hedge_tp_switch": False,
     }
     grid.update(overrides)
     return grid
@@ -212,10 +211,10 @@ def test_legacy_combo_group_fallback_enables_portfolio_tp(tmp_path, kv_store, mo
     monkeypatch.setattr(
         "app.services.hedge_risk_service.COMBO_CONFIG_PATH", combo_file
     )
-    # 旧开关 hedge_joint_switch=True（未迁移场景：新键缺失）应驱动组合止盈换币
+    # 旧开关 hedge_joint_switch=True（未迁移场景：新键缺失）应驱动止盈换币
     legs = _legs(
         pair=pair,
-        hedge_portfolio_tp_switch=None,
+        hedge_tp_switch=None,
         hedge_joint_switch=True,
     )
     cfg = HedgeRiskService._portfolio_cfg("g1", legs)
@@ -238,7 +237,7 @@ def test_pair_tp_switch_triggers_switch_with_pair(kv_store, monkeypatch):
         pair=pair,
         hedge_pair_tp_enabled=True,
         hedge_pair_tp_amount=5.0,
-        hedge_pair_tp_switch=True,
+        hedge_tp_switch=True,
     )
     state = {"realized": {pair: 0.0}, "floating": {pair: 6.0}, "open": {pair}}
     closed = {"realized": {pair: 6.0}}
@@ -297,11 +296,23 @@ def test_combo_profit_skips_group_with_hedge_bot(tmp_path, monkeypatch):
 def test_normalize_hedge_tp_config_migrates_legacy_key():
     grid = {"hedge_joint_switch": True}
     normalize_hedge_tp_config(grid)
-    assert grid["hedge_portfolio_tp_switch"] is True
+    assert grid["hedge_tp_switch"] is True
     assert "hedge_joint_switch" not in grid
 
-    # 新键优先，旧键被清理
+    # 旧键按 pair -> portfolio -> joint 优先级迁移，且全部清理
     grid2 = {"hedge_joint_switch": True, "hedge_portfolio_tp_switch": False}
     normalize_hedge_tp_config(grid2)
-    assert grid2["hedge_portfolio_tp_switch"] is False
+    assert grid2["hedge_tp_switch"] is False
     assert "hedge_joint_switch" not in grid2
+    assert "hedge_portfolio_tp_switch" not in grid2
+
+    grid3 = {"hedge_pair_tp_switch": True, "hedge_portfolio_tp_switch": False}
+    normalize_hedge_tp_config(grid3)
+    assert grid3["hedge_tp_switch"] is True
+    assert "hedge_pair_tp_switch" not in grid3
+
+    # 新键优先，旧键被清理
+    grid4 = {"hedge_tp_switch": False, "hedge_pair_tp_switch": True}
+    normalize_hedge_tp_config(grid4)
+    assert grid4["hedge_tp_switch"] is False
+    assert "hedge_pair_tp_switch" not in grid4

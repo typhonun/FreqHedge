@@ -132,11 +132,12 @@ def _normalize_manual_grid_config(data: dict) -> dict:
     grid.pop("smart_range_mode", None)
     for key in (
         "hedge_side", "hedge_group", "hedge_peer_id", "hedge_joint_switch",
+        "hedge_tp_switch", "hedge_pair_tp_switch", "hedge_portfolio_tp_switch",
         "hedge_pair_tp_enabled", "hedge_pair_tp_mode", "hedge_pair_tp_ratio",
-        "hedge_pair_tp_amount", "hedge_pair_tp_switch",
+        "hedge_pair_tp_amount",
         "hedge_portfolio_tp_enabled", "hedge_portfolio_tp_mode",
         "hedge_portfolio_tp_ratio", "hedge_portfolio_tp_amount",
-        "hedge_portfolio_tp_switch",
+        "hedge_naked_remove_on_timeout",
     ):
         grid.pop(key, None)
     return data

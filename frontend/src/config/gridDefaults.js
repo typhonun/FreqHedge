@@ -49,12 +49,11 @@ export const GRID_DEFAULTS = Object.freeze({
   hedge_pair_tp_mode: 'ratio',    // 'ratio' | 'amount'
   hedge_pair_tp_ratio: 3.0,
   hedge_pair_tp_amount: 10,
-  hedge_pair_tp_switch: true,     // 单对止盈后是否换币
   hedge_portfolio_tp_enabled: false, // 对冲组合止盈：整组合并本轮净利达标（兜底，默认关闭）
   hedge_portfolio_tp_mode: 'amount',
   hedge_portfolio_tp_ratio: 3.0,
   hedge_portfolio_tp_amount: 10,
-  hedge_portfolio_tp_switch: false, // 原 hedge_joint_switch（对冲组合止盈换币）
+  hedge_tp_switch: true,          // 单币/组合止盈达标平仓后是否换币（共用）
   // 对冲最优筛选模式：复用 scanner_accumulate 开关，评分门槛独立标定（对冲评分尺度高于多因子）
   hedge_optimal_min_score: 65,
   // Phase 2: 换币成本门 + 单腿护栏（默认开启作为尾部兜底）
@@ -64,7 +63,6 @@ export const GRID_DEFAULTS = Object.freeze({
   hedge_adverse_max_hold_hours: 48.0,
   // 强制配对/裸腿/净敞口/组合止损兜底
   hedge_naked_leg_max_minutes: 120,
-  hedge_naked_remove_on_timeout: true,
   hedge_net_exposure_band: 0.5,
   hedge_portfolio_sl_enabled: false,
   hedge_portfolio_sl_mode: 'ratio',

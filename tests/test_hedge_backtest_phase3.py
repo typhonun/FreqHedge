@@ -91,12 +91,11 @@ def _grid(**overrides):
         "hedge_pair_tp_mode": "ratio",
         "hedge_pair_tp_ratio": 2.0,
         "hedge_pair_tp_amount": 10.0,
-        "hedge_pair_tp_switch": True,
         "hedge_portfolio_tp_enabled": False,
         "hedge_portfolio_tp_mode": "amount",
         "hedge_portfolio_tp_ratio": 3.0,
         "hedge_portfolio_tp_amount": 20.0,
-        "hedge_portfolio_tp_switch": False,
+        "hedge_tp_switch": True,
     }
     grid.update(overrides)
     return grid
@@ -120,7 +119,6 @@ def test_hedge_backtest_plan_multi_pair_two_level_tp(monkeypatch):
             hedge_portfolio_tp_enabled=True,
             hedge_portfolio_tp_mode="amount",
             hedge_portfolio_tp_amount=20.0,
-            hedge_portfolio_tp_switch=True,
         )},
     }
     monkeypatch.setattr(
@@ -158,7 +156,6 @@ def test_prepare_hedge_joint_config_two_level_tp(monkeypatch, tmp_path):
             hedge_portfolio_tp_enabled=True,
             hedge_portfolio_tp_mode="amount",
             hedge_portfolio_tp_amount=20.0,
-            hedge_portfolio_tp_switch=True,
         )}},
     }
     short_cfg = {
@@ -169,7 +166,6 @@ def test_prepare_hedge_joint_config_two_level_tp(monkeypatch, tmp_path):
             hedge_portfolio_tp_enabled=True,
             hedge_portfolio_tp_mode="amount",
             hedge_portfolio_tp_amount=20.0,
-            hedge_portfolio_tp_switch=True,
         )}},
     }
     written = {}
@@ -222,7 +218,6 @@ def test_hedge_summary_shows_max_pairs_and_two_level_tp():
         hedge_portfolio_tp_enabled=True,
         hedge_portfolio_tp_mode="amount",
         hedge_portfolio_tp_amount=20.0,
-        hedge_portfolio_tp_switch=True,
     )
     long_bot = {
         "capital": 1000, "leverage": 5, "maxOpenTrades": 3,
@@ -297,9 +292,8 @@ def test_hedge_summary_shows_max_pairs_and_two_level_tp():
     assert "多/空两腿" in max_pairs["note"]
 
     assert global_rows["单币对冲止盈"]["effective"] == "开启（2%）"
-    assert global_rows["单币止盈换币"]["effective"] == "启用"
     assert global_rows["对冲组合止盈"]["effective"] == "开启（20 USDT）"
-    assert global_rows["对冲组合止盈换币"]["effective"] == "启用"
+    assert global_rows["止盈后换币"]["effective"] == "启用"
 
     text = "\n".join(_format_strategy_config_lines(summary))
     assert "最大对冲对数" in text

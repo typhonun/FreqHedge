@@ -431,10 +431,6 @@
                 />
                 <span class="unit-text">{{ config.grid.hedge_pair_tp_mode === 'amount' ? 'USDT' : '%' }}</span>
               </div>
-              <div class="hedge-tp-card__row">
-                <span class="smart-label hedge-tp-card__label">达标后换币</span>
-                <el-switch v-model="config.grid.hedge_pair_tp_switch" />
-              </div>
             </div>
 
             <div v-if="config.grid.hedge_portfolio_tp_enabled" class="hedge-tp-card">
@@ -460,10 +456,6 @@
                   controls-position="right" class="num-input"
                 />
                 <span class="unit-text">{{ config.grid.hedge_portfolio_tp_mode === 'amount' ? 'USDT' : '%' }}</span>
-              </div>
-              <div class="hedge-tp-card__row">
-                <span class="smart-label hedge-tp-card__label">达标后换币</span>
-                <el-switch v-model="config.grid.hedge_portfolio_tp_switch" />
               </div>
             </div>
 
@@ -661,6 +653,18 @@
           </el-form-item>
         </div>
 
+        <!-- 止盈后换币（单币/组合止盈共用） -->
+        <div v-if="isScanner && isHedgeMode" class="form-row hedge-config__row">
+          <el-form-item label="止盈后换币" class="form-item-half">
+            <div class="input-with-icon">
+              <el-switch v-model="config.grid.hedge_tp_switch" />
+              <el-tooltip placement="top" effect="dark" content="单币对冲止盈或对冲组合止盈达标平仓后，立即扫描并轮换交易对；关闭则原地等待重新开仓">
+                <el-icon class="section-label__info"><InfoFilled /></el-icon>
+              </el-tooltip>
+            </div>
+          </el-form-item>
+        </div>
+
         <!-- 对冲换币：定时轮换 + 成本门 -->
         <div v-if="isScanner && isHedgeMode" class="form-row hedge-config__row">
           <el-form-item label="定时换币间隔(h)" class="form-item-half">
@@ -771,17 +775,6 @@
             <div class="input-with-icon">
               <el-input-number v-model="config.grid.hedge_net_exposure_band" :min="0" :max="1" :step="0.1" :precision="2" :controls="false" class="num-input" />
               <el-tooltip placement="top" effect="dark" content="单对 |多-空|/max(多,空) 超过该带时禁止超重侧继续加仓（0=关闭）；单腿状态敞口=1 会禁止该腿加仓">
-                <el-icon class="section-label__info"><InfoFilled /></el-icon>
-              </el-tooltip>
-            </div>
-          </el-form-item>
-        </div>
-
-        <div v-if="isScanner && isHedgeMode" class="form-row hedge-config__row">
-          <el-form-item label="裸腿超时换出该对" class="form-item-half">
-            <div class="input-with-icon">
-              <el-switch v-model="config.grid.hedge_naked_remove_on_timeout" />
-              <el-tooltip placement="top" effect="dark" content="开启：裸腿超时平仓后立即扫描并替换该交易对；关闭：仅按冷却时间暂停重入">
                 <el-icon class="section-label__info"><InfoFilled /></el-icon>
               </el-tooltip>
             </div>
@@ -1782,19 +1775,21 @@ watch(
       g.dynamic_whitelist = true
       g.pair_tp_enabled = false
       g.total_margin_limit_enable = false
-      // 旧配置迁移：hedge_joint_switch -> hedge_portfolio_tp_switch
-      if (g.hedge_joint_switch != null) {
-        if (g.hedge_portfolio_tp_switch == null) {
-          g.hedge_portfolio_tp_switch = !!g.hedge_joint_switch
-        }
-        delete g.hedge_joint_switch
+      // 旧配置迁移：合并止盈换币开关为 hedge_tp_switch
+      if (g.hedge_tp_switch == null) {
+        if (g.hedge_pair_tp_switch != null) g.hedge_tp_switch = !!g.hedge_pair_tp_switch
+        else if (g.hedge_portfolio_tp_switch != null) g.hedge_tp_switch = !!g.hedge_portfolio_tp_switch
+        else if (g.hedge_joint_switch != null) g.hedge_tp_switch = !!g.hedge_joint_switch
       }
-      if (g.hedge_portfolio_tp_switch == null) g.hedge_portfolio_tp_switch = false
+      delete g.hedge_pair_tp_switch
+      delete g.hedge_portfolio_tp_switch
+      delete g.hedge_joint_switch
+      delete g.hedge_naked_remove_on_timeout
+      if (g.hedge_tp_switch == null) g.hedge_tp_switch = true
       if (g.hedge_pair_tp_enabled == null) g.hedge_pair_tp_enabled = false
       if (!g.hedge_pair_tp_mode) g.hedge_pair_tp_mode = 'ratio'
       if (g.hedge_pair_tp_ratio == null) g.hedge_pair_tp_ratio = 3.0
       if (g.hedge_pair_tp_amount == null) g.hedge_pair_tp_amount = 10
-      if (g.hedge_pair_tp_switch == null) g.hedge_pair_tp_switch = true
       if (g.hedge_portfolio_tp_enabled == null) g.hedge_portfolio_tp_enabled = false
       if (!g.hedge_portfolio_tp_mode) g.hedge_portfolio_tp_mode = 'amount'
       if (g.hedge_portfolio_tp_ratio == null) g.hedge_portfolio_tp_ratio = 3.0
@@ -1805,7 +1800,6 @@ watch(
       if (g.hedge_leg_max_margin_ratio == null) g.hedge_leg_max_margin_ratio = 60.0
       if (g.hedge_adverse_max_hold_hours == null) g.hedge_adverse_max_hold_hours = 48.0
       if (g.hedge_naked_leg_max_minutes == null) g.hedge_naked_leg_max_minutes = 120
-      if (g.hedge_naked_remove_on_timeout == null) g.hedge_naked_remove_on_timeout = true
       if (g.hedge_net_exposure_band == null) g.hedge_net_exposure_band = 0.5
       if (g.hedge_portfolio_sl_enabled == null) g.hedge_portfolio_sl_enabled = false
       if (!g.hedge_portfolio_sl_mode) g.hedge_portfolio_sl_mode = 'ratio'

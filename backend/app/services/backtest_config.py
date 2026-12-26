@@ -843,12 +843,18 @@ def _hedge_peer_bot(bot: dict, bot_id: int) -> tuple[int | None, dict | None]:
 
 
 def _hedge_switch_flag(grid: dict) -> bool:
-    """对冲组合止盈换币开关：新键优先，兼容旧 hedge_joint_switch。"""
+    """止盈换币开关：hedge_tp_switch 优先，兼容旧键。"""
     if not isinstance(grid, dict):
         return False
-    if grid.get("hedge_portfolio_tp_switch") is not None:
-        return bool(grid.get("hedge_portfolio_tp_switch"))
-    return bool(grid.get("hedge_joint_switch", False))
+    for key in (
+        "hedge_tp_switch",
+        "hedge_pair_tp_switch",
+        "hedge_portfolio_tp_switch",
+        "hedge_joint_switch",
+    ):
+        if grid.get(key) is not None:
+            return bool(grid.get(key))
+    return False
 
 
 def _hedge_backtest_plan(bot: dict, bot_id: int) -> dict:
@@ -899,12 +905,27 @@ def _hedge_backtest_plan(bot: dict, bot_id: int) -> dict:
                 return g.get(key)
         return default
 
-    both_switch = _both_flag("hedge_portfolio_tp_switch", legacy="hedge_joint_switch")
+    def _tp_switch() -> bool:
+        values = []
+        for g in (long_grid, short_grid):
+            val = None
+            for key in (
+                "hedge_tp_switch",
+                "hedge_pair_tp_switch",
+                "hedge_portfolio_tp_switch",
+                "hedge_joint_switch",
+            ):
+                if g.get(key) is not None:
+                    val = bool(g.get(key))
+                    break
+            values.append(bool(val) if val is not None else False)
+        return len(values) == 2 and all(values)
+
+    tp_switch = _tp_switch()
     pair_tp_enabled = _both_flag("hedge_pair_tp_enabled")
     pair_tp_mode = str(_first_value("hedge_pair_tp_mode", "ratio") or "ratio").lower()
     pair_tp_ratio = _safe_float(_first_value("hedge_pair_tp_ratio", 0.0), 0.0)
     pair_tp_amount = _safe_float(_first_value("hedge_pair_tp_amount", 0.0), 0.0)
-    pair_tp_switch = _both_flag("hedge_pair_tp_switch")
     portfolio_tp_enabled = _both_flag("hedge_portfolio_tp_enabled")
     portfolio_tp_mode = str(
         _first_value("hedge_portfolio_tp_mode", "amount") or "amount"
@@ -912,9 +933,6 @@ def _hedge_backtest_plan(bot: dict, bot_id: int) -> dict:
     portfolio_tp_ratio = _safe_float(_first_value("hedge_portfolio_tp_ratio", 0.0), 0.0)
     portfolio_tp_amount = _safe_float(
         _first_value("hedge_portfolio_tp_amount", 0.0), 0.0
-    )
-    portfolio_tp_switch = _both_flag(
-        "hedge_portfolio_tp_switch", legacy="hedge_joint_switch"
     )
     portfolio_sl_enabled = _both_flag("hedge_portfolio_sl_enabled")
     portfolio_sl_mode = str(
@@ -929,14 +947,7 @@ def _hedge_backtest_plan(bot: dict, bot_id: int) -> dict:
     )
     net_exposure_band = _safe_float(_first_value("hedge_net_exposure_band", 0.0), 0.0)
 
-    def _both_flag_default(key: str, default: bool = True) -> bool:
-        values = []
-        for g in (long_grid, short_grid):
-            values.append(bool(g.get(key)) if g.get(key) is not None else bool(default))
-        return len(values) == 2 and all(values)
-
     require_paired_entry = True
-    naked_remove_on_timeout = _both_flag_default("hedge_naked_remove_on_timeout", True)
 
     combo_group = _combo_group_for_bot_ids({leg["bot_id"] for leg in legs})
     target_profit = _safe_float((combo_group or {}).get("target_profit"), 0.0)
@@ -960,10 +971,7 @@ def _hedge_backtest_plan(bot: dict, bot_id: int) -> dict:
         )
     )
     combo_close_enabled = bool(portfolio_close_enabled or pair_close_enabled)
-    switch_enabled = bool(
-        (portfolio_close_enabled and portfolio_tp_switch)
-        or (pair_close_enabled and pair_tp_switch)
-    )
+    switch_enabled = bool(combo_close_enabled and tp_switch)
     scanner_enabled = all(
         bool(g.get("dynamic_whitelist")) for g in (long_grid, short_grid)
     )
@@ -999,26 +1007,27 @@ def _hedge_backtest_plan(bot: dict, bot_id: int) -> dict:
             "max_pairs": max_pairs,
             "scanner_enabled": scanner_enabled,
             "joint_switch": switch_enabled,
-            "both_switch": both_switch,
+            "both_switch": tp_switch,
+            "tp_switch": tp_switch,
             "combo_close_enabled": combo_close_enabled,
             "switch_enabled": switch_enabled,
             "pair_tp_enabled": pair_close_enabled,
             "pair_tp_mode": pair_tp_mode,
             "pair_tp_ratio": pair_tp_ratio,
             "pair_tp_amount": pair_tp_amount,
-            "pair_tp_switch": pair_tp_switch,
+            "pair_tp_switch": tp_switch,
             "portfolio_tp_enabled": portfolio_close_enabled,
             "portfolio_tp_mode": portfolio_tp_mode,
             "portfolio_tp_ratio": portfolio_tp_ratio,
             "portfolio_tp_amount": portfolio_tp_amount,
-            "portfolio_tp_switch": portfolio_tp_switch,
+            "portfolio_tp_switch": tp_switch,
             "portfolio_sl_enabled": portfolio_sl_enabled,
             "portfolio_sl_mode": portfolio_sl_mode,
             "portfolio_sl_ratio": portfolio_sl_ratio,
             "portfolio_sl_amount": portfolio_sl_amount,
             "naked_leg_max_minutes": naked_leg_max_minutes,
             "require_paired_entry": require_paired_entry,
-            "naked_remove_on_timeout": naked_remove_on_timeout,
+            "naked_remove_on_timeout": True,
             "net_exposure_band": net_exposure_band,
             "mode_label": mode_label,
             "shared_wallet": True,
