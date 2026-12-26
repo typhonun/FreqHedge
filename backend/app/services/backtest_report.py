@@ -705,6 +705,12 @@ def _read_wallet_equity_curve(result_file) -> list:
     freqtrade 把每次钱包采样存为 ``*_wallet.feather``（列：date,currency,rate,balance），
     其中 futures 的未实现盈亏已计入（见 backtesting._capture_unrealized_pnl）。
     返回 [{time: ms_epoch, balance: float}]，最多约 1500 个点（均匀抽样）。
+
+    权益口径统一为“主钱包行 + 子钱包调整”：
+    - 同一时间的第一行视为主钱包行，其余行之和为子钱包调整（adj）；
+    - 当 adj 缺失（仅剩主行）时，沿用上一有效 adj，避免整段曲线跳到主行全额；
+    - 曲线末尾的结算快照（与前一点间隔极小且主行已结算）直接取主行；
+    - 首行之后若主行本身为负或异常，则回退到该时间点的总和。
     """
     if not isinstance(result_file, Path) or result_file.suffix != ".zip":
         return []
@@ -719,7 +725,7 @@ def _read_wallet_equity_curve(result_file) -> list:
         if df is None or df.empty:
             return []
         df["total_quote"] = df["rate"].astype(float) * df["balance"].astype(float)
-        curve = df.groupby("date")["total_quote"].sum().sort_index()
+        curve = _unified_wallet_equity(df)
         items = list(curve.items())
     except Exception as e:
         print(f"[backtest] 读取钱包曲线失败 {result_file}: {e}")
@@ -745,6 +751,83 @@ def _read_wallet_equity_curve(result_file) -> list:
         except Exception:
             continue
     return points
+
+
+def _unified_wallet_equity(df) -> "pd.Series":
+    """按时间统一钱包权益：主行 + 子钱包调整（adj 缺失时前值填充）。
+
+    同一时间多行时，第一行视为主钱包行，其余行之和为 adj。
+    若某时间点只有主行（adj 缺失），沿用上一有效 adj；
+    若主行 <= 0 或非有限，回退到该时间点的总和并作为新的主行锚点。
+    曲线末尾与前一点仅相差微秒/毫秒的结算快照直接取主行（adj 已结算为 0）。
+    """
+    if df is None or getattr(df, "empty", True):
+        return pd.Series(dtype=float)
+    grouped = df.groupby("date", sort=True)
+
+    def _first_total_week(group):
+        values = group["total_quote"].astype(float)
+        first = float(values.iloc[0]) if len(values) else 0.0
+        total = float(values.sum()) if len(values) else 0.0
+        adj = total - first if len(values) > 1 else None
+        return first, total, adj
+
+    rows = grouped.apply(_first_total_week, include_groups=False)
+    if rows.empty:
+        return pd.Series(dtype=float)
+
+    main_values = []
+    totals = []
+    adjs = []
+    for first, total, adj in rows.tolist():
+        main_values.append(float(first))
+        totals.append(float(total))
+        adjs.append(None if adj is None else float(adj))
+
+    equity = []
+    last_valid_adj = None
+    last_valid_main = None
+    index = grouped.size().index
+    timestamps = list(index)
+    # 尾部结算快照：最后一个点 adj 缺失、与前一点仅相差微秒/毫秒、主行已跳到结算值
+    is_settlement_tail = False
+    if len(timestamps) >= 2 and adjs and adjs[-1] is None:
+        try:
+            delta_seconds = (pd.Timestamp(timestamps[-1]) - pd.Timestamp(timestamps[-2])).total_seconds()
+        except Exception:
+            delta_seconds = None
+        if delta_seconds is not None and 0 <= delta_seconds < 1:
+            last_main = main_values[-1]
+            prev_main = main_values[-2]
+            if math.isfinite(last_main) and math.isfinite(prev_main) and abs(last_main - prev_main) > 1e-9:
+                is_settlement_tail = True
+
+    for idx, main in enumerate(main_values):
+        adj = adjs[idx]
+        if adj is not None and math.isfinite(adj):
+            last_valid_adj = adj
+        if is_settlement_tail and idx == len(main_values) - 1 and math.isfinite(main) and main > 0:
+            # 结算尾点：子钱包已落袋，直接取主行作为最终权益
+            equity.append(main)
+            last_valid_main = main
+            last_valid_adj = 0.0
+            continue
+        if math.isfinite(main) and main > 0:
+            last_valid_main = main
+            use_adj = adj if (adj is not None and math.isfinite(adj)) else (last_valid_adj or 0.0)
+            equity.append(main + use_adj)
+        else:
+            total = totals[idx]
+            if math.isfinite(total):
+                equity.append(total)
+                if total > 0:
+                    last_valid_main = total
+                    # 主行异常时以总和为锚点，清掉旧 adj，避免后续主行叠加错误调整
+                    last_valid_adj = 0.0
+            else:
+                equity.append(last_valid_main if last_valid_main is not None else 0.0)
+
+    return pd.Series(equity, index=index, dtype=float)
 
 
 # ══════════════════════════════════════════════════════════════
@@ -1262,6 +1345,10 @@ def _equity_curve_ratios(equity_curve: list, starting_balance: float) -> tuple[f
 def _merge_wallet_equity_curves(long_curve: list, short_curve: list) -> list:
     """Merge wallet equity curves from long and short legs for hedge mode.
 
+    按并集时间轴对齐：每个时间点取两腿各自最近一次采样值（前值填充），
+    时间轴从两腿最早时间开始；某一腿尚未开始时按其首个采样值回填，
+    避免同时间求和导致时间戳不一致时整段缺失一条腿。
+
     Args:
         long_curve: Equity curve from long leg [{time, balance}]
         short_curve: Equity curve from short leg [{time, balance}]
@@ -1274,25 +1361,47 @@ def _merge_wallet_equity_curves(long_curve: list, short_curve: list) -> list:
     if not isinstance(short_curve, list):
         short_curve = []
 
-    # Create a dict to merge balances by timestamp
-    merged: dict = {}
+    def _normalized(curve: list) -> list[tuple[float, float]]:
+        points: dict[float, float] = {}
+        for point in curve:
+            if not isinstance(point, dict):
+                continue
+            ts = _safe_float(point.get("time", 0), 0)
+            balance = _safe_float(point.get("balance", 0), 0)
+            if ts > 0 and math.isfinite(balance):
+                points[ts] = balance
+        return sorted(points.items())
 
-    for point in long_curve:
-        ts = _safe_float(point.get("time", 0), 0)
-        if ts > 0:
-            merged[ts] = merged.get(ts, 0.0) + _safe_float(point.get("balance", 0), 0)
+    long_points = _normalized(long_curve)
+    short_points = _normalized(short_curve)
+    if not long_points and not short_points:
+        return []
+    if not long_points:
+        return [{"time": ts, "balance": round(b, 4)} for ts, b in short_points]
+    if not short_points:
+        return [{"time": ts, "balance": round(b, 4)} for ts, b in long_points]
 
-    for point in short_curve:
-        ts = _safe_float(point.get("time", 0), 0)
-        if ts > 0:
-            merged[ts] = merged.get(ts, 0.0) + _safe_float(point.get("balance", 0), 0)
+    timestamps = sorted({ts for ts, _ in long_points} | {ts for ts, _ in short_points})
+    start_ts = timestamps[0]
 
-    # Convert back to list and sort by time
-    result = [
-        {"time": ts, "balance": round(balance, 4)}
-        for ts, balance in sorted(merged.items())
+    def _aligned(points: list[tuple[float, float]]) -> list[float]:
+        values: list[float] = []
+        idx = 0
+        current = points[0][1]
+        for ts in timestamps:
+            while idx < len(points) and points[idx][0] <= ts:
+                current = points[idx][1]
+                idx += 1
+            # ts 落在首点之前时，回填首个采样值
+            values.append(current)
+        return values
+
+    long_values = _aligned(long_points)
+    short_values = _aligned(short_points)
+    return [
+        {"time": ts, "balance": round(lv + sv, 4)}
+        for ts, lv, sv in zip(timestamps, long_values, short_values)
     ]
-    return result
 
 
 def _parse_summary(data: dict) -> dict:

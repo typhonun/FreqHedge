@@ -7,6 +7,8 @@ from app.services.backtest_report import (
     _build_backtest_report_text,
     _build_strategy_config_summary,
     _format_strategy_config_lines,
+    _merge_wallet_equity_curves,
+    _unified_wallet_equity,
 )
 
 ROOT = Path(__file__).resolve().parent.parent
@@ -327,3 +329,42 @@ def test_hedge_switch_report_does_not_show_fixed_pair():
     report = _build_backtest_report_text(job)
     assert "扫描换币" in report
     assert "固定交易对: NIGHT/USDT:USDT" not in report
+
+
+def test_unified_wallet_equity_forward_fills_missing_adjustment():
+    import pandas as pd
+
+    df = pd.DataFrame([
+        {"date": "2026-01-01 00:00:00+00:00", "total_quote": 1000.0},
+        {"date": "2026-01-01 00:05:00+00:00", "total_quote": 1000.0},
+        {"date": "2026-01-01 00:05:00+00:00", "total_quote": -100.0},
+        # 子钱包行缺失：仅剩主行，应沿用上一 adj=-100，而不是跳到 1000
+        {"date": "2026-01-01 00:10:00+00:00", "total_quote": 1000.0},
+        {"date": "2026-01-01 00:15:00+00:00", "total_quote": 1000.0},
+        {"date": "2026-01-01 00:15:00+00:00", "total_quote": -50.0},
+        # 结算尾点：与前一点仅差 1 微秒、主行跳到最终结算值，直接取主行
+        {"date": "2026-01-01 00:15:00.000001+00:00", "total_quote": 950.0},
+    ])
+    df["date"] = pd.to_datetime(df["date"], utc=True, format="mixed")
+    curve = _unified_wallet_equity(df)
+    assert curve.tolist() == [1000.0, 900.0, 900.0, 950.0, 950.0]
+
+
+def test_merge_wallet_equity_curves_forward_fills_timestamps():
+    long_curve = [
+        {"time": 1, "balance": 100.0},
+        {"time": 3, "balance": 110.0},
+        {"time": 5, "balance": 120.0},
+    ]
+    short_curve = [
+        {"time": 2, "balance": 50.0},
+        {"time": 4, "balance": 55.0},
+    ]
+    merged = _merge_wallet_equity_curves(long_curve, short_curve)
+    assert merged == [
+        {"time": 1.0, "balance": 150.0},
+        {"time": 2.0, "balance": 150.0},
+        {"time": 3.0, "balance": 160.0},
+        {"time": 4.0, "balance": 165.0},
+        {"time": 5.0, "balance": 175.0},
+    ]
