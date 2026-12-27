@@ -100,7 +100,7 @@ def test_scanner_exchange_sets_connect_timeout(monkeypatch):
     assert scanner.exchange.timeout == 12345
 
 
-def test_scanner_takes_top_n_without_score_floor(monkeypatch):
+def test_scanner_filters_by_min_score_and_keeps_full_scores(monkeypatch):
     pytest.importorskip("ccxt")
     from app.services import grid_scanner
 
@@ -120,16 +120,19 @@ def test_scanner_takes_top_n_without_score_floor(monkeypatch):
         lambda pool, direction: list(scored) if direction == "LONG" else [],
     )
 
+    # 默认门槛 55：全部低于门槛 → 预览为空，但全池分数表仍保留（供演化比较）
     result = scanner.scan(target_long=3, target_short=0, top_n=0, mcap_max_rank=0)
-
-    assert [c["symbol"] for c in result["longs"]] == [
-        "A/USDT:USDT", "B/USDT:USDT", "C/USDT:USDT",
-    ]
-    assert all(c["is_low_score"] for c in result["longs"])
-    assert all(c["is_fallback"] for c in result["longs"])
+    assert result["longs"] == []
     assert set(result["scores"]["LONG"]) == {
         "A/USDT:USDT", "B/USDT:USDT", "C/USDT:USDT", "D/USDT:USDT",
     }
+
+    # 门槛 20：只返回达标候选，按分数降序取前 target_count
+    result2 = scanner.scan(
+        target_long=3, target_short=0, top_n=0, mcap_max_rank=0, min_score=20.0,
+    )
+    assert [c["symbol"] for c in result2["longs"]] == ["A/USDT:USDT"]
+    assert result2["longs"][0]["is_low_score"] is True
 
 
 def test_historical_selection_takes_top_n_without_score_floor(monkeypatch):
@@ -156,22 +159,43 @@ def test_evolve_whitelist_normal_gradual_and_replacement():
     scores = {
         "A": 80.0, "B": 60.0, "C": 40.0, "D": 20.0, "E": -5.0,
     }
-    wl, added = evolve_whitelist([], scores, set(), cap=5, mode="normal", target_count=1)
+    # 选币门槛 = 开仓门槛：普通模式也只新增 >= optimal_min_score 的候选
+    wl, added = evolve_whitelist(
+        [], scores, set(), cap=5, mode="normal", target_count=1, optimal_min_score=30.0,
+    )
     assert wl == ["A"] and added == ["A"]
 
-    wl, added = evolve_whitelist(wl, scores, {"A"}, cap=5, mode="normal", target_count=1)
+    wl, added = evolve_whitelist(
+        wl, scores, {"A"}, cap=5, mode="normal", target_count=1, optimal_min_score=30.0,
+    )
     assert wl == ["A", "B"] and added == ["B"]
 
-    wl, added = evolve_whitelist(wl, scores, set(), cap=5, mode="normal", target_count=1)
+    wl, added = evolve_whitelist(
+        wl, scores, set(), cap=5, mode="normal", target_count=1, optimal_min_score=30.0,
+    )
     assert wl == ["A", "B", "C"] and added == ["C"]
 
-    # 满容量后：已持仓 A 钉住，最差未持仓 E 被更高分 F 替换
-    full = ["A", "B", "C", "D", "E"]
+    # 低于门槛 D/E 不会入选；未持仓且不达标的存量成员会被移出
+    wl, added = evolve_whitelist(
+        ["A", "D"], scores, set(), cap=5, mode="normal", target_count=5, optimal_min_score=30.0,
+    )
+    assert wl == ["A", "B", "C"] and "D" not in wl
+
+    # 满容量后：已持仓 A 钉住，未持仓最低分 C 被更高分 F 替换
+    full = ["A", "B", "C"]
     scores_with_f = {**scores, "F": 90.0}
     wl, added = evolve_whitelist(
-        full, scores_with_f, {"A"}, cap=5, mode="normal", target_count=1,
+        full, scores_with_f, {"A"}, cap=3, mode="normal", target_count=1,
+        optimal_min_score=30.0,
     )
-    assert wl == ["A", "B", "C", "D", "F"] and added == ["F"]
+    assert wl == ["A", "B", "F"] and added == ["F"]
+
+    # 持仓币即使低于门槛也钉住不踢
+    wl, added = evolve_whitelist(
+        ["A"], {"A": 10.0, "B": 80.0}, {"A"}, cap=3, mode="normal",
+        target_count=1, optimal_min_score=55.0,
+    )
+    assert wl == ["A", "B"] and added == ["B"]
 
 
 def test_evolve_whitelist_optimal_threshold_and_slow_accumulation():
@@ -206,6 +230,7 @@ def test_evolve_whitelist_closed_pair_removed_and_live_backtest_parity():
         wl, added = fn(
             ["A", "B"], scores, {"A"},
             cap=5, mode="normal", target_count=1, closed_pairs={"B"},
+            optimal_min_score=50.0,
         )
         assert wl == ["A", "C"] and added == ["C"]
 
@@ -294,7 +319,7 @@ def test_backtest_evolve_historical_whitelist_applies_swap_cost_gate():
             return 2
 
         def _historical_optimal_min_score(self):
-            return 65.0
+            return 50.0
 
         def _hedge_swap_min_score_gain(self):
             return gain_fn(self)

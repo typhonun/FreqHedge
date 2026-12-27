@@ -32,8 +32,10 @@ def evolve_whitelist(
 
     - 白名单容量 cap 统一为 maxOpenTrades（对冲固定 1）；
     - 已持仓币钉住不动；未持仓白名单成员可被更优候选替换；
-    - 普通模式：每轮最多新增 target_count 个，不设分数下限；
-    - 最优筛选模式：每轮最多新增 1 个，且必须达到 optimal_min_score；
+    - 选币门槛 = 开仓门槛：普通/最优模式新增候选都必须达到 optimal_min_score；
+      未持仓且不再达标的存量成员会被移出（不再占用白名单容量与 pairlist）；
+    - 普通模式：每轮最多新增 target_count 个达标候选；
+    - 最优筛选模式：每轮最多新增 1 个达标候选；
     - 分数只用于排序/替换比较，硬过滤由调用方（score_map）保证。
     """
     try:
@@ -57,6 +59,16 @@ def evolve_whitelist(
             except (TypeError, ValueError):
                 continue
 
+    mode_l = str(mode or "normal").lower()
+    if mode_l == "accumulate":
+        batch = 1
+    else:
+        batch = max(0, int(target_count or 0))
+    try:
+        min_score = float(optimal_min_score) if optimal_min_score is not None else None
+    except (TypeError, ValueError):
+        min_score = None
+
     held = []
     seen = set()
     for p in baseline_list:
@@ -72,6 +84,11 @@ def evolve_whitelist(
     for p in baseline_list:
         if p in open_set or p in closed_set or p in seen:
             continue
+        if min_score is not None:
+            sc = scores.get(p)
+            if sc is None or sc < min_score:
+                # 选币门槛 = 开仓门槛：未持仓且不再达标/无评分的成员直接移出
+                continue
         retained_non_held.append(p)
         seen.add(p)
 
@@ -81,12 +98,6 @@ def evolve_whitelist(
         retained_non_held = retained_non_held[:cap - len(held)]
     current = held + retained_non_held
 
-    if str(mode or "normal").lower() == "accumulate":
-        batch = 1
-        min_score = float(optimal_min_score)
-    else:
-        batch = max(0, int(target_count or 0))
-        min_score = None
     if batch <= 0:
         return current, []
 
@@ -772,17 +783,21 @@ class GridScanner:
         except Exception:
             return None
 
-    def scan(self, target_long=3, target_short=0, top_n=None, mcap_max_rank=None):
+    def scan(self, target_long=3, target_short=0, top_n=None, mcap_max_rank=None,
+             min_score=None):
         """
         多因子扫描。
         过滤参数（None = 使用默认值；传 0 表示关闭该维度）：
         - top_n:         24h 成交额排名上限（默认 VOLUME_TOP_N；0 = 不限）
         - mcap_max_rank: 市值排名上限（默认 MARKET_CAP_TOP_N；0 = 不限市值）
+        - min_score:     选币门槛（默认 OPTIMAL_MIN_SCORE，与开仓准入门槛同口径）
         """
         if top_n is None:
             top_n = self.VOLUME_TOP_N
         if mcap_max_rank is None:
             mcap_max_rank = self.MARKET_CAP_TOP_N
+        if min_score is None:
+            min_score = OPTIMAL_MIN_SCORE
 
         symbols = self._candidate_symbols(top_n, mcap_max_rank)
 
@@ -803,9 +818,9 @@ class GridScanner:
             if target_count <= 0:
                 return []
             selected = []
-            # scored 已完成硬过滤并按 score 降序；直接取前 target_count 个。
-            # 分数只用于排序与展示分层，不再用 35 分软门槛强制截断。
-            for c in scored[:target_count]:
+            # 选币门槛 = 开仓门槛：先过滤达到 min_score 的候选，再按分数取前 target_count 个
+            qualified = [c for c in scored if float(c.get('score', 0) or 0) >= float(min_score)]
+            for c in qualified[:target_count]:
                 cp = c.copy()
                 cp['is_fallback'] = c['score'] < self._SCORE_STRICT
                 cp['is_low_score'] = c['score'] < self._SCORE_MIN
@@ -958,11 +973,13 @@ class GridScanner:
         pool.sort(key=lambda x: x['score'], reverse=True)
         return pool
 
-    def scan_hedge(self, target_count=10, top_n=None, mcap_max_rank=None, exclude_pairs=None):
+    def scan_hedge(self, target_count=10, top_n=None, mcap_max_rank=None,
+                   exclude_pairs=None, min_score=None):
         """
         对冲模式扫描：返回按对冲适配度降序的候选列表。
         方向中性（direction='HEDGE'），多空两侧共用同一榜单，
         保证动态白名单轮换时多空始终切换到同一个交易对。
+        min_score: 选币门槛（None=不过滤，保持旧调用兼容；前端预览传入对冲最优门槛）。
         """
         target_count = max(0, int(target_count or 0))
         if target_count <= 0:
@@ -971,6 +988,7 @@ class GridScanner:
         pool = [
             c for c in self._hedge_ranked_pool(top_n, mcap_max_rank)
             if c.get('symbol') not in exclude
+            and (min_score is None or float(c.get('score', 0) or 0) >= float(min_score))
         ]
         return pool[:target_count]
 

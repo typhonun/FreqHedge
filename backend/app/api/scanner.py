@@ -40,6 +40,7 @@ async def scan_grid_pairs(
     short_count: int = Query(0, ge=0, le=10),
     volume_top_n: int = Query(200, ge=0, le=2000),
     mcap_max_rank: int = Query(200, ge=0, le=2000),
+    optimal_min_score: float = Query(55.0, ge=0, le=100),
 ):
     # 放到线程池执行，防止阻塞 FastAPI 主事件循环
     try:
@@ -48,6 +49,7 @@ async def scan_grid_pairs(
             long_count, short_count,
             top_n=volume_top_n,
             mcap_max_rank=mcap_max_rank,
+            min_score=optimal_min_score,
         )
     except ccxt.BaseError as exc:
         raise _scanner_http_error(exc) from exc
@@ -59,6 +61,7 @@ async def scan_hedge_pairs(
     count: int = Query(10, ge=1, le=50),
     volume_top_n: int = Query(200, ge=0, le=2000),
     mcap_max_rank: int = Query(200, ge=0, le=2000),
+    optimal_min_score: Optional[float] = Query(None, ge=0, le=100),
 ):
     """对冲模式选币：高波动 + 低方向性（ADX 低 / EMA 纠缠 / 震荡市）评分榜"""
     try:
@@ -67,6 +70,7 @@ async def scan_hedge_pairs(
             count,
             top_n=volume_top_n,
             mcap_max_rank=mcap_max_rank,
+            min_score=optimal_min_score,
         )
     except ccxt.BaseError as exc:
         raise _scanner_http_error(exc) from exc

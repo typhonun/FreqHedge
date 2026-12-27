@@ -60,21 +60,21 @@
             size="small" controls-position="right" class="num-input short"
           />
           <span class="accumulate-hint">
-            开仓信号出现时按多因子评分即时准入：评分 ≥ 该值才开仓；<br/>
-            最优筛选模式下每轮也只新增分数 ≥ 该值的最高分币种，没有达标的就不补位
+            选币门槛 = 开仓门槛：预览只列出评分 ≥ 该值的候选，开仓信号出现时也要求评分 ≥ 该值；<br/>
+            未持仓且不再达标的存量白名单成员会被移出，没有达标的就不补位
           </span>
         </div>
         <div class="filter-hint">
           多因子模式内置信号驱动：候选池常驻评分，开仓信号出现即按评分准入，不再有固定刷新间隔；评分过期/缺失时自动定向补扫。<br/>
-          白名单容量统一为最大持仓数 × 3；已持仓币钉住，未持仓币可被更优候选替换；通过硬过滤的候选不足时实际数量会少于 N 个。
+          白名单容量统一为最大持仓数 × 3；已持仓币钉住，未持仓币可被更优候选替换；通过硬过滤且达到准入最低分的候选不足时实际数量会少于 N 个。
         </div>
         <div
           v-if="belowOptimalThreshold"
           class="filter-hint"
           style="color: var(--el-color-warning);"
         >
-          全池最高分 {{ maxResultScore.toFixed(1) }} 低于准入最低分 {{ optimalMinScore }}，最优筛选模式下不会入选；
-          请降低准入最低分或关闭最优筛选模式（也可先保存启动，策略会继续按重试间隔扫描，有达标币时自动填入白名单）
+          全池最高分 {{ maxResultScore.toFixed(1) }} 低于当前准入最低分 {{ optimalMinScore }}，不会入选；
+          请降低准入最低分（也可先保存启动，策略会继续按重试间隔扫描，有达标币时自动填入白名单）
         </div>
       </div>
     </div>
@@ -310,6 +310,7 @@ const startScan = async () => {
       short_count: effectiveShortCount.value,
       volume_top_n: f.volumeTopN,
       mcap_max_rank: f.mcapTopN,
+      optimal_min_score: Math.min(100, Math.max(0, Number(optimalMinScore.value) || 55)),
     }
 
     const { data } = await axios.get(`${API}/grid`, { params })
@@ -322,7 +323,7 @@ const startScan = async () => {
     results.value = merged
     scanCompleted.value = true
     if (merged.length === 0) {
-      ElMessage.info('扫描器无候选（TopN/硬过滤后为空）；可先保存目标数量启动，策略会继续按重试间隔扫描补位')
+      ElMessage.info(`无候选达到准入最低分 ${optimalMinScore.value}（或 TopN/硬过滤后为空）；可先保存目标数量启动，策略会继续按重试间隔扫描补位`)
     } else if (belowOptimalThreshold.value) {
       ElMessage.warning(`全池最高分 ${maxResultScore.value.toFixed(1)} 低于准入最低分 ${optimalMinScore.value}，最优筛选模式下不会入选`)
     }

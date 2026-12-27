@@ -32,8 +32,10 @@ def evolve_whitelist(
     与实盘 backend/app/services/grid_scanner.evolve_whitelist 同口径：
     - 白名单容量 cap 统一为 maxOpenTrades（对冲固定 1）；
     - 已持仓币钉住不动；未持仓白名单成员可被更优候选替换；
-    - 普通模式：每轮最多新增 target_count 个，不设分数下限；
-    - 最优筛选模式：每轮最多新增 1 个，且必须达到 optimal_min_score；
+    - 选币门槛 = 开仓门槛：普通/最优模式新增候选都必须达到 optimal_min_score；
+      未持仓且不再达标的存量成员会被移出；
+    - 普通模式：每轮最多新增 target_count 个达标候选；
+    - 最优筛选模式：每轮最多新增 1 个达标候选；
     - 分数只用于排序/替换比较，硬过滤由调用方（score_map）保证。
     """
     try:
@@ -57,6 +59,16 @@ def evolve_whitelist(
             except (TypeError, ValueError):
                 continue
 
+    mode_l = str(mode or "normal").lower()
+    if mode_l == "accumulate":
+        batch = 1
+    else:
+        batch = max(0, int(target_count or 0))
+    try:
+        min_score = float(optimal_min_score) if optimal_min_score is not None else None
+    except (TypeError, ValueError):
+        min_score = None
+
     held = []
     seen = set()
     for p in baseline_list:
@@ -72,6 +84,10 @@ def evolve_whitelist(
     for p in baseline_list:
         if p in open_set or p in closed_set or p in seen:
             continue
+        if min_score is not None:
+            sc = scores.get(p)
+            if sc is None or sc < min_score:
+                continue
         retained_non_held.append(p)
         seen.add(p)
 
@@ -81,12 +97,6 @@ def evolve_whitelist(
         retained_non_held = retained_non_held[:cap - len(held)]
     current = held + retained_non_held
 
-    if str(mode or "normal").lower() == "accumulate":
-        batch = 1
-        min_score = float(optimal_min_score)
-    else:
-        batch = max(0, int(target_count or 0))
-        min_score = None
     if batch <= 0:
         return current, []
 

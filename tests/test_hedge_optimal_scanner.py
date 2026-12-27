@@ -93,13 +93,22 @@ def test_evolve_hedge_whitelist_accumulate_no_qualified_keeps_empty():
     assert wl == [] and added == []
 
 
-def test_evolve_hedge_whitelist_normal_fills_to_cap_without_threshold():
+def test_evolve_hedge_whitelist_normal_enforces_threshold():
+    # 选币门槛 = 开仓门槛：普通模式同样只纳入 >= optimal_min_score 的候选
     wl, added = bot_hedge._evolve_hedge_whitelist(
         [], {"A": 70.0, "B": 50.0, "C": 80.0}, set(), cap=3,
         mode="normal", target_count=3,
     )
-    assert wl == ["C", "A", "B"]
-    assert added == ["C", "A", "B"]
+    assert wl == ["C", "A"]
+    assert added == ["C", "A"]
+
+    # 门槛降低到 40 时 B=50 才可入选
+    wl2, added2 = bot_hedge._evolve_hedge_whitelist(
+        [], {"A": 70.0, "B": 50.0, "C": 80.0}, set(), cap=3,
+        mode="normal", target_count=3, optimal_min_score=40.0,
+    )
+    assert wl2 == ["C", "A", "B"]
+    assert added2 == ["C", "A", "B"]
 
 
 def test_evolve_hedge_whitelist_accumulate_pins_open_pairs():

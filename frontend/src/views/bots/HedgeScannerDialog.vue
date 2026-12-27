@@ -235,6 +235,7 @@ const startScan = async () => {
       count: scanCount,
       volume_top_n: f.volumeTopN,
       mcap_max_rank: f.mcapTopN,
+      optimal_min_score: Math.min(100, Math.max(0, Number(optimalMinScore.value) || 65)),
     }
     const { data } = await axios.get(`${API}/hedge`, { params })
     results.value = data.candidates || []

@@ -735,7 +735,17 @@ def _precompute_historical_scanner(
     # 白名单由策略侧按实盘同口径逐步累积演化；容量统一为 maxOpenTrades
     accumulate = bool(scanner.get("scanner_accumulate")) and not hedge
     try:
-        whitelist_cap = 1 if hedge else max(1, int(bot.get("maxOpenTrades") or 1))
+        if hedge:
+            whitelist_cap = 1
+        else:
+            whitelist_cap = max(1, int(bot.get("maxOpenTrades") or 1))
+            # 与实盘/策略侧同口径：多因子候选池容量 = 最大持仓数 × 3
+            if bool(scanner.get("dynamic_whitelist") or scanner.get("scanner_enabled")):
+                try:
+                    mult = int(float(scanner.get("signal_candidate_pool_mult", 3) or 3))
+                except (TypeError, ValueError):
+                    mult = 3
+                whitelist_cap *= max(1, min(10, mult))
     except (TypeError, ValueError):
         whitelist_cap = 1
     score_keep = max(8, whitelist_cap * 2) if not hedge else 0
