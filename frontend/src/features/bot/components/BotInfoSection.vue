@@ -110,6 +110,23 @@
                 <el-button type="primary" plain @click="scannerVisible = true">
                   <el-icon><Aim /></el-icon> 打开多因子扫描
                 </el-button>
+                <div v-if="whitelistStatus && whitelistStatus.scanning" class="inline-field__hint" style="margin-top: 6px;">
+                  动态白名单扫描中，完成后自动填入候选交易对…
+                </div>
+                <div
+                  v-else-if="whitelistStatus && whitelistStatus.error"
+                  class="inline-field__hint"
+                  style="margin-top: 6px; color: var(--el-color-warning);"
+                >
+                  最近一次扫描未选出交易对：{{ whitelistStatus.error }}
+                </div>
+                <div
+                  v-else-if="whitelistStatus && Array.isArray(whitelistStatus.whitelist) && whitelistStatus.whitelist.length === 0"
+                  class="inline-field__hint"
+                  style="margin-top: 6px; color: var(--el-color-warning);"
+                >
+                  当前有效白名单为空，策略会按重试间隔继续扫描补位（空白名单启动属正常状态）
+                </div>
               </div>
 
               <!-- 对冲模式（仅网格）：单币多空对冲，保存时自动创建多/空两个机器人 -->
@@ -157,6 +174,7 @@ const props = defineProps({
   pairOptionTaken: { type: Function, required: true },
   strategyType: { type: String, default: 'dca' },
   isHedgeMode: { type: Boolean, default: false },
+  whitelistStatus: { type: Object, default: null },
   removePair: { type: Function, required: true },
   exchangeLabel: { type: Function, required: true },
 })

@@ -3591,16 +3591,24 @@ class GridBotBase(DcaTpBotBase):
             now_ts = pd.Timestamp(current_time).timestamp()
         except Exception:
             now_ts = time.time()
-        until = float(self._signal_cooldown_until.get(str(pair), 0.0) or 0.0)
-        if until > now_ts:
-            return
-        if now_ts - float(getattr(self, "_signal_scan_last_ts", 0.0) or 0.0) < 60.0:
-            return
+        empty_wl = not self._get_effective_whitelist()
+        if empty_wl:
+            # 空白名单：不受对级冷却限制，仅受全局短节流（尽快把白名单填起来）
+            min_gap = float(getattr(self, "_EMPTY_WL_SIGNAL_RESCAN_SECONDS", 120.0))
+            if now_ts - float(getattr(self, "_signal_scan_last_ts", 0.0) or 0.0) < min_gap:
+                return
+        else:
+            until = float(self._signal_cooldown_until.get(str(pair), 0.0) or 0.0)
+            if until > now_ts:
+                return
+            if now_ts - float(getattr(self, "_signal_scan_last_ts", 0.0) or 0.0) < 60.0:
+                return
         self._signal_scan_last_ts = now_ts
-        self._signal_cooldown_until[str(pair)] = now_ts + cooldown_h * 3600.0
+        if not empty_wl:
+            self._signal_cooldown_until[str(pair)] = now_ts + cooldown_h * 3600.0
         logger.info(
             f"{GRID_TAG} [{pair}] 信号驱动定向补扫 | reason={reason} | "
-            f"同对冷却={cooldown_h:g}h"
+            f"{'空白名单放宽冷却' if empty_wl else f'同对冷却={cooldown_h:g}h'}"
         )
         try:
             hist = self._is_backtesting() and self._historical_scanner_enabled()
@@ -4557,9 +4565,12 @@ class GridBotBase(DcaTpBotBase):
             self._update_flat_grid_trailing(dataframe, pair)
 
         if pair and not self._is_backtesting() and self._dynamic_whitelist_enabled():
-            if not self._is_pair_in_whitelist(pair):
+            if self._is_pair_in_whitelist(pair):
+                self._whitelist_entry_block_logged.discard(pair)
+            else:
                 # 信号驱动：候选池外的对仍生成信号，confirm 阶段准入/补扫处理；
                 # 普通路径维持原行为（不在白名单不生成信号）。
+                # 注意：此处不能无条件 discard，否则 confirm 的拒绝日志会每根 K 重复刷屏
                 if not self._signal_driven_enabled():
                     if pair not in self._whitelist_entry_block_logged:
                         logger.info(
@@ -4568,7 +4579,6 @@ class GridBotBase(DcaTpBotBase):
                         )
                         self._whitelist_entry_block_logged.add(pair)
                     return dataframe
-            self._whitelist_entry_block_logged.discard(pair)
 
         g = self._grid_cfg()
         lower, upper = self._historical_grid_bounds(dataframe, pair)

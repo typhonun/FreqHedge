@@ -68,6 +68,14 @@
           多因子模式内置信号驱动：候选池常驻评分，开仓信号出现即按评分准入，不再有固定刷新间隔；评分过期/缺失时自动定向补扫。<br/>
           白名单容量统一为最大持仓数 × 3；已持仓币钉住，未持仓币可被更优候选替换；通过硬过滤的候选不足时实际数量会少于 N 个。
         </div>
+        <div
+          v-if="belowOptimalThreshold"
+          class="filter-hint"
+          style="color: var(--el-color-warning);"
+        >
+          全池最高分 {{ maxResultScore.toFixed(1) }} 低于准入最低分 {{ optimalMinScore }}，最优筛选模式下不会入选；
+          请降低准入最低分或关闭最优筛选模式（也可先保存启动，策略会继续按重试间隔扫描，有达标币时自动填入白名单）
+        </div>
       </div>
     </div>
 
@@ -268,6 +276,17 @@ watch(
 const loading = ref(false)
 const results = ref([])
 const selectedRows = ref([])
+const scanCompleted = ref(false)
+
+const maxResultScore = computed(() => results.value.reduce(
+  (m, r) => Math.max(m, Number(r.score) || 0), 0
+))
+const belowOptimalThreshold = computed(() => (
+  scanCompleted.value
+  && accumulate.value
+  && results.value.length > 0
+  && maxResultScore.value < Number(optimalMinScore.value || 0)
+))
 
 const startScan = async () => {
   if (effectiveLongCount.value + effectiveShortCount.value === 0) {
@@ -281,6 +300,7 @@ const startScan = async () => {
 
   loading.value = true
   selectedRows.value = []
+  scanCompleted.value = false
   saveFilters()
   try {
     const f = filters.value
@@ -300,8 +320,11 @@ const startScan = async () => {
     data.shorts.forEach(item => merged.push({ ...item, direction: 'SHORT' }))
 
     results.value = merged
+    scanCompleted.value = true
     if (merged.length === 0) {
-      ElMessage.info('当前没有符合条件的币种，可保存目标数量启动，动态白名单会继续扫描')
+      ElMessage.info('扫描器无候选（TopN/硬过滤后为空）；可先保存目标数量启动，策略会继续按重试间隔扫描补位')
+    } else if (belowOptimalThreshold.value) {
+      ElMessage.warning(`全池最高分 ${maxResultScore.value.toFixed(1)} 低于准入最低分 ${optimalMinScore.value}，最优筛选模式下不会入选`)
     }
   } catch (e) {
     ElMessage.error('扫描失败，请检查后端服务')

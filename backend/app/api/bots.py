@@ -509,6 +509,30 @@ async def hedge_group_status(bot_id: int):
     return _build_hedge_group_status(bot)
 
 
+@router.get("/{bot_id}/whitelist-status")
+async def whitelist_status(bot_id: int, side: str = "long"):
+    """多因子动态白名单运行态：有效白名单/是否扫描中/上次成功时间/最近一次扫描失败原因。"""
+    state = ConfigManager.get_bot_kv(_whitelist_state_key(bot_id, side))
+    lock = ConfigManager.get_bot_kv(_whitelist_lock_key(bot_id, side))
+    state = state if isinstance(state, dict) else {}
+    lock = lock if isinstance(lock, dict) else {}
+    wl = state.get("whitelist")
+    wl = [str(p) for p in wl if p] if isinstance(wl, list) else []
+    try:
+        expire_at = float(lock.get("expire_at") or 0)
+    except (TypeError, ValueError):
+        expire_at = 0.0
+    scanning = bool(lock.get("scanning")) and (expire_at <= 0 or _time.time() < expire_at)
+    return {
+        "whitelist": wl,
+        "scanning": scanning,
+        "applied_at": state.get("applied_at"),
+        "error": lock.get("error"),
+        "error_code": lock.get("error_code"),
+        "error_at": lock.get("error_at"),
+    }
+
+
 # =========================================================
 # 动态白名单相关 API
 # =========================================================
@@ -518,6 +542,38 @@ class DynamicWhitelistRequest(BaseModel):
     direction: str = "LONG"  # LONG 或 SHORT
     exclude_pairs: list[str] = []
     closed_pair: str = ""  # ★ 本次平仓触发替换的交易对
+
+
+def _empty_whitelist_scan_reason(score_map, target_count, accumulate, optimal_min_score):
+    """扫描后白名单仍为空时给出可读原因 → (error_code, error_message)。"""
+    try:
+        tc = int(target_count or 0)
+    except (TypeError, ValueError):
+        tc = 0
+    scores = []
+    for v in (score_map or {}).values():
+        try:
+            f = float(v)
+            if f == f and abs(f) != float("inf"):
+                scores.append(f)
+        except (TypeError, ValueError):
+            continue
+    if tc <= 0:
+        return "target_count_zero", "目标筛选数量为 0，请在多因子选币中设置做多/做空目标数量"
+    if not scores:
+        return "no_candidate", "扫描器无候选（TopN/硬过滤后为空），请放宽筛选范围或稍后重试"
+    max_score = max(scores)
+    try:
+        min_score = float(optimal_min_score or 0)
+    except (TypeError, ValueError):
+        min_score = 0.0
+    if accumulate and max_score < min_score:
+        return (
+            "optimal_score_too_high",
+            f"最优筛选无达标币：全池最高分 {max_score:.1f} 低于准入最低分 {min_score:g}，"
+            f"请降低准入最低分或关闭最优筛选模式",
+        )
+    return "no_candidate", f"未找到符合条件的交易对（已打分候选 {len(scores)} 个，目标数量 {tc}）"
 
 
 @router.post("/{bot_id}/dynamic-whitelist-scan", dependencies=[Depends(get_service_or_current_user)])
@@ -753,13 +809,19 @@ async def dynamic_whitelist_scan(bot_id: int, payload: DynamicWhitelistRequest):
                 optimal_min_score=optimal_min_score,
             )
             if not new_whitelist:
-                ConfigManager.set_bot_kv(lock_key, {"scanning": False, "updated_at": _time.time()})
+                err_code, err_msg = _empty_whitelist_scan_reason(
+                    score_map, whitelist_cap, accumulate, optimal_min_score
+                )
+                ConfigManager.set_bot_kv(lock_key, {
+                    "scanning": False, "updated_at": _time.time(),
+                    "error": err_msg, "error_code": err_code, "error_at": _time.time(),
+                })
                 _update_hedge_scan_status(
-                    hedge_group, "error", blocked_reason="no_candidate_pair",
+                    hedge_group, "error", blocked_reason=err_code,
                     closed_pair=closed_pair, open_pairs=open_pairs,
                 )
-                _clear_hedge_pending(hedge_group, "no_candidate_pair", pair=closed_pair or None)
-                return {"success": False, "error": "未找到符合条件的交易对"}
+                _clear_hedge_pending(hedge_group, err_code, pair=closed_pair or None)
+                return {"success": False, "error": err_msg, "error_code": err_code}
 
             # ★ 换币成本门：不满足则原地重置（保留原白名单，不换币）
             try:
@@ -813,9 +875,21 @@ async def dynamic_whitelist_scan(bot_id: int, payload: DynamicWhitelistRequest):
                 optimal_min_score=optimal_min_score,
             )
             if not new_whitelist:
-                ConfigManager.set_bot_kv(lock_key, {"scanning": False, "updated_at": _time.time()})
-                _clear_hedge_pending(hedge_group, "no_candidate_pair", pair=closed_pair or None)
-                return {"success": False, "error": "未找到符合条件的交易对"}
+                err_code, err_msg = _empty_whitelist_scan_reason(
+                    score_map, target_count, accumulate, optimal_min_score
+                )
+                ConfigManager.set_bot_kv(lock_key, {
+                    "scanning": False, "updated_at": _time.time(),
+                    "error": err_msg, "error_code": err_code, "error_at": _time.time(),
+                })
+                _clear_hedge_pending(hedge_group, err_code, pair=closed_pair or None)
+                return {
+                    "success": False,
+                    "error": err_msg,
+                    "error_code": err_code,
+                    "new_whitelist": [],
+                    "baseline": list(baseline or []),
+                }
             new_pair = added_pairs[0] if added_pairs else new_whitelist[0]
             mode_label = "累积最优" if accumulate else "普通"
             print(

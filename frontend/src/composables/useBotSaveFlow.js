@@ -190,6 +190,10 @@ export function useBotSaveFlow(deps) {
         // 多因子（非对冲）定位「选对即开」：start_mode 字段保留但固定立即启动
         if (pairSelectMode.value !== 'hedge') {
           strategyConfig.grid.start_mode = 'immediate'
+          // 后端空白名单启动校验要求 interval > 0；非对冲实际刷新间隔已内化，仅补合法占位值
+          if (!(Number(strategyConfig.grid.dynamic_whitelist_interval_hours) > 0)) {
+            strategyConfig.grid.dynamic_whitelist_interval_hours = 12
+          }
         }
         strategyConfig.grid.lower_price = 0
         strategyConfig.grid.upper_price = 0

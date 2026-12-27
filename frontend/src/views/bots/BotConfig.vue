@@ -33,6 +33,7 @@
             :pair-option-taken="pairOptionTaken"
             :strategy-type="strategyType"
             :is-hedge-mode="isHedgeMode"
+            :whitelist-status="whitelistStatus"
             :remove-pair="removePair"
             :exchange-label="exchangeLabel"
             @update:pair-select-mode="pairSelectMode = $event"
@@ -301,6 +302,22 @@ const isScannerLikeMode = computed(() =>
 const isScannerMode = computed(() =>
   pairSelectMode.value === 'scanner' && ['grid', 'dca'].includes(strategyType.value)
 )
+
+// 多因子动态白名单运行态（有效白名单/扫描中/最近失败原因），编辑已保存机器人时展示
+const whitelistStatus = ref(null)
+const loadWhitelistStatus = async () => {
+  if (!botId.value || isCopy.value) {
+    whitelistStatus.value = null
+    return
+  }
+  try {
+    const side = botBaseInfo.value.direction === 'short' ? 'short' : 'long'
+    const { data } = await axios.get(`${API}/bots/${botId.value}/whitelist-status`, { params: { side } })
+    whitelistStatus.value = data || null
+  } catch (e) {
+    whitelistStatus.value = null
+  }
+}
 
 const copyFromId = computed(() => route.query.copyFrom)
 const isCopy = computed(() => !!copyFromId.value)
@@ -1173,6 +1190,7 @@ onMounted(async () => {
   }
   await loadPairs()
   await loadBotDetail() // 这里面会赋值 capital
+  await loadWhitelistStatus()
 
   await loadLiveBalance() // 这里会判断：如果是编辑已保存的，会直接 return，不覆盖
 

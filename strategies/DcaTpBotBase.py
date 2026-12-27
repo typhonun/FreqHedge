@@ -173,6 +173,10 @@ class DcaTpBotBase(IStrategy):
     position_adjustment_enable = True
     use_custom_stoploss = False
 
+    # 白名单扫描重试控制（不暴露配置）：空白名单/上次失败时按短间隔重试
+    _WHITELIST_RETRY_MIN_SECONDS = 300.0   # 空白名单/失败重试最小间隔（5 分钟）
+    _EMPTY_WL_SIGNAL_RESCAN_SECONDS = 120.0  # 空白名单时信号定向补扫最短间隔（2 分钟）
+
     # ============================================================
     # ★ 方向判定：所有 long/short 分支的唯一入口
     # ============================================================
@@ -286,6 +290,8 @@ class DcaTpBotBase(IStrategy):
         self._historical_snapshot_cache = {}
         self._historical_snapshot_cache_path = None
         self._bt_custom_cache = {}
+        self._last_whitelist_scan_attempt_ts = 0.0
+        self._whitelist_scan_failed = False
 
     # ============================================================
     # bot_start：日志统一，方向标签用 self._side_str
@@ -1091,14 +1097,17 @@ class DcaTpBotBase(IStrategy):
         return pair in (self._historical_universe_whitelist or set())
 
     def _whitelist_last_scan_ts(self) -> float:
-        """最近一次白名单扫描/生效的时间戳（KV 持久化，进程重启后仍可用作计时基准）"""
+        """最近一次白名单扫描成功的时间戳（KV 持久化，进程重启后仍可用作计时基准）。
+
+        只认成功标记（applied_at / completed_at）：扫描失败时锁 KV 也会写
+        updated_at，不能把失败尝试当成“上次成功扫描”而阻塞后续重试。"""
         latest = 0.0
         try:
             from core.config_manager import ConfigManager
             for key in (self._whitelist_state_key(), self._whitelist_lock_key()):
                 data = ConfigManager.get_bot_kv(key)
                 if isinstance(data, dict):
-                    for k in ("applied_at", "completed_at", "updated_at", "started_at"):
+                    for k in ("applied_at", "completed_at"):
                         try:
                             latest = max(latest, float(data.get(k) or 0))
                         except Exception:
@@ -1142,7 +1151,7 @@ class DcaTpBotBase(IStrategy):
         try:
             if self._bot_id is None or not self._dynamic_whitelist_enabled():
                 return
-            # 对冲模式定时换币仅由主腿(long)单边发起，避免两腿同时判断发请求；
+            # 对冲模式定时换币仅由主腿(long)单边发起，避免两腿同时重复发请求；
             # 事件驱动换币（单对/组合止盈）仍由后端 HedgeRiskService 统一触发。
             if not pure_hedge_should_timed_scan(self._hedge_group(), self._is_short):
                 return
@@ -1151,25 +1160,40 @@ class DcaTpBotBase(IStrategy):
                 return
 
             now = _time.time()
+            empty_wl = not self._get_effective_whitelist()
+            failed = bool(getattr(self, "_whitelist_scan_failed", False))
+            interval_s = interval_h * 3600.0
+            if empty_wl or failed:
+                # 空白名单或上次扫描失败：按短间隔重试，不等待完整周期
+                interval_s = min(interval_s, self._WHITELIST_RETRY_MIN_SECONDS)
+
             last = getattr(self, "_last_whitelist_scan_ts", 0.0)
-            if not last:
-                # 空白名单启动时立即尝试补位；已有白名单则避免重启后立刻重扫。
+            if empty_wl:
+                # 空白名单视为到期：忽略上次成功时间，仅受下方 attempt 节流
+                last = 0.0
+                self._last_whitelist_scan_ts = 0.0
+            elif not last:
+                # 已有白名单则避免重启后立刻重扫
                 last = self._whitelist_last_scan_ts()
                 if not last:
                     last = 0.0 if not self._get_effective_whitelist() else now
                 self._last_whitelist_scan_ts = last
-            if now - last < interval_h * 3600.0:
+            if now - last < interval_s:
+                return
+
+            # 最小尝试间隔节流（空白名单/失败重试也不会每个循环都打后端）
+            attempt_last = float(getattr(self, "_last_whitelist_scan_attempt_ts", 0.0) or 0.0)
+            if now - attempt_last < self._WHITELIST_RETRY_MIN_SECONDS:
                 return
 
             if self._is_whitelist_scanning():
-                # 有扫描进行中（通常是平仓触发）：顺延一个周期，避免并发
-                self._last_whitelist_scan_ts = now
+                # 有扫描进行中（通常是平仓触发）：跳过本轮，等其结束
                 return
 
-            self._last_whitelist_scan_ts = now
             logger.info(
                 f"{PAIR_SWITCH_TAG} 定时刷新动态白名单 | "
                 f"间隔={interval_h}h | 距上次扫描 {((now - last) / 3600.0):.1f}h"
+                f"{' | 空白名单立即补扫' if empty_wl else (' | 上次失败重试' if failed else '')}"
             )
             # closed_pair 传空串：不移除任何币，纯粹把最优币轮换进白名单
             self._fire_dynamic_whitelist_scan("")
@@ -1504,11 +1528,13 @@ class DcaTpBotBase(IStrategy):
             logger.exception(f"{PAIR_SWITCH_TAG} _trigger_dynamic_whitelist_scan 异常")
 
     def _fire_dynamic_whitelist_scan(self, closed_pair: str):
-        """实际发起一次动态白名单扫描（锁 -> 后台线程调后端 -> 结束后补扫队列）"""
+        """实际发起一次动态白名单扫描（锁 -> 后台线程调后端 -> 结束后补扫队列）
+
+        失败不计入成功计时：_last_whitelist_scan_ts 仅在扫描成功后更新，
+        失败时置 _whitelist_scan_failed，由周期检查按短间隔重试。"""
         try:
-            # ★ 任何一次扫描（平仓触发 / 定时触发 / 补扫）都重置定时间隔基准，
-            #   保证语义为「距上次多因子扫描满 interval 才定时重扫」
-            self._last_whitelist_scan_ts = _time.time()
+            # 记录尝试时间（节流用，不冒充成功时间）
+            self._last_whitelist_scan_attempt_ts = _time.time()
 
             # ★ 第一步：立即上锁，阻断扫描与配置生效期间的新开仓
             self._set_whitelist_scanning_lock(True, closed_pair=closed_pair, ttl_sec=300)
@@ -1551,18 +1577,23 @@ class DcaTpBotBase(IStrategy):
                     if response.status_code == 200:
                         result = response.json()
                         if result.get('success'):
+                            self._last_whitelist_scan_ts = _time.time()
+                            self._whitelist_scan_failed = False
                             logger.info(
                                 f"{PAIR_SWITCH_TAG} ✅ 动态白名单扫描并生效 | "
                                 f"新币={result.get('new_pair')} | "
                                 f"新白名单={result.get('new_whitelist')}"
                             )
                         else:
+                            self._whitelist_scan_failed = True
                             logger.warning(f"{PAIR_SWITCH_TAG} ❌ 动态白名单扫描失败: {result.get('error')}")
                             self._set_whitelist_scanning_lock(False, closed_pair=closed_pair)
                     else:
+                        self._whitelist_scan_failed = True
                         logger.warning(f"{PAIR_SWITCH_TAG} ❌ 动态白名单扫描请求失败: {response.status_code} | {response.text}")
                         self._set_whitelist_scanning_lock(False, closed_pair=closed_pair)
                 except Exception as e:
+                    self._whitelist_scan_failed = True
                     logger.warning(f"{PAIR_SWITCH_TAG} ❌ 动态白名单扫描异常: {e}")
                     self._set_whitelist_scanning_lock(False, closed_pair=closed_pair)
                 finally:
