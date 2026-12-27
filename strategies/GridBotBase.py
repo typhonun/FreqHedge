@@ -4597,6 +4597,10 @@ class GridBotBase(DcaTpBotBase):
                 g.get("scanner_enabled") or g.get("hedge_mode") or g.get("dynamic_whitelist")
         ):
             start_mode = "grid"
+        # 多因子网格定位「选对即开」：start_mode 字段保留，但固定按立即启动处理
+        # （实盘/回测同口径：区间内每根 K 均发信号，由信号驱动评分准入把关）
+        if self._is_multifactor_grid():
+            start_mode = "immediate"
 
         valid_bounds = (
                 lower.notna()

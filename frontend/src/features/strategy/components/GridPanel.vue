@@ -559,8 +559,8 @@
         </el-form-item>
       </div>
 
-      <!-- ── 5. 启动模式 ── -->
-      <div class="section-block">
+      <!-- ── 5. 启动模式（多因子固定立即启动，隐藏选项） ── -->
+      <div class="section-block" v-if="!(isScanner && !isHedgeMode)">
         <div class="section-header">
           <div class="section-title">启动模式</div>
         </div>
@@ -1075,13 +1075,19 @@ watch(
   { immediate: true, deep: true }
 )
 
-// 多因子/对冲模式不支持「触发价启动」（单一绝对价无法适配多币种），
-// 兼容旧配置：若值仍为 trigger，自动回退为网格触发
+// 多因子（非对冲）固定「立即启动」（选对即开）：字段保留但强制 immediate；
+// 对冲模式不支持「触发价启动」，旧配置回退为网格触发。
 watch(
-  () => [props.isScanner, props.config?.grid?.start_mode],
-  ([scanner, mode]) => {
-    if (scanner && mode === 'trigger' && props.config?.grid) {
-      props.config.grid.start_mode = 'grid'
+  () => [props.isScanner, isHedgeMode.value, props.config?.grid?.start_mode],
+  ([scanner, hedge, mode]) => {
+    const g = props.config?.grid
+    if (!g) return
+    if (scanner && !hedge) {
+      if (mode !== 'immediate') g.start_mode = 'immediate'
+      return
+    }
+    if (scanner && mode === 'trigger') {
+      g.start_mode = 'grid'
     }
   },
   { immediate: true }

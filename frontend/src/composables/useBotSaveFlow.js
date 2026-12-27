@@ -187,6 +187,10 @@ export function useBotSaveFlow(deps) {
         if (strategyConfig.grid.close_swap_enabled === undefined) {
           strategyConfig.grid.close_swap_enabled = true
         }
+        // 多因子（非对冲）定位「选对即开」：start_mode 字段保留但固定立即启动
+        if (pairSelectMode.value !== 'hedge') {
+          strategyConfig.grid.start_mode = 'immediate'
+        }
         strategyConfig.grid.lower_price = 0
         strategyConfig.grid.upper_price = 0
         if (!strategyConfig.grid.smart_range_mode) {
