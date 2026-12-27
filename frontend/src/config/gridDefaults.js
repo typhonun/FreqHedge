@@ -32,6 +32,8 @@ export const GRID_DEFAULTS = Object.freeze({
   signal_max_drift_steps: 0.5,
   signal_pair_cooldown_hours: 2,
   signal_close_pick_fresh_first: true,
+  // ★ 平仓换币（仅多因子模式）：平仓即移出该对白名单成员，本开关决定是否立即全池扫描补位
+  close_swap_enabled: true,
   scanner_enabled: false,
   scanner_volume_top_n: 200,
   scanner_mcap_top_n: 200,

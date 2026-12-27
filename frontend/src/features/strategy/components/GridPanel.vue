@@ -578,7 +578,7 @@
                 <template #content>
                   <template v-if="config.grid.start_mode === 'grid'">
                     价格跌到最近的买格（多头）/ 涨到最近的卖格（空头）时，自动买入首仓；<br/>
-                    多因子模式开启信号驱动换币时，信号出现即按评分缓存准入，不再等定时刷新
+                    多因子模式由多因子选币评分即时准入，信号出现即开仓
                   </template>
                   <template v-else-if="config.grid.start_mode === 'trigger'">
                     价格跌破（多头）/ 突破（空头）触发价时，买入首仓并启动网格。<br/>
@@ -644,146 +644,23 @@
           </el-form-item>
         </div>
 
-        <!-- 行2（多因子非对冲）：动态白名单 + 刷新间隔 -->
+        <!-- 行2（多因子非对冲）：平仓换币（多因子选币内置信号驱动，无刷新间隔） -->
         <div v-if="isScanner && !isHedgeMode" class="form-row">
-          <el-form-item label="动态白名单" class="form-item-half">
+          <el-form-item label="平仓换币" class="form-item-half">
             <div class="input-with-icon">
-              <el-switch v-model="config.grid.dynamic_whitelist" />
-              <el-tooltip placement="top" effect="dark" content="平仓后或按设定间隔自动重新扫描；白名单按目标筛选数量（最优模式每轮 1 个达标最高分）逐步累积到最大持仓数，已持仓币钉住，未持仓币可被更优候选替换">
-                <el-icon class="section-label__info"><InfoFilled /></el-icon>
-              </el-tooltip>
-            </div>
-          </el-form-item>
-
-          <el-form-item label="刷新间隔(h)" class="form-item-half">
-            <div class="input-with-icon">
-              <el-input-number
-                v-model="config.grid.dynamic_whitelist_interval_hours"
-                :min="0" :max="24" :step="1" :precision="0"
-                controls-position="right" class="num-input"
-                :disabled="!config.grid.dynamic_whitelist"
-              />
-              <el-tooltip placement="top" effect="dark" content="定时重新扫描换币的间隔（小时），默认 2h；设为 0 则仅在平仓时触发。开启信号驱动换币后此项仅为后台评分兜底刷新，建议 ≥6h">
+              <el-switch v-model="config.grid.close_swap_enabled" />
+              <el-tooltip placement="top" effect="dark">
+                <template #content>
+                  多因子模式下，开仓信号出现即按多因子选币评分即时准入，不再有固定刷新间隔；<br/>
+                  平仓完全退出时，该交易对会无条件移出白名单成员。<br/>
+                  本开关决定移出后是否立即全池扫描补位：<br/>
+                  开 = 立刻换币扫描补位；关 = 只移出，等待后续开仓信号/定向补扫自然补位。
+                </template>
                 <el-icon class="section-label__info"><InfoFilled /></el-icon>
               </el-tooltip>
             </div>
           </el-form-item>
         </div>
-
-        <!-- 行3（多因子非对冲）：信号驱动换币 -->
-        <template v-if="isScanner && !isHedgeMode">
-          <div class="signal-driven-block">
-            <div class="signal-driven-head">
-              <span class="signal-driven-title">信号驱动换币</span>
-              <div class="input-with-icon">
-                <el-switch v-model="config.grid.signal_driven_entry_enable" />
-                <el-tooltip placement="top" effect="dark">
-                  <template #content>
-                    开启后，开仓信号（网格触发/立即启动）出现即按扫描评分缓存即时准入，<br/>
-                    不再等待定时刷新或平仓扫描；评分过期时异步触发定向补扫，<br/>
-                    不阻塞其他已缓存交易对的信号。关闭则回到旧的定时+平仓扫描模式。
-                  </template>
-                  <el-icon class="section-label__info"><InfoFilled /></el-icon>
-                </el-tooltip>
-              </div>
-            </div>
-            <div class="form-row">
-              <el-form-item label="候选池倍数" class="form-item-half">
-                <div class="input-with-icon">
-                  <el-input-number
-                    v-model="config.grid.signal_candidate_pool_mult"
-                    :min="1" :max="10" :step="1" :precision="0"
-                    controls-position="right" class="num-input"
-                    :disabled="!config.grid.signal_driven_entry_enable"
-                  />
-                  <span class="unit-text">×</span>
-                  <el-tooltip placement="top" effect="dark" content="扫描维护的候选池大小 = 最大持仓数 × 本倍数；候选池外的信号触发定向补扫后下根 K 再判">
-                    <el-icon class="section-label__info"><InfoFilled /></el-icon>
-                  </el-tooltip>
-                </div>
-              </el-form-item>
-              <el-form-item label="准入最低评分" class="form-item-half">
-                <div class="input-with-icon">
-                  <el-input-number
-                    v-model="config.grid.signal_min_score"
-                    :min="0" :max="100" :step="1" :precision="1"
-                    controls-position="right" class="num-input"
-                    :disabled="!config.grid.signal_driven_entry_enable"
-                  />
-                  <el-tooltip placement="top" effect="dark" content="信号出现时该交易对扫描评分低于此值不开仓；无评分缓存时放行并触发一次补扫">
-                    <el-icon class="section-label__info"><InfoFilled /></el-icon>
-                  </el-tooltip>
-                </div>
-              </el-form-item>
-            </div>
-            <div class="form-row">
-              <el-form-item label="评分有效期(h)" class="form-item-half">
-                <div class="input-with-icon">
-                  <el-input-number
-                    v-model="config.grid.signal_score_ttl_hours"
-                    :min="1" :max="72" :step="1" :precision="1"
-                    controls-position="right" class="num-input"
-                    :disabled="!config.grid.signal_driven_entry_enable"
-                  />
-                  <el-tooltip placement="top" effect="dark" content="扫描评分缓存超过该时长视为过期：该信号不开仓，并异步触发定向补扫；不影响其他对">
-                    <el-icon class="section-label__info"><InfoFilled /></el-icon>
-                  </el-tooltip>
-                </div>
-              </el-form-item>
-              <el-form-item label="同对冷却(h)" class="form-item-half">
-                <div class="input-with-icon">
-                  <el-input-number
-                    v-model="config.grid.signal_pair_cooldown_hours"
-                    :min="0" :max="72" :step="1" :precision="1"
-                    controls-position="right" class="num-input"
-                    :disabled="!config.grid.signal_driven_entry_enable"
-                  />
-                  <el-tooltip placement="top" effect="dark" content="同一交易对触发定向补扫后的冷却时长，防立即启动模式每根 K 信号把扫描打爆；0=不冷却">
-                    <el-icon class="section-label__info"><InfoFilled /></el-icon>
-                  </el-tooltip>
-                </div>
-              </el-form-item>
-            </div>
-            <div class="form-row">
-              <el-form-item label="信号保鲜期(根K)" class="form-item-half">
-                <div class="input-with-icon">
-                  <el-input-number
-                    v-model="config.grid.signal_fresh_bars"
-                    :min="0" :max="10" :step="1" :precision="0"
-                    controls-position="right" class="num-input"
-                    :disabled="!config.grid.signal_driven_entry_enable"
-                  />
-                  <el-tooltip placement="top" effect="dark" content="信号根 K 未开成时，允许在后续 N 根 K 内补开；超过则放弃，防位置已失效还追">
-                    <el-icon class="section-label__info"><InfoFilled /></el-icon>
-                  </el-tooltip>
-                </div>
-              </el-form-item>
-              <el-form-item label="价格漂移上限(格)" class="form-item-half">
-                <div class="input-with-icon">
-                  <el-input-number
-                    v-model="config.grid.signal_max_drift_steps"
-                    :min="0" :max="5" :step="0.5" :precision="1"
-                    controls-position="right" class="num-input"
-                    :disabled="!config.grid.signal_driven_entry_enable"
-                  />
-                  <el-tooltip placement="top" effect="dark" content="补开时现价偏离触发价超过该网格步数则放弃，避免追价">
-                    <el-icon class="section-label__info"><InfoFilled /></el-icon>
-                  </el-tooltip>
-                </div>
-              </el-form-item>
-            </div>
-            <div class="form-row">
-              <el-form-item label="平仓后先选信号" class="form-item-half">
-                <div class="input-with-icon">
-                  <el-switch v-model="config.grid.signal_close_pick_fresh_first" :disabled="!config.grid.signal_driven_entry_enable" />
-                  <el-tooltip placement="top" effect="dark" content="平仓完全退出后，若候选池内有保鲜期内的新鲜信号则直接开新仓、不触发全量扫描；无新鲜信号才扫全池选币">
-                    <el-icon class="section-label__info"><InfoFilled /></el-icon>
-                  </el-tooltip>
-                </div>
-              </el-form-item>
-            </div>
-          </div>
-        </template>
 
         <!-- 止盈后换币 + 换币评分增益 -->
         <div v-if="isScanner && isHedgeMode" class="form-row hedge-config__row">
@@ -1191,15 +1068,8 @@ watch(
         if (!(Number(es.max_expand) > 0)) es.max_expand = 2
         if (!(Number(es.zombie_idle_hours) > 0)) es.zombie_idle_hours = 168
       }
-      // 信号驱动换币兜底（旧配置缺失时补默认，与后端 defaults.py 一致：默认关闭）
-      if (grid.signal_driven_entry_enable === undefined) grid.signal_driven_entry_enable = false
-      if (grid.signal_candidate_pool_mult == null) grid.signal_candidate_pool_mult = 3
-      if (grid.signal_min_score == null) grid.signal_min_score = 60
-      if (grid.signal_score_ttl_hours == null) grid.signal_score_ttl_hours = 6
-      if (grid.signal_fresh_bars == null) grid.signal_fresh_bars = 2
-      if (grid.signal_max_drift_steps == null) grid.signal_max_drift_steps = 0.5
-      if (grid.signal_pair_cooldown_hours == null) grid.signal_pair_cooldown_hours = 2
-      if (grid.signal_close_pick_fresh_first === undefined) grid.signal_close_pick_fresh_first = true
+      // 平仓换币兜底（旧配置缺失时补默认：开启）
+      if (grid.close_swap_enabled === undefined) grid.close_swap_enabled = true
     }
   },
   { immediate: true, deep: true }
@@ -2260,27 +2130,6 @@ const pairTpHintText = computed(() => {
   border-radius: 6px;
   padding: 10px 12px;
   margin-bottom: 12px;
-}
-
-.signal-driven-block {
-  background: var(--el-fill-color-extra-light);
-  border: 1px dashed var(--el-border-color);
-  border-radius: 6px;
-  padding: 10px 12px;
-  margin-bottom: 12px;
-}
-
-.signal-driven-head {
-  display: flex;
-  align-items: center;
-  justify-content: space-between;
-  margin-bottom: 8px;
-}
-
-.signal-driven-title {
-  font-size: 12px;
-  font-weight: 600;
-  color: var(--el-text-color-primary);
 }
 
 .pair-tp-row {

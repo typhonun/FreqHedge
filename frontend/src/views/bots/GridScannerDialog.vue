@@ -53,16 +53,20 @@
               : '勾选后：每轮只新增 1 个达标的最高分币种，逐步累积到最大持仓数；未勾选按目标筛选数量每轮新增，同样逐步累积到最大持仓数' }}
           </span>
         </div>
-        <div v-if="accumulate" class="accumulate-row">
-          <span class="field-label">最优入选分</span>
+        <div class="accumulate-row">
+          <span class="field-label">准入最低分</span>
           <el-input-number
             v-model="optimalMinScore" :min="0" :max="100"
             size="small" controls-position="right" class="num-input short"
           />
-          <span class="accumulate-hint">每轮只新增分数 ≥ 该值的最高分币种；没有达标的就不补位</span>
+          <span class="accumulate-hint">
+            开仓信号出现时按多因子评分即时准入：评分 ≥ 该值才开仓；<br/>
+            最优筛选模式下每轮也只新增分数 ≥ 该值的最高分币种，没有达标的就不补位
+          </span>
         </div>
         <div class="filter-hint">
-          白名单容量统一为最大持仓数；普通模式每轮从通过硬过滤的候选中按评分取前 N 个（低分补位也允许），最优模式每轮只取 1 个且需达到最优入选分。已持仓币钉住，未持仓币可被更优候选替换；通过硬过滤的候选不足时实际数量会少于 N 个。
+          多因子模式内置信号驱动：候选池常驻评分，开仓信号出现即按评分准入，不再有固定刷新间隔；评分过期/缺失时自动定向补扫。<br/>
+          白名单容量统一为最大持仓数 × 3；已持仓币钉住，未持仓币可被更优候选替换；通过硬过滤的候选不足时实际数量会少于 N 个。
         </div>
       </div>
     </div>

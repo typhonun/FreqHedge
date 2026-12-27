@@ -534,10 +534,10 @@ def pure_signal_driven_cfg(grid):
 
 def pure_signal_admission(score, score_age_hours, cfg):
     """评分准入判定（纯函数）→ (ok, reason)。
-    score=None（无评分缓存）放行交由白名单成员资格把关（兼容旧扫描结果）；
-    评分过期 → ("stale",) 供调用方触发定向补扫；分数不足 → 拒绝。"""
+    score=None（最新快照无该对评分/被硬过滤淘汰）→ 拒绝并触发补扫；
+    评分过期 → ("score_stale",)；分数不足 → ("score_low",)。"""
     if score is None:
-        return True, "no_score"
+        return False, "no_score"
     try:
         age = float(score_age_hours)
     except (TypeError, ValueError):
@@ -607,6 +607,14 @@ class GridBotBase(DcaTpBotBase):
         return tf if tf else "5m"
 
     startup_candle_count = 500
+
+    # 多因子信号驱动换币内部常量（不暴露配置，实盘/回测同口径）
+    _SIGNAL_POOL_MULT = 3              # 候选池 = 最大持仓数 × 倍数
+    _SIGNAL_TTL_HOURS = 6.0            # 评分快照有效期（小时）
+    _SIGNAL_FRESH_BARS = 2             # 信号保鲜期（根 K）
+    _SIGNAL_MAX_DRIFT_STEPS = 0.5      # 补开价格漂移上限（网格步数）
+    _SIGNAL_PAIR_COOLDOWN_HOURS = 2.0  # 同对定向补扫冷却（小时）
+    _WHITELIST_SAFETY_REFRESH_HOURS = 12.0  # 无信号时的低频内部安全刷新（小时）
 
     def __init__(self, *args, **kwargs):
         super().__init__(*args, **kwargs)
@@ -1718,7 +1726,13 @@ class GridBotBase(DcaTpBotBase):
         return str(g.get("hedge_group") or "")
 
     def _dynamic_whitelist_interval_hours(self) -> float:
-        """网格策略：定时间隔读 grid.dynamic_whitelist_interval_hours（DCA 走 pair_switch 配置）"""
+        """定时扫描间隔（小时）。
+
+        多因子网格：不再使用固定刷新间隔，改为事件驱动（信号/平仓），
+        此处仅保留低频内部安全刷新常量（实盘/回测同口径，不暴露配置）。
+        对冲模式仍读取 grid.dynamic_whitelist_interval_hours。"""
+        if self._is_multifactor_grid():
+            return self._WHITELIST_SAFETY_REFRESH_HOURS
         try:
             v = float(self._grid_cfg().get("dynamic_whitelist_interval_hours", 2.0))
         except Exception:
@@ -3479,23 +3493,52 @@ class GridBotBase(DcaTpBotBase):
             return None
 
     # ── 信号驱动换币（Signal-driven entry）──
+    def _is_multifactor_grid(self) -> bool:
+        """多因子网格模式（非对冲、启用动态白名单）：信号驱动换币仅作用于该模式。"""
+        g = self._grid_cfg()
+        if g.get("hedge_mode"):
+            return False
+        if g.get("dynamic_whitelist"):
+            return True
+        if self._is_backtesting() and g.get("scanner_enabled"):
+            return True
+        return False
+
+    def _close_swap_enabled(self) -> bool:
+        """平仓换币开关：平仓 flat 后是否立即全池扫描补位（默认开启）。"""
+        return bool((self._grid_cfg() or {}).get("close_swap_enabled", True))
+
     def _signal_driven_cfg(self) -> dict:
-        """信号驱动配置解析（实盘/回测同口径，见 pure_signal_driven_cfg）。"""
-        return pure_signal_driven_cfg(self._grid_cfg())
+        """信号驱动配置解析：多因子模式参数全部内化（不再暴露配置），
+        最低评分复用多因子「最优入选分」scanner_optimal_min_score。"""
+        cfg = pure_signal_driven_cfg(self._grid_cfg())
+        if self._is_multifactor_grid():
+            g = self._grid_cfg() or {}
+            try:
+                min_score = float(g.get("scanner_optimal_min_score", 55.0) or 55.0)
+            except (TypeError, ValueError):
+                min_score = 55.0
+            cfg.update({
+                "enable": True,
+                "pool_mult": self._SIGNAL_POOL_MULT,
+                "min_score": max(0.0, min(100.0, min_score)),
+                "score_ttl_hours": self._SIGNAL_TTL_HOURS,
+                "fresh_bars": self._SIGNAL_FRESH_BARS,
+                "max_drift_steps": self._SIGNAL_MAX_DRIFT_STEPS,
+                "pair_cooldown_hours": self._SIGNAL_PAIR_COOLDOWN_HOURS,
+                "close_pick_fresh_first": False,
+            })
+        return cfg
 
     def _signal_driven_enabled(self) -> bool:
-        """信号驱动总开关：需显式开启，且处于扫描类模式（动态白名单/历史扫描器/对冲）。
-
-        手动单币模式无候选池概念，开启也无意义，直接关闭以免误伤。"""
+        """信号驱动：多因子网格默认开启；其他模式（对冲等）仍按旧开关。"""
+        if self._is_multifactor_grid():
+            return True
         cfg = self._signal_driven_cfg()
         if not cfg["enable"]:
             return False
         g = self._grid_cfg()
         if g.get("hedge_mode"):
-            return True
-        if self._dynamic_whitelist_enabled():
-            return True
-        if self._is_backtesting() and self._historical_scanner_enabled():
             return True
         return bool(g.get("dynamic_whitelist") or g.get("scanner_enabled"))
 
@@ -3584,8 +3627,8 @@ class GridBotBase(DcaTpBotBase):
         age_h = self._signal_score_age_hours(current_time)
         ok, reason = pure_signal_admission(score, age_h, cfg)
         if not ok:
-            if reason == "score_stale":
-                self._maybe_trigger_signal_rescan(pair, current_time, reason="score_stale")
+            if reason in ("score_stale", "no_score"):
+                self._maybe_trigger_signal_rescan(pair, current_time, reason=reason)
             return False, reason
         # 继承对冲换币成本门（滞回）：新对评分须高出现有最差持仓对至少 gain
         gain = 0.0
@@ -3619,13 +3662,56 @@ class GridBotBase(DcaTpBotBase):
             )
             if not ok2:
                 return False, reason2
-        if reason == "no_score":
-            # 无评分缓存：信号出现即触发一次补扫补齐评分（节流同对冷却内只发一次）
-            self._maybe_trigger_signal_rescan(pair, current_time, reason="no_score")
         return True, "ok"
 
-    def _fresh_signal_exists(self, current_time) -> bool:
-        """候选池内是否存在保鲜期内的新鲜入场信号（供平仓后优先选信号判定）。"""
+    def _remove_pair_from_whitelist(self, pair) -> bool:
+        """平仓即移出白名单成员（无条件，多因子模式）：不等扫描，旧对不再占候选池。
+
+        - 实盘：改写白名单状态 KV 的 whitelist 列表（_get_effective_whitelist 立即生效，
+          后续扫描基线也读该 KV，不会再保留该对）；
+        - 回测：直接从 _historical_universe_whitelist 移除并记入 pending_closed。"""
+        pair = str(pair or "")
+        if not pair:
+            return False
+        if self._is_backtesting():
+            removed = False
+            wl = getattr(self, "_historical_universe_whitelist", None)
+            if isinstance(wl, set) and pair in wl:
+                wl.discard(pair)
+                removed = True
+            try:
+                pending = getattr(self, "_historical_universe_pending_closed", None)
+                if pending is not None:
+                    pending.add(pair)
+            except Exception:
+                pass
+            if removed:
+                logger.info(f"{GRID_TAG} [{pair}] 平仓即移出历史白名单成员（回测）")
+            return removed
+        try:
+            from core.config_manager import ConfigManager
+            key = self._whitelist_state_key()
+            state = ConfigManager.get_bot_kv(key)
+            if not isinstance(state, dict):
+                return False
+            wl = state.get("whitelist")
+            if not isinstance(wl, list) or pair not in [str(p) for p in wl]:
+                return False
+            new_state = dict(state)
+            new_state["whitelist"] = [str(p) for p in wl if str(p) != pair]
+            new_state["removed_pair"] = pair
+            new_state["removed_at"] = time.time()
+            ConfigManager.set_bot_kv(key, new_state)
+            logger.info(
+                f"{GRID_TAG} [{pair}] 平仓即移出白名单成员 | 剩余白名单={new_state['whitelist']}"
+            )
+            return True
+        except Exception as e:
+            logger.warning(f"{GRID_TAG} [{pair}] 平仓移出白名单成员失败: {e}")
+            return False
+
+    def _fresh_signal_exists(self, current_time, pair=None) -> bool:
+        """是否存在保鲜期内的新鲜入场信号（pair 非空时仅检查该对）。"""
         if not self._signal_driven_enabled():
             return False
         cfg = self._signal_driven_cfg()
@@ -3636,6 +3722,12 @@ class GridBotBase(DcaTpBotBase):
         tf_sec = max(1.0, float(self._timeframe_seconds()))
         fresh_bars = int(cfg.get("fresh_bars", 2))
         records = getattr(self, "_signal_records", {}) or {}
+        if pair:
+            rec = records.get(str(pair))
+            if not isinstance(rec, dict):
+                return False
+            ts = float(rec.get("ts") or 0.0)
+            return ts > 0 and (now_ts - ts) / tf_sec <= fresh_bars
         for rec in records.values():
             if not isinstance(rec, dict):
                 continue
@@ -3645,17 +3737,30 @@ class GridBotBase(DcaTpBotBase):
         return False
 
     def _on_flat_maybe_scan(self, trade, current_time=None):
-        """平仓完全 flat 后的统一入口：信号驱动优先用新鲜信号开仓。
+        """平仓完全 flat 后的统一入口（实盘/回测同口径）。
 
-        - 开启 close_pick_fresh_first 且存在新鲜信号记录 → 不触发全量扫描
-          （新仓由信号在 confirm 阶段直接准入，扫描改为定向补扫兜底）；
-        - 其余情况沿用原 _trigger_dynamic_whitelist_scan 行为。"""
+        多因子网格模式：
+        1) 无条件把 closed_pair 移出白名单成员（不等扫描）；
+        2) 「平仓换币」开启 → 立即全池扫描补位；关闭 → 只移出不补位，
+           等待后续开仓信号/定向补扫自然补位。
+        其他模式（对冲/非多因子）沿用原 _trigger_dynamic_whitelist_scan 行为。"""
+        pair = getattr(trade, "pair", "") or ""
+        if self._is_multifactor_grid():
+            self._remove_pair_from_whitelist(pair)
+            if self._close_swap_enabled():
+                self._trigger_dynamic_whitelist_scan(trade, current_time=current_time)
+            else:
+                logger.info(
+                    f"{GRID_TAG} [{pair}] 平仓换币已关闭：仅移出白名单成员，"
+                    f"等待开仓信号/定向补扫自然补位"
+                )
+            return
         try:
             if self._signal_driven_enabled():
                 cfg = self._signal_driven_cfg()
                 if cfg.get("close_pick_fresh_first") and self._fresh_signal_exists(current_time):
                     logger.info(
-                        f"{GRID_TAG} [{getattr(trade, 'pair', '')}] 平仓后存在新鲜入场信号，"
+                        f"{GRID_TAG} [{pair}] 平仓后存在新鲜入场信号，"
                         f"跳过全量扫描，等待信号直接开仓"
                     )
                     return
@@ -4649,6 +4754,14 @@ class GridBotBase(DcaTpBotBase):
             _dbg = _os.environ.get("GRID_CONFIRM_DEBUG") == "1"
             if self._is_backtesting() and self._historical_scanner_enabled():
                 if not self._historical_pair_allowed(pair, current_time):
+                    # 回测与实盘同口径：候选池外信号触发定向补扫（下一根 K 生成新快照）
+                    if self._is_multifactor_grid() and self._signal_driven_enabled():
+                        try:
+                            self._maybe_trigger_signal_rescan(
+                                pair, current_time, reason="not_in_pool"
+                            )
+                        except Exception:
+                            pass
                     if _dbg:
                         logger.info(f"{GRID_TAG} [DBG] {pair} side={side} 拒绝: historical_pair_allowed=False t={current_time}")
                     return False
@@ -5205,7 +5318,13 @@ class GridBotBase(DcaTpBotBase):
                     if self._dynamic_whitelist_enabled() and not self._is_pair_in_whitelist(trade.pair):
                         _sd_ok = False
                         try:
-                            _sd_ok = self._signal_driven_enabled() and self._fresh_signal_exists(current_time)
+                            if self._signal_driven_enabled():
+                                _adm_ok, _ = self._check_signal_admission(
+                                    trade.pair, action_price, current_time
+                                )
+                                _sd_ok = bool(_adm_ok) and self._fresh_signal_exists(
+                                    current_time, pair=trade.pair
+                                )
                         except Exception:
                             _sd_ok = False
                         if not _sd_ok:

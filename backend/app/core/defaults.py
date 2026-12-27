@@ -142,6 +142,9 @@ GRID_DEFAULTS = {
     "signal_max_drift_steps": 0.5,            # 补开价格漂移上限（网格步数）
     "signal_pair_cooldown_hours": 2.0,        # 同对定向补扫冷却（小时）
     "signal_close_pick_fresh_first": True,    # 平仓后先用新鲜信号开仓，无信号才全量扫描
+    # ★ 平仓换币（仅多因子模式）：平仓 flat 后无条件移出该对白名单成员；
+    #   本开关决定是否随即全池扫描补位（关=只移出，等信号/定向补扫自然补位）
+    "close_swap_enabled": True,
     "scanner_enabled": False,
     "scanner_volume_top_n": 200,
     "scanner_mcap_top_n": 200,

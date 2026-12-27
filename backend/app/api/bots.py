@@ -656,7 +656,9 @@ async def dynamic_whitelist_scan(bot_id: int, payload: DynamicWhitelistRequest):
         if not is_hedge_grid or not baseline:
             try:
                 prev_state = ConfigManager.get_bot_kv(state_key)
-                if isinstance(prev_state, dict) and prev_state.get("whitelist"):
+                if isinstance(prev_state, dict) and isinstance(prev_state.get("whitelist"), list):
+                    # 显式尊重空列表：平仓即移出成员后白名单可能为空，
+                    # 不能回退到旧 bot.pair 把已移出的对重新带回基线
                     baseline = [str(p) for p in prev_state["whitelist"] if p]
             except Exception:
                 pass
@@ -687,10 +689,14 @@ async def dynamic_whitelist_scan(bot_id: int, payload: DynamicWhitelistRequest):
             whitelist_cap = max(1, int(bot.get("maxOpenTrades") or 1))
         except (TypeError, ValueError):
             whitelist_cap = 1
-        # 信号驱动换币：候选池放大为 maxOpenTrades × pool_mult（黑名单外信号经定向补扫补齐）
+        # 信号驱动换币（多因子模式）：候选池放大为 maxOpenTrades × 3（内部常量），
+        # 与回测 _historical_whitelist_cap 同口径；候选池外的信号经定向补扫补齐
         try:
             _sd_grid = grid_config if isinstance(grid_config, dict) else {}
-            if bool(_sd_grid.get("signal_driven_entry_enable")):
+            _sd_mf = (not bool(_sd_grid.get("hedge_mode"))) and bool(
+                _sd_grid.get("dynamic_whitelist") or _sd_grid.get("scanner_enabled")
+            )
+            if _sd_mf:
                 _pool_mult = int(float(_sd_grid.get("signal_candidate_pool_mult", 3) or 3))
                 _pool_mult = max(1, min(10, _pool_mult))
                 whitelist_cap = whitelist_cap * _pool_mult

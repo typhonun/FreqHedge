@@ -182,15 +182,10 @@ export function useBotSaveFlow(deps) {
     if (isGridScanner) {
       if (strategyConfig.grid) {
         strategyConfig.grid.scanner_enabled = true
-        if (botBaseInfo.value.pair.length === 0) {
-          strategyConfig.grid.dynamic_whitelist = true
-          // 对冲模式允许显式关闭定时换币（间隔=0），仅在非对冲多因子下强制补默认间隔
-          if (
-            pairSelectMode.value !== 'hedge'
-            && !(Number(strategyConfig.grid.dynamic_whitelist_interval_hours) > 0)
-          ) {
-            strategyConfig.grid.dynamic_whitelist_interval_hours = 2
-          }
+        // 多因子/对冲均为扫描驱动白名单；非对冲多因子刷新间隔已内化为事件驱动，不再写 interval
+        strategyConfig.grid.dynamic_whitelist = true
+        if (strategyConfig.grid.close_swap_enabled === undefined) {
+          strategyConfig.grid.close_swap_enabled = true
         }
         strategyConfig.grid.lower_price = 0
         strategyConfig.grid.upper_price = 0
