@@ -495,6 +495,88 @@ def pure_full_close_adjust_allowed(actual_amount, price, min_exit_stake,
     return True
 
 
+# ══════════════════════════════════════════════════════════════
+# 信号驱动换币（Signal-driven entry）纯函数
+# 语义：开仓信号出现即查评分缓存准入，不再等待定时刷新；
+# 定时扫描降级为后台评分维护（兜底），平仓后优先用新鲜信号。
+# 实盘/回测同口径：评分来源实盘=白名单状态 KV(scores+applied_at)，
+# 回测=_historical_universe_scores+_historical_universe_last_scan。
+# ══════════════════════════════════════════════════════════════
+def pure_signal_driven_cfg(grid):
+    """解析信号驱动配置（纯函数）：非法值回退默认值；enabled 需显式开启。"""
+    if not isinstance(grid, dict):
+        grid = {}
+
+    def _f(key, default):
+        try:
+            v = float(grid.get(key, default) or default)
+            return v if np.isfinite(v) else default
+        except (TypeError, ValueError):
+            return default
+
+    def _i(key, default):
+        try:
+            return int(round(_f(key, default)))
+        except Exception:
+            return default
+
+    return {
+        "enable": bool(grid.get("signal_driven_entry_enable", False)),
+        "pool_mult": max(1, min(10, _i("signal_candidate_pool_mult", 3))),
+        "min_score": max(0.0, min(100.0, _f("signal_min_score", 60.0))),
+        "score_ttl_hours": max(0.1, min(72.0, _f("signal_score_ttl_hours", 6.0))),
+        "fresh_bars": max(0, min(10, _i("signal_fresh_bars", 2))),
+        "max_drift_steps": max(0.0, min(5.0, _f("signal_max_drift_steps", 0.5))),
+        "pair_cooldown_hours": max(0.0, min(72.0, _f("signal_pair_cooldown_hours", 2.0))),
+        "close_pick_fresh_first": bool(grid.get("signal_close_pick_fresh_first", True)),
+    }
+
+
+def pure_signal_admission(score, score_age_hours, cfg):
+    """评分准入判定（纯函数）→ (ok, reason)。
+    score=None（无评分缓存）放行交由白名单成员资格把关（兼容旧扫描结果）；
+    评分过期 → ("stale",) 供调用方触发定向补扫；分数不足 → 拒绝。"""
+    if score is None:
+        return True, "no_score"
+    try:
+        age = float(score_age_hours)
+    except (TypeError, ValueError):
+        age = float("inf")
+    if not np.isfinite(age) or age < 0:
+        age = float("inf")
+    if age > float(cfg.get("score_ttl_hours", 6.0)):
+        return False, "score_stale"
+    if float(score) < float(cfg.get("min_score", 60.0)):
+        return False, "score_low"
+    return True, "ok"
+
+
+def pure_signal_freshness(signal_ts, trigger_price, rate, now_ts, tf_seconds,
+                          fresh_bars, step, max_drift_steps):
+    """信号保鲜判定（纯函数）→ (ok, reason)。
+    无记录(signal_ts=None)放行：immediate 模式每根 K 均有信号、或非信号驱动路径。
+    超过 fresh_bars 根 K 或价格漂移超过 max_drift_steps 格 → 拒绝（防追价）。"""
+    if signal_ts is None:
+        return True, "no_record"
+    try:
+        elapsed_bars = (float(now_ts) - float(signal_ts)) / max(1.0, float(tf_seconds))
+    except (TypeError, ValueError):
+        return True, "no_record"
+    if elapsed_bars > int(fresh_bars):
+        return False, "signal_expired"
+    try:
+        trig = float(trigger_price)
+        px = float(rate)
+        st = float(step)
+    except (TypeError, ValueError):
+        return True, "ok"
+    if st > 0 and trig > 0 and px > 0 and np.isfinite(trig) and np.isfinite(px):
+        if abs(px - trig) / st > float(max_drift_steps):
+            return False, "price_drift"
+    return True, "ok"
+
+
+
 RED = "\033[31m"
 GREEN = "\033[32m"
 YELLOW = "\033[33m"
@@ -554,6 +636,11 @@ class GridBotBase(DcaTpBotBase):
 
         # 自适应区间状态
         self._vol_step_cache = {}  # {pair: {'bucket': int, 'lower': float, 'upper': float}}
+
+        # 信号驱动换币状态（实盘/回测同口径）
+        self._signal_records = {}       # {pair: {"ts": float, "price": float, "tag": str}} 最近一次入场信号
+        self._signal_cooldown_until = {}  # {pair: unixts} 定向补扫冷却到期时间
+        self._signal_scan_last_ts = 0.0   # 全局定向补扫节流基准（每分钟至多一次）
 
     def bot_start(self, **kwargs) -> None:
         ft_cfg = self.config or {}
@@ -3391,6 +3478,191 @@ class GridBotBase(DcaTpBotBase):
         except (TypeError, ValueError):
             return None
 
+    # ── 信号驱动换币（Signal-driven entry）──
+    def _signal_driven_cfg(self) -> dict:
+        """信号驱动配置解析（实盘/回测同口径，见 pure_signal_driven_cfg）。"""
+        return pure_signal_driven_cfg(self._grid_cfg())
+
+    def _signal_driven_enabled(self) -> bool:
+        """信号驱动总开关：需显式开启，且处于扫描类模式（动态白名单/历史扫描器/对冲）。
+
+        手动单币模式无候选池概念，开启也无意义，直接关闭以免误伤。"""
+        cfg = self._signal_driven_cfg()
+        if not cfg["enable"]:
+            return False
+        g = self._grid_cfg()
+        if g.get("hedge_mode"):
+            return True
+        if self._dynamic_whitelist_enabled():
+            return True
+        if self._is_backtesting() and self._historical_scanner_enabled():
+            return True
+        return bool(g.get("dynamic_whitelist") or g.get("scanner_enabled"))
+
+    def _signal_score_age_hours(self, current_time) -> float:
+        """评分缓存年龄（小时）：实盘=KV applied_at；回测=最近扫描时刻。无数据返回 inf。"""
+        try:
+            now_ts = pd.Timestamp(current_time).timestamp()
+        except Exception:
+            now_ts = time.time()
+        if self._is_backtesting():
+            last = getattr(self, "_historical_universe_last_scan", None)
+            if last is None:
+                return float("inf")
+            try:
+                last_ts = pd.Timestamp(last).timestamp()
+            except Exception:
+                return float("inf")
+            return max(0.0, (now_ts - last_ts) / 3600.0)
+        try:
+            from core.config_manager import ConfigManager
+            state = ConfigManager.get_bot_kv(self._whitelist_state_key())
+            if isinstance(state, dict):
+                applied = float(state.get("applied_at") or 0.0)
+                if applied > 0:
+                    return max(0.0, (now_ts - applied) / 3600.0)
+        except Exception:
+            pass
+        return float("inf")
+
+    def _record_entry_signal(self, pair, current_time, rate, entry_tag=""):
+        """记录最近一次入场信号（供保鲜判定与平仓后优先选信号用）。"""
+        try:
+            ts = pd.Timestamp(current_time).timestamp()
+        except Exception:
+            ts = time.time()
+        self._signal_records[str(pair)] = {
+            "ts": float(ts),
+            "price": float(rate or 0.0),
+            "tag": str(entry_tag or ""),
+        }
+
+    def _maybe_trigger_signal_rescan(self, pair, current_time, reason=""):
+        """评分过期/缺失时触发定向补扫：同对冷却 + 全局节流；扫描进行中入待扫队列。
+
+        实盘走现有 _trigger_dynamic_whitelist_scan（串行队列+锁）；
+        回测走 _schedule_historical_whitelist_refresh（下一根 K 生效）。"""
+        cfg = self._signal_driven_cfg()
+        cooldown_h = float(cfg.get("pair_cooldown_hours", 2.0))
+        try:
+            now_ts = pd.Timestamp(current_time).timestamp()
+        except Exception:
+            now_ts = time.time()
+        until = float(self._signal_cooldown_until.get(str(pair), 0.0) or 0.0)
+        if until > now_ts:
+            return
+        if now_ts - float(getattr(self, "_signal_scan_last_ts", 0.0) or 0.0) < 60.0:
+            return
+        self._signal_scan_last_ts = now_ts
+        self._signal_cooldown_until[str(pair)] = now_ts + cooldown_h * 3600.0
+        logger.info(
+            f"{GRID_TAG} [{pair}] 信号驱动定向补扫 | reason={reason} | "
+            f"同对冷却={cooldown_h:g}h"
+        )
+        try:
+            hist = self._is_backtesting() and self._historical_scanner_enabled()
+        except Exception:
+            hist = False
+        if hist:
+            self._schedule_historical_whitelist_refresh(current_time, closed_pair="")
+            return
+        if self._is_whitelist_scanning():
+            self._enqueue_pending_scan(str(pair))
+            return
+        self._fire_dynamic_whitelist_scan("")
+
+    def _check_signal_admission(self, pair, rate, current_time, step=0.0):
+        """信号准入判定 → (ok, reason)。未开启信号驱动时恒 (True, 'disabled')。
+
+        - 评分门禁：复用 _elastic_candidate_score（实盘 KV / 回测分数表同口径）+ TTL；
+        - 保鲜门禁：最近信号记录的时效与价格漂移；
+        - 评分过期时顺带触发定向补扫（节流后）。"""
+        if not self._signal_driven_enabled():
+            return True, "disabled"
+        cfg = self._signal_driven_cfg()
+        score = self._elastic_candidate_score(pair)
+        age_h = self._signal_score_age_hours(current_time)
+        ok, reason = pure_signal_admission(score, age_h, cfg)
+        if not ok:
+            if reason == "score_stale":
+                self._maybe_trigger_signal_rescan(pair, current_time, reason="score_stale")
+            return False, reason
+        # 继承对冲换币成本门（滞回）：新对评分须高出现有最差持仓对至少 gain
+        gain = 0.0
+        try:
+            gain = float((self._grid_cfg() or {}).get("hedge_swap_min_score_gain", 0.0) or 0.0)
+            if not np.isfinite(gain) or gain < 0:
+                gain = 0.0
+        except (TypeError, ValueError):
+            gain = 0.0
+        if gain > 0 and score is not None and self._grid_cfg().get("hedge_mode"):
+            worst = None
+            try:
+                for t in Trade.get_trades_proxy(is_open=True):
+                    s = self._elastic_candidate_score(getattr(t, "pair", "") or "")
+                    if s is not None and (worst is None or s < worst):
+                        worst = s
+            except Exception:
+                worst = None
+            if worst is not None and float(score) < worst + gain:
+                return False, "swap_gain_low"
+        rec = self._signal_records.get(str(pair)) if hasattr(self, "_signal_records") else None
+        if rec:
+            try:
+                now_ts = pd.Timestamp(current_time).timestamp()
+            except Exception:
+                now_ts = time.time()
+            ok2, reason2 = pure_signal_freshness(
+                rec.get("ts"), rec.get("price"), rate, now_ts,
+                self._timeframe_seconds(), cfg.get("fresh_bars", 2),
+                step, cfg.get("max_drift_steps", 0.5),
+            )
+            if not ok2:
+                return False, reason2
+        if reason == "no_score":
+            # 无评分缓存：信号出现即触发一次补扫补齐评分（节流同对冷却内只发一次）
+            self._maybe_trigger_signal_rescan(pair, current_time, reason="no_score")
+        return True, "ok"
+
+    def _fresh_signal_exists(self, current_time) -> bool:
+        """候选池内是否存在保鲜期内的新鲜入场信号（供平仓后优先选信号判定）。"""
+        if not self._signal_driven_enabled():
+            return False
+        cfg = self._signal_driven_cfg()
+        try:
+            now_ts = pd.Timestamp(current_time).timestamp()
+        except Exception:
+            now_ts = time.time()
+        tf_sec = max(1.0, float(self._timeframe_seconds()))
+        fresh_bars = int(cfg.get("fresh_bars", 2))
+        records = getattr(self, "_signal_records", {}) or {}
+        for rec in records.values():
+            if not isinstance(rec, dict):
+                continue
+            ts = float(rec.get("ts") or 0.0)
+            if ts > 0 and (now_ts - ts) / tf_sec <= fresh_bars:
+                return True
+        return False
+
+    def _on_flat_maybe_scan(self, trade, current_time=None):
+        """平仓完全 flat 后的统一入口：信号驱动优先用新鲜信号开仓。
+
+        - 开启 close_pick_fresh_first 且存在新鲜信号记录 → 不触发全量扫描
+          （新仓由信号在 confirm 阶段直接准入，扫描改为定向补扫兜底）；
+        - 其余情况沿用原 _trigger_dynamic_whitelist_scan 行为。"""
+        try:
+            if self._signal_driven_enabled():
+                cfg = self._signal_driven_cfg()
+                if cfg.get("close_pick_fresh_first") and self._fresh_signal_exists(current_time):
+                    logger.info(
+                        f"{GRID_TAG} [{getattr(trade, 'pair', '')}] 平仓后存在新鲜入场信号，"
+                        f"跳过全量扫描，等待信号直接开仓"
+                    )
+                    return
+        except Exception:
+            pass
+        self._trigger_dynamic_whitelist_scan(trade, current_time=current_time)
+
     def _elastic_slot_state(self, pair, current_time) -> str:
         """返回 'normal' | 'expand' | 'blocked'。
 
@@ -4181,13 +4453,16 @@ class GridBotBase(DcaTpBotBase):
 
         if pair and not self._is_backtesting() and self._dynamic_whitelist_enabled():
             if not self._is_pair_in_whitelist(pair):
-                if pair not in self._whitelist_entry_block_logged:
-                    logger.info(
-                        f"{GRID_TAG} [{pair}] 不在当前有效白名单 "
-                        f"{self._get_effective_whitelist()} 中，暂停生成入场信号"
-                    )
-                    self._whitelist_entry_block_logged.add(pair)
-                return dataframe
+                # 信号驱动：候选池外的对仍生成信号，confirm 阶段准入/补扫处理；
+                # 普通路径维持原行为（不在白名单不生成信号）。
+                if not self._signal_driven_enabled():
+                    if pair not in self._whitelist_entry_block_logged:
+                        logger.info(
+                            f"{GRID_TAG} [{pair}] 不在当前有效白名单 "
+                            f"{self._get_effective_whitelist()} 中，暂停生成入场信号"
+                        )
+                        self._whitelist_entry_block_logged.add(pair)
+                    return dataframe
             self._whitelist_entry_block_logged.discard(pair)
 
         g = self._grid_cfg()
@@ -4266,6 +4541,7 @@ class GridBotBase(DcaTpBotBase):
             else:
                 dataframe.loc[signal_mask, col_long] = 1
                 dataframe.loc[signal_mask, "enter_tag"] = "grid_immediate"
+            self._record_last_row_signal(dataframe, pair, "grid_immediate")
             # 实盘：对冲一腿 grid_reduce_full 完全平仓后，若启用网格平仓后入场则下一根K线立即重开
             if pair and not self._is_backtesting() and self._hedge_immediate_reentry_enabled():
                 last_date = dataframe.iloc[-1].get("date") if len(dataframe) else None
@@ -4313,7 +4589,27 @@ class GridBotBase(DcaTpBotBase):
             trigger_mask = valid_bounds & valid_previous & (idx_now < idx_prev)
             dataframe.loc[trigger_mask, col_long] = 1
             dataframe.loc[trigger_mask, "enter_tag"] = "grid_line"
+        self._record_last_row_signal(dataframe, pair, "grid_line")
         return dataframe
+
+    def _record_last_row_signal(self, dataframe, pair, tag):
+        """信号驱动：记录最后一根 K 的入场信号（保鲜判定/平仓优先选信号）。"""
+        if not pair or not self._signal_driven_enabled():
+            return
+        try:
+            if dataframe is None or len(dataframe) == 0:
+                return
+            last = dataframe.iloc[-1]
+            flag = 1 if (
+                int(last.get("enter_short", 0) or 0) == 1
+                if self._is_short else int(last.get("enter_long", 0) or 0) == 1
+            ) else 0
+            if flag:
+                self._record_entry_signal(
+                    pair, last.get("date"), last.get("close"), tag
+                )
+        except Exception:
+            pass
 
     def _update_flat_grid_trailing(self, dataframe: DataFrame, pair: str) -> None:
         """Continue moving this pair's grid on completed candles while it is flat."""
@@ -4372,8 +4668,29 @@ class GridBotBase(DcaTpBotBase):
                         f"{self._get_effective_whitelist()} 中，拒绝开仓"
                     )
                     self._whitelist_entry_block_logged.add(pair)
+                # 信号驱动：白名单外信号不直接丢弃，节流触发定向补扫补齐候选池
+                if self._signal_driven_enabled():
+                    self._maybe_trigger_signal_rescan(pair, current_time, reason="not_in_pool")
                 return False
             self._whitelist_entry_block_logged.discard(pair)
+
+            # ★ 门禁 2.5：信号驱动换币准入（评分 TTL/分数门槛/保鲜/换币增益）
+            # 未开启时恒放行；开启时信号出现即时判定，不再等待定时刷新。
+            if self._signal_driven_enabled():
+                _step = 0.0
+                try:
+                    _lb, _ub = self._runtime_grid_bounds(pair)
+                    _step = self._get_grid_step_for_bounds(float(_lb), float(_ub))
+                except Exception:
+                    _step = 0.0
+                _sig_ok, _sig_reason = self._check_signal_admission(
+                    pair, rate, current_time, step=_step
+                )
+                if not _sig_ok:
+                    if _dbg:
+                        logger.info(f"{GRID_TAG} [DBG] {pair} side={side} 拒绝: signal_admission={_sig_reason} t={current_time}")
+                    return False
+                self._record_entry_signal(pair, current_time, rate, entry_tag)
 
             # 杠杆设置：dry_run 尝试设置，实盘以交易所真实限制为准
             try:
@@ -4884,12 +5201,19 @@ class GridBotBase(DcaTpBotBase):
                         return None
 
                     # ★ 修复：即使扫描锁已释放，也要校验当前 pair 是否仍在有效白名单内
+                    # 信号驱动：本对有新鲜信号且评分准入通过时，不因白名单成员资格放弃重启
                     if self._dynamic_whitelist_enabled() and not self._is_pair_in_whitelist(trade.pair):
-                        logger.info(
-                            f"{GRID_TAG} [{trade.pair}] 已不在有效白名单 "
-                            f"{self._get_effective_whitelist()} 中，跳过重启"
-                        )
-                        return None
+                        _sd_ok = False
+                        try:
+                            _sd_ok = self._signal_driven_enabled() and self._fresh_signal_exists(current_time)
+                        except Exception:
+                            _sd_ok = False
+                        if not _sd_ok:
+                            logger.info(
+                                f"{GRID_TAG} [{trade.pair}] 已不在有效白名单 "
+                                f"{self._get_effective_whitelist()} 中，跳过重启"
+                            )
+                            return None
 
                     if self._last_candle_str.get(trade.pair) == candle_str:
                         return None
@@ -5885,7 +6209,7 @@ class GridBotBase(DcaTpBotBase):
                             f"触发动态白名单扫描 | "
                             f"closed_pair={trade.pair}"
                         )
-                        self._trigger_dynamic_whitelist_scan(trade, current_time=current_time)
+                        self._on_flat_maybe_scan(trade, current_time=current_time)
                 else:
                     logger.warning(
                         f"{GRID_TAG} 碎片尾仓整笔平仓已提交，但暂未确认完全 flat | "
@@ -6033,7 +6357,7 @@ class GridBotBase(DcaTpBotBase):
                                 f"{GRID_TAG} 🏁 网格自动全平完成，触发动态白名单扫描 | "
                                 f"closed_pair={trade.pair}"
                             )
-                            self._trigger_dynamic_whitelist_scan(trade, current_time=current_time)
+                            self._on_flat_maybe_scan(trade, current_time=current_time)
                         else:
                             logger.info(f"{GRID_TAG} 动态白名单未启用，网格全平后允许同 pair 重启")
                     else:
@@ -6113,7 +6437,7 @@ class GridBotBase(DcaTpBotBase):
                             f"{GRID_TAG} 🏁 清理残余仓位完成并已 flat，触发动态白名单扫描 | "
                             f"closed_pair={trade.pair}"
                         )
-                        self._trigger_dynamic_whitelist_scan(trade, current_time=current_time)
+                        self._on_flat_maybe_scan(trade, current_time=current_time)
                 logger.info(
                     f"[STRATEGY] [REDUCE] {GRID_TAG} ▼ 清理残余实际仓位成交 | "
                     f"价格={entry_price:.4f} | 剩余数量={actual_amount:.8f}"
@@ -6180,7 +6504,7 @@ class GridBotBase(DcaTpBotBase):
                         logger.info(
                             f"{GRID_TAG} 🎯 单币止盈全平完成，触发动态白名单扫描 | closed_pair={trade.pair}"
                         )
-                        self._trigger_dynamic_whitelist_scan(trade, current_time=current_time)
+                        self._on_flat_maybe_scan(trade, current_time=current_time)
 
             # ---- E. 整体止损 ----
             elif reason.startswith("grid_stop"):
@@ -6262,7 +6586,7 @@ class GridBotBase(DcaTpBotBase):
 
                     if not combo_exit_reason:
                         if self._whitelist_refresh_on_close_enabled():
-                            self._trigger_dynamic_whitelist_scan(trade, current_time=current_time)
+                            self._on_flat_maybe_scan(trade, current_time=current_time)
                         else:
                             logger.info(f"{GRID_TAG} 动态白名单未启用，手动平仓后等待下次信号")
                 else:

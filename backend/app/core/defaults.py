@@ -131,6 +131,17 @@ GRID_DEFAULTS = {
     "min_notional_value": 10,
     "dynamic_whitelist": False,    # ★ 动态白名单开关
     "dynamic_whitelist_interval_hours": 2,  # ★ 定时刷新间隔（小时），0=仅平仓触发
+
+    # ★ 信号驱动换币：开仓信号出现即凭评分缓存准入，不再等定时刷新；
+    #   定时扫描降级为后台评分维护。默认关闭（旧行为），开启后候选池=cap×pool_mult。
+    "signal_driven_entry_enable": False,
+    "signal_candidate_pool_mult": 3,          # 候选池倍数（相对最大持仓数），1~10
+    "signal_min_score": 60.0,                 # 准入最低扫描评分（0~100）
+    "signal_score_ttl_hours": 6.0,            # 评分缓存有效期（小时），过期触发定向补扫
+    "signal_fresh_bars": 2,                   # 信号保鲜期（根 K），超期不再补开，防追价
+    "signal_max_drift_steps": 0.5,            # 补开价格漂移上限（网格步数）
+    "signal_pair_cooldown_hours": 2.0,        # 同对定向补扫冷却（小时）
+    "signal_close_pick_fresh_first": True,    # 平仓后先用新鲜信号开仓，无信号才全量扫描
     "scanner_enabled": False,
     "scanner_volume_top_n": 200,
     "scanner_mcap_top_n": 200,

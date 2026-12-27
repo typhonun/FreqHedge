@@ -22,6 +22,16 @@ export const GRID_DEFAULTS = Object.freeze({
   trailing_down: false,
   dynamic_whitelist: false,  // 动态白名单开关
   dynamic_whitelist_interval_hours: 2,  // 定时刷新间隔（小时），0=仅平仓触发
+
+  // ★ 信号驱动换币：开仓信号出现即凭评分缓存准入，不再等定时刷新
+  signal_driven_entry_enable: false,
+  signal_candidate_pool_mult: 3,
+  signal_min_score: 60,
+  signal_score_ttl_hours: 6,
+  signal_fresh_bars: 2,
+  signal_max_drift_steps: 0.5,
+  signal_pair_cooldown_hours: 2,
+  signal_close_pick_fresh_first: true,
   scanner_enabled: false,
   scanner_volume_top_n: 200,
   scanner_mcap_top_n: 200,

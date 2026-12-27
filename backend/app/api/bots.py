@@ -687,6 +687,15 @@ async def dynamic_whitelist_scan(bot_id: int, payload: DynamicWhitelistRequest):
             whitelist_cap = max(1, int(bot.get("maxOpenTrades") or 1))
         except (TypeError, ValueError):
             whitelist_cap = 1
+        # 信号驱动换币：候选池放大为 maxOpenTrades × pool_mult（黑名单外信号经定向补扫补齐）
+        try:
+            _sd_grid = grid_config if isinstance(grid_config, dict) else {}
+            if bool(_sd_grid.get("signal_driven_entry_enable")):
+                _pool_mult = int(float(_sd_grid.get("signal_candidate_pool_mult", 3) or 3))
+                _pool_mult = max(1, min(10, _pool_mult))
+                whitelist_cap = whitelist_cap * _pool_mult
+        except (TypeError, ValueError):
+            pass
         target_count = (
             whitelist_cap if is_hedge_grid
             else _scanner_target_count(bot, payload.direction.upper())

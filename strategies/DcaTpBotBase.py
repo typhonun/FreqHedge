@@ -664,8 +664,22 @@ class DcaTpBotBase(IStrategy):
         return value if value > 0 else 0.0
 
     def _historical_whitelist_cap(self) -> int:
-        """白名单容量统一为最大持仓数（对冲=交易对数，弹性仓位取基础最大持仓数）。"""
+        """白名单容量统一为最大持仓数（对冲=交易对数，弹性仓位取基础最大持仓数）。
+
+        信号驱动换币：候选池放大为 cap × pool_mult，与实盘 bots.py 同口径；
+        准入由评分门禁（_check_signal_admission）筛选，cap 只决定候选规模。"""
         config = self._historical_scanner_config()
+        base_cap = self._historical_whitelist_base_cap(config)
+        try:
+            if bool(config.get("signal_driven_entry_enable")):
+                mult = int(float(config.get("signal_candidate_pool_mult", 3) or 3))
+                mult = max(1, min(10, mult))
+                return base_cap * mult
+        except (TypeError, ValueError):
+            pass
+        return base_cap
+
+    def _historical_whitelist_base_cap(self, config) -> int:
         if bool(config.get("hedge_mode")):
             return self._hedge_max_pairs()
         elastic = config.get("elastic_slots")
