@@ -935,6 +935,7 @@ async def dynamic_whitelist_scan(bot_id: int, payload: DynamicWhitelistRequest):
                         "new_pair": new_pair,
                         "restarted": peer_restarted,
                         "synced_from": bot_id,
+                        "scores": score_map,
                         "applied_at": _time.time(),
                     },
                 )
@@ -963,6 +964,7 @@ async def dynamic_whitelist_scan(bot_id: int, payload: DynamicWhitelistRequest):
                 "new_pair": new_pair,
                 "restarted": restarted,
                 "unchanged": True,
+                "scores": score_map,
                 "applied_at": _time.time(),
             })
             ConfigManager.set_bot_kv(lock_key, {
@@ -1034,6 +1036,7 @@ async def dynamic_whitelist_scan(bot_id: int, payload: DynamicWhitelistRequest):
                         "new_pair": new_pair,
                         "restarted": peer_restarted,
                         "synced_from": bot_id,
+                        "scores": score_map,
                         "applied_at": _time.time(),
                     },
                 )
@@ -1090,6 +1093,7 @@ async def dynamic_whitelist_scan(bot_id: int, payload: DynamicWhitelistRequest):
             "whitelist": new_whitelist,
             "new_pair": new_pair,
             "restarted": restarted,
+            "scores": score_map,
             "applied_at": _time.time(),
         })
         ConfigManager.set_bot_kv(lock_key, {

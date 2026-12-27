@@ -3366,8 +3366,20 @@ class GridBotBase(DcaTpBotBase):
         return max(1, min(hard, cfg["base"] + min(zombies, cfg["max_expand"])))
 
     def _elastic_candidate_score(self, pair: str):
-        """扫描分数（仅回测累积模式有分数）；无分数返回 None（放行，由白名单/趋势闸门把关）。"""
+        """候选扫描分数；无分数返回 None（放行，由白名单/趋势闸门把关）。
+
+        回测：取历史扫描分数表 _historical_universe_scores；
+        实盘：读取最近一轮扫描写入白名单状态 KV 的 scores（与回测同口径）。
+        """
         scores = getattr(self, "_historical_universe_scores", None)
+        if not isinstance(scores, dict) and not self._is_backtesting():
+            try:
+                from core.config_manager import ConfigManager
+                state = ConfigManager.get_bot_kv(self._whitelist_state_key())
+                if isinstance(state, dict) and isinstance(state.get("scores"), dict):
+                    scores = state["scores"]
+            except Exception:
+                scores = None
         if not isinstance(scores, dict):
             return None
         v = scores.get(pair)

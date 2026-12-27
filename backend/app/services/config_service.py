@@ -99,6 +99,47 @@ class ConfigService:
         return True
 
     @staticmethod
+    def derive_pair_selection_mode(
+        strategy_type: str,
+        grid_config=None,
+        pairs=None,
+        long_config=None,
+        short_config=None,
+    ) -> str:
+        """由策略参数推导选币模式（manual / scanner / hedge）。
+
+        实盘（build_payload_from_bot）与回测（backtest_config._build_config_for_backtest）
+        共用本函数，避免回测 payload 漏传 pairSelectionMode 导致弹性仓位被误关。
+        """
+        strategy_type = strategy_type or "dca"
+        pairs = pairs or []
+        if strategy_type == "grid":
+            grid = (
+                grid_config.get("grid")
+                if isinstance(grid_config, dict) and isinstance(grid_config.get("grid"), dict)
+                else grid_config
+            )
+            if not isinstance(grid, dict):
+                return "manual"
+            if grid.get("hedge_mode"):
+                return "hedge"
+            if (
+                grid.get("smart_range_mode")
+                or grid.get("dynamic_whitelist")
+                or grid.get("scanner_accumulate")
+                or len(pairs) > 1
+            ):
+                return "scanner"
+            return "manual"
+        for cfg in (long_config, short_config):
+            if (
+                isinstance(cfg, dict)
+                and str((cfg.get("pair_switch") or {}).get("mode", "")).lower() == "scanner"
+            ):
+                return "scanner"
+        return "manual"
+
+    @staticmethod
     def build_payload_from_bot(bot: dict) -> dict:
         """由 bots 表记录重建 generate_configs 所需 payload。
 
@@ -106,29 +147,14 @@ class ConfigService:
         """
         strategy_type = bot.get("strategyType") or "dca"
         grid_config = bot.get("gridConfig") or {}
-        grid = grid_config.get("grid") if isinstance(grid_config, dict) else {}
 
-        pair_selection = "manual"
-        if strategy_type == "grid":
-            pairs = bot.get("pair") or []
-            if isinstance(grid, dict) and grid.get("hedge_mode"):
-                pair_selection = "hedge"
-            elif isinstance(grid, dict) and (
-                grid.get("smart_range_mode")
-                or grid.get("dynamic_whitelist")
-                or grid.get("scanner_accumulate")
-                or len(pairs) > 1
-            ):
-                pair_selection = "scanner"
-        else:
-            for cfg_key in ("longConfig", "shortConfig"):
-                cfg = bot.get(cfg_key) or {}
-                if (
-                    isinstance(cfg, dict)
-                    and str((cfg.get("pair_switch") or {}).get("mode", "")).lower() == "scanner"
-                ):
-                    pair_selection = "scanner"
-                    break
+        pair_selection = ConfigService.derive_pair_selection_mode(
+            strategy_type,
+            grid_config,
+            bot.get("pair") or [],
+            bot.get("longConfig"),
+            bot.get("shortConfig"),
+        )
 
         risk = {
             key: (RISK_DEFAULTS[key] if bot.get(key) is None else bot.get(key))
@@ -379,6 +405,21 @@ class ConfigService:
             cfg["leverage"] = 1
             cfg.pop("hedge_mode", None)
         max_open_trades = int(base.get("maxOpenTrades", BOT_DEFAULTS["maxOpenTrades"]))
+        pair_sel = str(base.get("pairSelectionMode", "") or "").lower()
+        if not pair_sel:
+            # 兜底：调用方未显式传 pairSelectionMode 时按策略参数推导（与实盘同口径）
+            if strategy_type == "grid":
+                pair_sel = ConfigService.derive_pair_selection_mode(
+                    strategy_type, strategy_params, base.get("pair") or []
+                )
+            else:
+                pair_sel = ConfigService.derive_pair_selection_mode(
+                    strategy_type,
+                    None,
+                    base.get("pair") or [],
+                    long_config=strategy_params,
+                    short_config=strategy_params,
+                )
         if strategy_type == "grid":
             # 趋势过滤完全耦合：生成配置时归一化，保证经 API/回测/重启生成的
             # freqtrade 配置中动量层与 EMA 结构层子开关始终与总开关同值。
@@ -387,8 +428,6 @@ class ConfigService:
                 normalize_grid_trend_filter(grid_params)
                 normalize_hedge_tp_config(grid_params)
             # 弹性仓位仅对多因子（扫描）模式开放；手动/对冲模式强制关闭（前端也会隐藏）
-            pair_sel = str(base.get("pairSelectionMode", "") or "").lower()
-            grid_params = (strategy_params or {}).get("grid") if isinstance(strategy_params, dict) else None
             elastic = grid_params.get("elastic_slots") if isinstance(grid_params, dict) else None
             if isinstance(elastic, dict) and elastic.get("enable") and pair_sel != "scanner":
                 print(f"[config] 弹性仓位仅支持多因子(scanner)模式，pairSelectionMode={pair_sel}，已强制关闭")
@@ -432,7 +471,7 @@ class ConfigService:
         pairs = [
             pair for pair in pairs if isinstance(pair, str) and pair
         ]
-        if not pairs and base.get("pairSelectionMode") == "scanner":
+        if not pairs and pair_sel == "scanner":
             # Freqtrade's StaticPairList requires at least one configured symbol.
             # The strategy-side empty whitelist state blocks this bootstrap pair
             # until the dynamic scanner publishes real candidates.

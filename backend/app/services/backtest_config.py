@@ -1279,43 +1279,9 @@ def _get_exchange_account(bot: dict) -> dict:
 
 
 def _build_config_for_backtest(bot: dict):
-    return {
-        "base": {
-            "name": bot["name"],
-            "pair": bot.get("pair") or [],
-            "capital": bot["capital"],
-            "stakeAmount": bot.get("stakeAmount", 10),
-            "leverage": bot.get("leverage", 10),
-            "maxOpenTrades": bot.get("maxOpenTrades", 3),
-            "dryRun": bot.get("dryRun", True),
-            "enableLong": bot.get("enableLong", True),
-            "enableShort": bot.get("enableShort", False),
-            "exchangeAccount": _get_exchange_account(bot),
-            "strategyType": bot.get("strategyType") or "dca",
-        },
-        "risk": {
-            "tp_enabled": bot.get("tp_enabled", False),
-            "tp_mode": bot.get("tp_mode", "amount"),
-            "tp_amount": bot.get("tp_amount", 0),
-            "tp_ratio": bot.get("tp_ratio", 0),
-            "sl_enabled": bot.get("sl_enabled", False),
-            "sl_mode": bot.get("sl_mode", "amount"),
-            "sl_amount": bot.get("sl_amount", 0),
-            "sl_ratio": bot.get("sl_ratio", 0),
-            "trail_enabled": bot.get("trail_enabled", False),
-            "trail_mode": bot.get("trail_mode", "ratio"),
-            "trail_activate_amount": bot.get("trail_activate_amount", 0),
-            "trail_activate_ratio": bot.get("trail_activate_ratio", 0),
-            "trail_drawdown_amount": bot.get("trail_drawdown_amount", 0),
-            "trail_drawdown_ratio": bot.get("trail_drawdown_ratio", 0),
-            "auto_stop_on_tp": bot.get("auto_stop_on_tp", True),
-            "auto_stop_on_sl": bot.get("auto_stop_on_sl", True),
-            "auto_stop_on_trail": bot.get("auto_stop_on_trail", True),
-        },
-        "longConfig": bot.get("longConfig"),
-        "shortConfig": bot.get("shortConfig"),
-        "gridConfig": bot.get("gridConfig"),
-    }
+    """回测与实盘共用同一 payload 构造（ConfigService.build_payload_from_bot），
+    保证选币模式、交易/保证金模式、风控与弹性仓位等生效口径完全一致。"""
+    return ConfigService.build_payload_from_bot(bot)
 
 
 def _default_timerange() -> str:

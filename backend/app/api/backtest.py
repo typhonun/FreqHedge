@@ -22,7 +22,6 @@ from typing import Optional
 from fastapi import APIRouter, HTTPException, Response
 from pydantic import BaseModel
 
-from app.core.crypto import decrypt_secret
 from app.core.strategy_registry import get_strategy, strategy_class
 from app.services import backtest_job
 from app.services.backtest_config import (
@@ -30,7 +29,6 @@ from app.services.backtest_config import (
     _backtest_universe_candidates,
     _backtest_universe_pairs,
     _bot_pairs,
-    _build_config_for_backtest,
     _combo_profit_groups,
     _download_timeframes,
     _extend_timerange_start,
@@ -38,7 +36,6 @@ from app.services.backtest_config import (
     _filter_download_pairs,
     _pair_mcap_supplies,
     _get_htf_timeframes,
-    _get_exchange_account,
     _grid_grid_config,
     _grid_range_warmup_days,
     _hedge_backtest_plan,
@@ -1092,66 +1089,9 @@ async def list_bot_jobs(bot_id: int):
     return {"jobs": active}
 
 
-def _get_exchange_account(bot: dict) -> dict:
-    acct = bot.get("exchangeAccountJson")
-    if isinstance(acct, str):
-        try:
-            acct = json.loads(acct)
-        except Exception:
-            acct = {}
-    if not isinstance(acct, dict):
-        acct = {}
-    return {
-        "exchange": acct.get("exchange") or "binance",
-        "apiKey": acct.get("apiKey") or "",
-        "apiSecret": decrypt_secret(acct.get("apiSecret") or ""),
-        "passphrase": decrypt_secret(acct.get("passphrase") or ""),
-    }
-
-
 # ══════════════════════════════════════════════════════════════
 # ★ 异步回测：start / progress / cancel
 # ══════════════════════════════════════════════════════════════
-def _build_config_for_backtest(bot: dict):
-    return {
-        "base": {
-            "name": bot["name"],
-            "pair": bot.get("pair") or [],
-            "capital": bot["capital"],
-            "stakeAmount": bot.get("stakeAmount", 10),
-            "leverage": bot.get("leverage", 10),
-            "maxOpenTrades": bot.get("maxOpenTrades", 3),
-            "dryRun": bot.get("dryRun", True),
-            "enableLong": bot.get("enableLong", True),
-            "enableShort": bot.get("enableShort", False),
-            "exchangeAccount": _get_exchange_account(bot),
-            "strategyType": bot.get("strategyType") or "dca",
-        },
-        "risk": {
-            "tp_enabled": bot.get("tp_enabled", False),
-            "tp_mode": bot.get("tp_mode", "amount"),
-            "tp_amount": bot.get("tp_amount", 0),
-            "tp_ratio": bot.get("tp_ratio", 0),
-            "sl_enabled": bot.get("sl_enabled", False),
-            "sl_mode": bot.get("sl_mode", "amount"),
-            "sl_amount": bot.get("sl_amount", 0),
-            "sl_ratio": bot.get("sl_ratio", 0),
-            "trail_enabled": bot.get("trail_enabled", False),
-            "trail_mode": bot.get("trail_mode", "ratio"),
-            "trail_activate_amount": bot.get("trail_activate_amount", 0),
-            "trail_activate_ratio": bot.get("trail_activate_ratio", 0),
-            "trail_drawdown_amount": bot.get("trail_drawdown_amount", 0),
-            "trail_drawdown_ratio": bot.get("trail_drawdown_ratio", 0),
-            "auto_stop_on_tp": bot.get("auto_stop_on_tp", True),
-            "auto_stop_on_sl": bot.get("auto_stop_on_sl", True),
-            "auto_stop_on_trail": bot.get("auto_stop_on_trail", True),
-        },
-        "longConfig": bot.get("longConfig"),
-        "shortConfig": bot.get("shortConfig"),
-        "gridConfig": bot.get("gridConfig"),
-    }
-
-
 def _make_parse_fn(started_at: float, config: dict | None = None):
     """返回一个纯函数：stdout -> dict。started_at 用于过滤旧结果文件。"""
 
