@@ -234,6 +234,66 @@ export function useBacktestJobs(deps) {
     rangePreset.value = presets.includes(days) ? String(days) : 'custom'
   }
 
+  // ── 页面常驻任务消息 ──
+  // ElMessage 只负责即时提醒；这里保存同一事件的页面内记录，
+  // 避免下载/回测结束后用户错过原因，只能翻日志猜测。
+  const JOB_MESSAGE_LIMIT = 30
+  const JOB_MESSAGE_TEXT_LIMIT = 4000
+  const jobMessages = ref([])
+  let jobMessageSeq = 0
+
+  const pushJobMessage = ({
+    kind = 'general',
+    type = 'info',
+    title = '',
+    message = '',
+    jobId = null,
+  } = {}) => {
+    const titleText = String(title || '').trim()
+    let rawMessage = ''
+    if (typeof message === 'string') {
+      rawMessage = message
+    } else if (message != null) {
+      try {
+        rawMessage = JSON.stringify(message)
+      } catch {
+        rawMessage = String(message)
+      }
+    }
+    rawMessage = rawMessage.trim()
+    if (!titleText && !rawMessage) return null
+    const messageText = rawMessage.length > JOB_MESSAGE_TEXT_LIMIT
+      ? `${rawMessage.slice(0, JOB_MESSAGE_TEXT_LIMIT)}…`
+      : rawMessage
+    const normalizedType = ['success', 'warning', 'error', 'info'].includes(type)
+      ? type
+      : 'info'
+    const normalizedKind = ['download', 'backtest'].includes(kind) ? kind : 'general'
+    const item = {
+      id: `${Date.now()}-${++jobMessageSeq}`,
+      kind: normalizedKind,
+      type: normalizedType,
+      title: titleText || (normalizedKind === 'download' ? '下载数据' : normalizedKind === 'backtest' ? '回测' : '提示'),
+      message: messageText,
+      jobId,
+      time: new Date().toLocaleTimeString('zh-CN', { hour12: false }),
+    }
+    jobMessages.value = [item, ...jobMessages.value].slice(0, JOB_MESSAGE_LIMIT)
+    return item
+  }
+
+  const removeJobMessage = (id) => {
+    jobMessages.value = jobMessages.value.filter(item => item.id !== id)
+  }
+
+  const clearJobMessages = () => {
+    jobMessages.value = []
+  }
+
+  watch(botId, (newId, oldId) => {
+    if (newId !== oldId) clearJobMessages()
+  })
+
   // ── 下载状态 ──
   const saving = ref(false)
   const saved = ref(false)
@@ -246,8 +306,9 @@ export function useBacktestJobs(deps) {
   const downloadProgressTotal = ref(0)
   // 页面内常驻提示：与 ElMessage 弹窗并存，弹窗消失后回测页仍可看到下载结果
   const downloadNotice = ref(null) // { type: 'success'|'warning'|'error'|'info', title, message }
-  const setDownloadNotice = (type, title, message) => {
+  const setDownloadNotice = (type, title, message, jobId = null) => {
     downloadNotice.value = { type, title, message }
+    pushJobMessage({ kind: 'download', type, title, message, jobId })
   }
   const clearDownloadNotice = () => {
     downloadNotice.value = null
@@ -325,6 +386,13 @@ export function useBacktestJobs(deps) {
         await fetchJobLogs(botId.value, downloadJobId.value, 'download')
       } catch (e) {
         logger.error('[download log fetch] failed', e)
+        pushJobMessage({
+          kind: 'download',
+          type: 'warning',
+          title: '下载日志加载失败',
+          message: '日志加载失败，请稍后重试',
+          jobId: downloadJobId.value,
+        })
         ElMessage.warning('日志加载失败，请稍后重试')
       }
     }
@@ -340,6 +408,13 @@ export function useBacktestJobs(deps) {
         await fetchJobLogs(botId.value, backtestJobId.value, 'backtest')
       } catch (e) {
         logger.error('[backtest log fetch] failed', e)
+        pushJobMessage({
+          kind: 'backtest',
+          type: 'warning',
+          title: '回测日志加载失败',
+          message: '日志加载失败，请稍后重试',
+          jobId: backtestJobId.value,
+        })
         ElMessage.warning('日志加载失败，请稍后重试')
       }
     }
@@ -358,6 +433,66 @@ export function useBacktestJobs(deps) {
     if (downloadPollAbort) {
       downloadPollAbort.abort()
       downloadPollAbort = null
+    }
+  }
+
+  const finishDownloadJob = (id, jobId, data, { silent = false } = {}) => {
+    clearDownloadTimers()
+    downloading.value = false
+    clearJobId('download', id)
+    const toast = (fn) => {
+      if (!silent) fn()
+    }
+
+    if (data.status === 'success') {
+      downloadPercent.value = 100
+      const r = data.result || {}
+      const elapsedText = formatElapsed(downloadElapsed.value)
+      if (r.skipped) {
+        const msg = r.message || '数据已下载'
+        setDownloadNotice('success', '数据已下载（跳过重复下载）', msg, jobId)
+        toast(() => ElMessage.success(msg))
+      } else if (typeof r.candidate_count === 'number') {
+        const coverageMessage =
+          `候选市场 ${r.candidate_count} 个，4h 数据可用 ${r.available_4h_count || 0} 个；` +
+          `历史入选并集 ${r.selected_union_count || 0} 个，资金费率缺失 ${r.missing_funding_count || 0} 个；交易周期文件 ` +
+          `${r.trading_files_completed || 0}/${r.trading_files || 0}`
+        const incomplete =
+          (r.missing_4h_count || 0) > 0 ||
+          (r.missing_funding_count || 0) > 0 ||
+          (r.trading_files_completed || 0) < (r.trading_files || 0)
+        setDownloadNotice(
+          incomplete ? 'warning' : 'success',
+          incomplete ? `数据下载完成（部分不完整，耗时 ${elapsedText}）` : `数据下载完成，耗时 ${elapsedText}`,
+          coverageMessage,
+          jobId,
+        )
+        toast(() => ElMessage[incomplete ? 'warning' : 'success']({
+          message: coverageMessage,
+          duration: 8000,
+          showClose: true,
+        }))
+      } else {
+        if (r.message && r.message.includes('实际可用数据区间')) {
+          setDownloadNotice('warning', `数据下载完成，耗时 ${elapsedText}`, r.message, jobId)
+          toast(() => ElMessage.warning({
+            message: r.message,
+            duration: 8000,
+            showClose: true,
+          }))
+        } else {
+          const msg = r.message || `数据下载完成，耗时 ${elapsedText}`
+          setDownloadNotice('success', msg, '', jobId)
+          toast(() => ElMessage.success(msg))
+        }
+      }
+    } else if (data.status === 'failed') {
+      const msg = data.error || '下载失败，请展开日志查看详细原因'
+      setDownloadNotice('error', '数据下载失败', msg, jobId)
+      toast(() => ElMessage.error(msg))
+    } else if (data.status === 'cancelled') {
+      setDownloadNotice('info', '下载已取消', '', jobId)
+      toast(() => ElMessage.info('下载已取消'))
     }
   }
 
@@ -398,59 +533,7 @@ export function useBacktestJobs(deps) {
         }
 
         if (downloadFinished) {
-          clearDownloadTimers()
-          downloading.value = false
-          clearJobId('download', id)
-
-          if (data.status === 'success') {
-            downloadPercent.value = 100
-            const r = data.result || {}
-            const elapsedText = formatElapsed(downloadElapsed.value)
-            if (r.skipped) {
-              const msg = r.message || '数据已下载'
-              setDownloadNotice('success', '数据已下载（跳过重复下载）', msg)
-              ElMessage.success(msg)
-            } else if (typeof r.candidate_count === 'number') {
-              const coverageMessage =
-                `候选市场 ${r.candidate_count} 个，4h 数据可用 ${r.available_4h_count || 0} 个；` +
-                `历史入选并集 ${r.selected_union_count || 0} 个，资金费率缺失 ${r.missing_funding_count || 0} 个；交易周期文件 ` +
-                `${r.trading_files_completed || 0}/${r.trading_files || 0}`
-              const incomplete =
-                (r.missing_4h_count || 0) > 0 ||
-                (r.missing_funding_count || 0) > 0 ||
-                (r.trading_files_completed || 0) < (r.trading_files || 0)
-              setDownloadNotice(
-                incomplete ? 'warning' : 'success',
-                incomplete ? `数据下载完成（部分不完整，耗时 ${elapsedText}）` : `数据下载完成，耗时 ${elapsedText}`,
-                coverageMessage,
-              )
-              ElMessage[incomplete ? 'warning' : 'success']({
-                message: coverageMessage,
-                duration: 8000,
-                showClose: true,
-              })
-            } else {
-              if (r.message && r.message.includes('实际可用数据区间')) {
-                setDownloadNotice('warning', `数据下载完成，耗时 ${elapsedText}`, r.message)
-                ElMessage.warning({
-                  message: r.message,
-                  duration: 8000,
-                  showClose: true,
-                })
-              } else {
-                const msg = r.message || `数据下载完成，耗时 ${elapsedText}`
-                setDownloadNotice('success', msg, '')
-                ElMessage.success(msg)
-              }
-            }
-          } else if (data.status === 'failed') {
-            const msg = data.error || '下载失败，请展开日志查看详细原因'
-            setDownloadNotice('error', '数据下载失败', msg)
-            ElMessage.error(msg)
-          } else if (data.status === 'cancelled') {
-            setDownloadNotice('info', '下载已取消', '')
-            ElMessage.info('下载已取消')
-          }
+          finishDownloadJob(id, jobId, data)
           return
         }
       } catch (e) {
@@ -462,7 +545,7 @@ export function useBacktestJobs(deps) {
           downloading.value = false
           clearJobId('download', id)
           downloadJobId.value = null
-          setDownloadNotice('warning', '下载任务已丢失', '下载任务不存在或已丢失（后端可能已重启），请重新发起下载')
+          setDownloadNotice('warning', '下载任务已丢失', '下载任务不存在或已丢失（后端可能已重启），请重新发起下载', jobId)
           ElMessage.warning('下载任务不存在或已丢失（后端可能已重启），请重新发起下载')
           return
         }
@@ -509,6 +592,30 @@ export function useBacktestJobs(deps) {
     }
   }
 
+  const restoreFinishedDownload = async (id, jobId) => {
+    try {
+      const res = await getDownloadProgress(id, jobId)
+      const data = res?.data || res
+      if (!['success', 'failed', 'cancelled'].includes(data?.status)) return
+      downloadJobId.value = jobId
+      downloadStage.value = data.stage || ''
+      if (typeof data.percent === 'number') downloadPercent.value = data.percent
+      if (typeof data.elapsed === 'number') downloadElapsed.value = data.elapsed
+      downloadProgressCurrent.value = data.progress_current || 0
+      downloadProgressTotal.value = data.progress_total || 0
+      finishDownloadJob(id, jobId, data, { silent: true })
+    } catch (e) {
+      logger.warn('[restore download result] failed', e)
+      pushJobMessage({
+        kind: 'download',
+        type: 'warning',
+        title: '恢复下载结果失败',
+        message: e?.response?.data?.detail || e?.message || '无法获取最近下载任务状态',
+        jobId,
+      })
+    }
+  }
+
   const restoreActiveJobs = async () => {
     const id = botId.value
     if (!id) return
@@ -523,7 +630,7 @@ export function useBacktestJobs(deps) {
       const latestFinished = { download: null, backtest: null }
 
       for (const job of jobs) {
-        if (job.status !== 'running' && job.status !== 'pending') {
+        if (!['running', 'pending', 'queued'].includes(job.status)) {
           const kind = job.kind === 'download' ? 'download' : 'backtest'
           if (!latestFinished[kind]) latestFinished[kind] = job.job_id
           continue
@@ -558,8 +665,7 @@ export function useBacktestJobs(deps) {
 
       if (!foundDownload) {
         if (latestFinished.download && !downloading.value) {
-          downloadJobId.value = latestFinished.download
-          saveJobId('download', id, latestFinished.download)
+          await restoreFinishedDownload(id, latestFinished.download)
         } else {
           clearJobId('download', id)
           if (!downloading.value) downloadJobId.value = null
@@ -567,8 +673,7 @@ export function useBacktestJobs(deps) {
       }
       if (!foundBacktest) {
         if (latestFinished.backtest && !backtesting.value) {
-          backtestJobId.value = latestFinished.backtest
-          saveJobId('backtest', id, latestFinished.backtest)
+          await restoreFinishedBacktest(id, latestFinished.backtest)
         } else {
           clearJobId('backtest', id)
           if (!backtesting.value) backtestJobId.value = null
@@ -732,6 +837,123 @@ export function useBacktestJobs(deps) {
 
   let onBacktestResync = null
 
+  const finishBacktestJob = async (id, jobId, data, { silent = false } = {}) => {
+    clearBacktestTimers()
+    backtesting.value = false
+    clearJobId('backtest', id)
+    const toast = (fn) => {
+      if (!silent) fn()
+    }
+
+    if (configDirtyDuringBacktest.value) {
+      configDirtyDuringBacktest.value = false
+      try {
+        if (onBacktestResync) await onBacktestResync()
+        logger.log('[backtest] 回测结束，已补同步 config')
+      } catch (e) {
+        logger.warn('[backtest] 回测结束补同步失败', e)
+      }
+    }
+
+    if (data.status === 'success') {
+      const normalized = normalizeBacktestResult(data.result)
+      if (!normalized) {
+        backtestResult.value = null
+        backtestErrorStage.value = data.stage || '解析结果失败'
+        backtestError.value = (
+          '回测已结束，但后端没有返回有效的回测结果（summary/trades 缺失）。'
+          + '请展开回测日志确认 freqtrade 是否正常产出报告。'
+        )
+        pushJobMessage({
+          kind: 'backtest',
+          type: 'error',
+          title: '回测结果异常',
+          message: backtestError.value,
+          jobId,
+        })
+        toast(() => ElMessage.error('回测已完成，但结果为空或格式异常'))
+        return
+      }
+      backtestError.value = ''
+      backtestErrorStage.value = ''
+      backtestResult.value = normalized
+      const summary = normalized.summary || {}
+      const parts = [`耗时 ${formatElapsed(data.elapsed)}`]
+      if (typeof summary.total_trades === 'number') parts.push(`${summary.total_trades} 笔交易`)
+      if (typeof summary.absolute_profit === 'number') {
+        parts.push(`收益 ${summary.absolute_profit.toFixed(2)} USDT`)
+      }
+      pushJobMessage({
+        kind: 'backtest',
+        type: 'success',
+        title: '回测完成',
+        message: parts.join('；'),
+        jobId,
+      })
+      toast(() => ElMessage.success(`回测完成，耗时 ${formatElapsed(data.elapsed)}`))
+    } else if (data.status === 'cancelled') {
+      backtestResult.value = null
+      backtestError.value = ''
+      backtestErrorStage.value = ''
+      backtestStage.value = '已取消'
+      pushJobMessage({
+        kind: 'backtest',
+        type: 'info',
+        title: '回测已取消',
+        message: '回测任务已取消，未产出新结果',
+        jobId,
+      })
+      toast(() => ElMessage.info('回测已取消'))
+    } else {
+      backtestResult.value = null
+      const err = data.error || '回测失败，freqtrade 未返回详细错误'
+      backtestErrorStage.value = data.stage || '回测失败'
+      backtestError.value = err
+      pushJobMessage({
+        kind: 'backtest',
+        type: 'error',
+        title: `回测失败${backtestErrorStage.value ? `（${backtestErrorStage.value}）` : ''}`,
+        message: err,
+        jobId,
+      })
+      if (
+        err.includes('No data') ||
+        err.includes('no data') ||
+        err.includes('missing') ||
+        err.includes('not found')
+      ) {
+        toast(() => ElMessage.warning({
+          message: '该时间区间数据缺失，请先点「下载数据」',
+          duration: 5000,
+        }))
+      } else {
+        toast(() => ElMessage.error(err))
+      }
+    }
+  }
+
+  const restoreFinishedBacktest = async (id, jobId) => {
+    try {
+      const res = await getBacktestProgress(id, jobId)
+      const data = res?.data || res
+      if (!['success', 'failed', 'cancelled'].includes(data?.status)) return
+      backtestJobId.value = jobId
+      backtestStage.value = data.stage || ''
+      if (typeof data.percent === 'number') backtestPercent.value = data.percent
+      if (typeof data.elapsed === 'number') backtestElapsed.value = data.elapsed
+      await finishBacktestJob(id, jobId, data, { silent: true })
+    } catch (e) {
+      logger.warn('[restore backtest result] failed', e)
+      pushJobMessage({
+        kind: 'backtest',
+        type: 'warning',
+        title: '恢复回测结果失败',
+        message: e?.response?.data?.detail || e?.message || '无法获取最近回测任务状态',
+        jobId,
+      })
+    }
+  }
+
   const startPolling = (id, jobId) => {
     clearBacktestTimers()
     const token = backtestPollToken
@@ -771,57 +993,7 @@ export function useBacktestJobs(deps) {
         }
 
         if (backtestFinished) {
-          clearBacktestTimers()
-          backtesting.value = false
-          clearJobId('backtest', id)
-
-          if (configDirtyDuringBacktest.value) {
-            configDirtyDuringBacktest.value = false
-            try {
-              if (onBacktestResync) await onBacktestResync()
-              logger.log('[backtest] 回测结束，已补同步 config')
-            } catch (e) {
-              logger.warn('[backtest] 回测结束补同步失败', e)
-            }
-          }
-
-          if (data.status === 'success') {
-            const normalized = normalizeBacktestResult(data.result)
-            if (!normalized) {
-              backtestErrorStage.value = data.stage || '解析结果失败'
-              backtestError.value = (
-                '回测已结束，但后端没有返回有效的回测结果（summary/trades 缺失）。'
-                + '请展开回测日志确认 freqtrade 是否正常产出报告。'
-              )
-              ElMessage.error('回测已完成，但结果为空或格式异常')
-              return
-            }
-            backtestError.value = ''
-            backtestErrorStage.value = ''
-            backtestResult.value = normalized
-            ElMessage.success(`回测完成，耗时 ${formatElapsed(data.elapsed)}`)
-          } else if (data.status === 'cancelled') {
-            backtestError.value = ''
-            backtestErrorStage.value = ''
-            ElMessage.info('回测已取消')
-          } else {
-            const err = data.error || '回测失败，freqtrade 未返回详细错误'
-            backtestErrorStage.value = data.stage || '回测失败'
-            backtestError.value = err
-            if (
-              err.includes('No data') ||
-              err.includes('no data') ||
-              err.includes('missing') ||
-              err.includes('not found')
-            ) {
-              ElMessage.warning({
-                message: '该时间区间数据缺失，请先点「下载数据」',
-                duration: 5000,
-              })
-            } else {
-              ElMessage.error(err)
-            }
-          }
+          await finishBacktestJob(id, jobId, data)
           return
         }
       } catch (e) {
@@ -838,6 +1010,12 @@ export function useBacktestJobs(deps) {
           backtestError.value = (
             '回测任务不存在或已丢失（后端可能已重启）。请重新发起回测。'
           )
+          pushJobMessage({
+            kind: 'backtest',
+            type: 'error',
+            title: '回测任务丢失',
+            message: backtestError.value,
+          })
           return
         }
 
@@ -849,6 +1027,12 @@ export function useBacktestJobs(deps) {
             `连续 ${pollFailures} 次无法获取回测进度：`
             + `${e?.message || e}。请检查后端服务与网络后重试。`
           )
+          pushJobMessage({
+            kind: 'backtest',
+            type: 'error',
+            title: '回测进度查询失败',
+            message: backtestError.value,
+          })
           ElMessage.error('无法获取回测进度，请查看页面提示')
           return
         }
@@ -916,11 +1100,18 @@ export function useBacktestJobs(deps) {
     const note = hedgeComboSimulated
       ? '对冲模式下会由 HedgeGridBacktest 按策略内仿真回放单币/组合两级止盈；换币是否执行取决于两腿的「单币止盈换币 / 对冲组合止盈换币」开关。'
       : ''
+    const message = `回测暂不支持 ${unsupported.join('、')}，本次结果仅包含策略自身的网格止盈/止损逻辑。` +
+      `${note}点击「继续回测」仍会正常执行回测。`
+    pushJobMessage({
+      kind: 'backtest',
+      type: 'warning',
+      title: '回测提示',
+      message,
+    })
 
     try {
       await ElMessageBox.alert(
-        `回测暂不支持 ${unsupported.join('、')}，本次结果仅包含策略自身的网格止盈/止损逻辑。` +
-        `${note}点击「继续回测」仍会正常执行回测。`,
+        message,
         '回测提示',
         {
           type: 'warning',
@@ -937,18 +1128,42 @@ export function useBacktestJobs(deps) {
     if (backtesting.value) return
 
     if (getBotBaseInfo()?.tradingMode === 'spot') {
+      pushJobMessage({
+        kind: 'backtest',
+        type: 'warning',
+        title: '无法启动回测',
+        message: '暂不支持 spot 回测，请切换为合约模式后再试',
+      })
       ElMessage.warning('暂不支持 spot 回测，请切换为合约模式后再试')
       return
     }
     if (!getBotBaseInfo()?.pair?.length && !['scanner', 'hedge'].includes(getPairSelectMode())) {
+      pushJobMessage({
+        kind: 'backtest',
+        type: 'warning',
+        title: '无法启动回测',
+        message: '请先选择交易对',
+      })
       ElMessage.warning('请先选择交易对')
       return
     }
     if (!getTimeframe()) {
+      pushJobMessage({
+        kind: 'backtest',
+        type: 'warning',
+        title: '无法启动回测',
+        message: '请先选择 K 线周期',
+      })
       ElMessage.warning('请先选择 K 线周期')
       return
     }
     if (!botId.value) {
+      pushJobMessage({
+        kind: 'backtest',
+        type: 'warning',
+        title: '无法启动回测',
+        message: '请先保存机器人',
+      })
       ElMessage.warning('请先保存机器人')
       return
     }
@@ -959,6 +1174,12 @@ export function useBacktestJobs(deps) {
 
     const synced = getSyncConfig ? await getSyncConfig({ silent: false }) : true
     if (!synced) {
+      pushJobMessage({
+        kind: 'backtest',
+        type: 'warning',
+        title: '无法启动回测',
+        message: '配置尚未同步成功，请检查资金与参数后再试',
+      })
       ElMessage.warning('配置尚未同步成功，请检查资金与参数后再试')
       return
     }
@@ -1009,6 +1230,15 @@ export function useBacktestJobs(deps) {
       backtestJobId.value = data.job_id
       saveJobId('backtest', botId.value, data.job_id)
       backtestExcludedPairs.value = data.excluded_pairs || []
+      if (backtestExcludedPairs.value.length) {
+        pushJobMessage({
+          kind: 'backtest',
+          type: 'warning',
+          title: `回测预检过滤 ${backtestExcludedPairs.value.length} 个交易对`,
+          message: backtestExcludedSummary.value,
+          jobId: data.job_id,
+        })
+      }
       if (data.hedge) {
         const hedge = data.hedge
         const tempLabel = hedge.temporary ? '（草稿临时配置，不创建机器人）' : ''
@@ -1019,6 +1249,13 @@ export function useBacktestJobs(deps) {
         } else if (hedge.combo_close_enabled) {
           message = `对冲回测已启动：共享钱包多对双腿${pairsLabel} + 两级止盈平仓（不换币）${tempLabel}`
         }
+        pushJobMessage({
+          kind: 'backtest',
+          type: 'info',
+          title: '对冲回测已启动',
+          message,
+          jobId: data.job_id,
+        })
         ElMessage.info({ message, duration: 6000 })
       }
       startPolling(botId.value, data.job_id)
@@ -1029,6 +1266,12 @@ export function useBacktestJobs(deps) {
       const detail = e?.response?.data?.detail || e?.message || '回测启动失败'
       backtestErrorStage.value = '启动回测失败'
       backtestError.value = typeof detail === 'string' ? detail : JSON.stringify(detail)
+      pushJobMessage({
+        kind: 'backtest',
+        type: 'error',
+        title: '启动回测失败',
+        message: backtestError.value,
+      })
       ElMessage.error(backtestError.value)
     }
   }
@@ -1039,6 +1282,13 @@ export function useBacktestJobs(deps) {
     const jobId = backtestJobId.value
     try {
       await cancelBacktest(id, jobId)
+      pushJobMessage({
+        kind: 'backtest',
+        type: 'info',
+        title: '回测已取消',
+        message: '已请求取消回测',
+        jobId,
+      })
       ElMessage.info('已请求取消回测')
     } catch (e) {
       logger.error(e)
@@ -1046,6 +1296,13 @@ export function useBacktestJobs(deps) {
       backtesting.value = false
       clearJobId('backtest', id)
       backtestJobId.value = null
+      pushJobMessage({
+        kind: 'backtest',
+        type: 'warning',
+        title: '取消回测失败',
+        message: '任务已丢失（后端可能已重启），已在本地清理状态',
+        jobId,
+      })
       ElMessage.warning('任务已丢失（后端可能已重启），已在本地清理状态')
       return
     }
@@ -1099,6 +1356,13 @@ export function useBacktestJobs(deps) {
       } else if (data?.detail) {
         message = data.detail
       }
+      pushJobMessage({
+        kind: 'backtest',
+        type: 'error',
+        title: '回测报告下载失败',
+        message,
+        jobId: backtestJobId.value,
+      })
       ElMessage.error(message)
     } finally {
       downloadingReport.value = false
@@ -1147,6 +1411,13 @@ export function useBacktestJobs(deps) {
       } else if (data?.detail) {
         message = data.detail
       }
+      pushJobMessage({
+        kind: 'backtest',
+        type: 'error',
+        title: '回测日志下载失败',
+        message,
+        jobId: backtestJobId.value,
+      })
       ElMessage.error(message)
     } finally {
       downloadingLogs.value = false
@@ -1157,14 +1428,32 @@ export function useBacktestJobs(deps) {
     if (downloading.value) return
 
     if (getBotBaseInfo()?.tradingMode === 'spot') {
+      pushJobMessage({
+        kind: 'download',
+        type: 'warning',
+        title: '无法下载数据',
+        message: '暂不支持 spot 回测，请切换为合约模式后再试',
+      })
       ElMessage.warning('暂不支持 spot 回测，请切换为合约模式后再试')
       return
     }
     if (!getBotBaseInfo()?.pair?.length && !['scanner', 'hedge'].includes(getPairSelectMode())) {
+      pushJobMessage({
+        kind: 'download',
+        type: 'warning',
+        title: '无法下载数据',
+        message: '请先选择交易对',
+      })
       ElMessage.warning('请先选择交易对')
       return
     }
     if (!getTimeframe()) {
+      pushJobMessage({
+        kind: 'download',
+        type: 'warning',
+        title: '无法下载数据',
+        message: '请先选择 K 线周期',
+      })
       ElMessage.warning('请先选择 K 线周期')
       return
     }
@@ -1172,12 +1461,24 @@ export function useBacktestJobs(deps) {
       backtestRange.value = defaultRange(prefDays.value)
     }
     if (!botId.value) {
+      pushJobMessage({
+        kind: 'download',
+        type: 'warning',
+        title: '无法下载数据',
+        message: '请先保存机器人',
+      })
       ElMessage.warning('请先保存机器人')
       return
     }
 
     const synced = getSyncConfig ? await getSyncConfig({ silent: false }) : true
     if (!synced) {
+      pushJobMessage({
+        kind: 'download',
+        type: 'warning',
+        title: '无法下载数据',
+        message: '配置尚未同步成功，请检查资金与参数后再试',
+      })
       ElMessage.warning('配置尚未同步成功，请检查资金与参数后再试')
       return
     }
@@ -1216,11 +1517,19 @@ export function useBacktestJobs(deps) {
       })
       const data = res?.data || res
       downloadExcludedPairs.value = data.excluded_pairs || []
+      if (downloadExcludedPairs.value.length) {
+        pushJobMessage({
+          kind: 'download',
+          type: 'warning',
+          title: `下载预检过滤 ${downloadExcludedPairs.value.length} 个交易对`,
+          message: downloadExcludedSummary.value,
+        })
+      }
 
       if (data.skipped) {
         downloading.value = false
         downloadPercent.value = 100
-        setDownloadNotice('success', '数据已下载（跳过重复下载）', data.message || '')
+        setDownloadNotice('success', '数据已下载（跳过重复下载）', data.message || '', data.job_id)
         ElMessage.success('数据已下载')
         return
       }
@@ -1232,7 +1541,8 @@ export function useBacktestJobs(deps) {
       downloading.value = false
       clearDownloadTimers()
       logger.error(e)
-      const msg = e?.response?.data?.detail || '下载启动失败'
+      const detail = e?.response?.data?.detail || '下载启动失败'
+      const msg = typeof detail === 'string' ? detail : JSON.stringify(detail)
       setDownloadNotice('error', '下载启动失败', msg)
       ElMessage.error(msg)
     }
@@ -1244,6 +1554,7 @@ export function useBacktestJobs(deps) {
     const jobId = downloadJobId.value
     try {
       await cancelDownload(id, jobId)
+      setDownloadNotice('info', '下载已取消', '已请求取消下载', jobId)
       ElMessage.info('已请求取消下载')
     } catch (e) {
       logger.error(e)
@@ -1251,6 +1562,7 @@ export function useBacktestJobs(deps) {
       downloading.value = false
       clearJobId('download', id)
       downloadJobId.value = null
+      setDownloadNotice('warning', '取消下载失败', '任务已丢失（后端可能已重启），已在本地清理状态', jobId)
       ElMessage.warning('任务已丢失（后端可能已重启），已在本地清理状态')
       return
     }
@@ -1300,6 +1612,9 @@ export function useBacktestJobs(deps) {
     downloadLogPanel,
     downloadNotice,
     clearDownloadNotice,
+    jobMessages,
+    removeJobMessage,
+    clearJobMessages,
     downloadExcludedPairs,
     downloadExcludedSummary,
     // 回测

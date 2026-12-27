@@ -591,7 +591,7 @@ async def download_data_start(bot_id: int, req: DownloadDataRequest):
     # 防止同一 bot 并发多个下载任务
     existing_downloads = [
         j for j in list_jobs(bot_id=bot_id)
-        if j["kind"] == "download" and j["status"] in ("pending", "running")
+        if j["kind"] == "download" and j["status"] in ("pending", "queued", "running")
     ]
     if existing_downloads:
         raise HTTPException(
@@ -1081,7 +1081,7 @@ async def list_bot_jobs(bot_id: int):
     now = time.time()
     active = [
         j for j in jobs
-        if j["status"] in ("pending", "running")
+        if j["status"] in ("pending", "queued", "running")
         or (j.get("finished_at") and now - j["finished_at"] < 1800)
     ]
     # 按开始时间倒序，最新的在前
@@ -2183,7 +2183,7 @@ async def start_backtest(bot_id: int, req: BacktestRequest):
     # 防止同一 bot 并发多个回测任务
     existing_backtests = [
         j for j in list_jobs(bot_id=bot_id)
-        if j["kind"] == "backtest" and j["status"] in ("pending", "running")
+        if j["kind"] == "backtest" and j["status"] in ("pending", "queued", "running")
     ]
     if existing_backtests:
         raise HTTPException(

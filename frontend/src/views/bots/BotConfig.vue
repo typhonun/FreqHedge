@@ -1033,7 +1033,7 @@ const backtestJobs = useBacktestJobs({
 const {
   downloading, downloadJobId, downloadStage, downloadPercent, downloadElapsed,
   downloadProgressCurrent, downloadProgressTotal, downloadLogsVisible,
-  downloadLogText, downloadLogPanel, downloadExcludedPairs, downloadExcludedSummary,
+  downloadLogText, downloadLogPanel, downloadNotice, downloadExcludedPairs, downloadExcludedSummary,
   backtesting, backtestResult, backtestJobId, backtestStage, backtestPercent,
   backtestElapsed, backtestError, backtestErrorStage, downloadingReport,
   downloadingLogs, isAnyRunning, backtestExcludedPairs, backtestExcludedSummary,
@@ -1175,6 +1175,8 @@ watch(botId, (newId, oldId) => {
   backtestLogsVisible.value = false
   backtestError.value = ''
   backtestErrorStage.value = ''
+  downloadNotice.value = null
+  backtestResult.value = null
   if (newId) restoreActiveJobs()
 })
 

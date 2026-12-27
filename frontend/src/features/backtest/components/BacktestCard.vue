@@ -56,16 +56,33 @@
       </div>
     </template>
 
-    <el-alert
-      v-if="downloadNotice && !isAnyRunning"
-      class="bt-download-alert"
-      :type="downloadNotice.type"
-      :closable="true"
-      show-icon
-      :title="downloadNotice.title"
-      :description="downloadNotice.message || undefined"
-      @close="clearDownloadNotice"
-    />
+    <div v-if="jobMessages.length" class="bt-messages">
+      <div class="bt-messages__head">
+        <span class="bt-messages__title">任务消息（{{ jobMessages.length }}）</span>
+        <el-button size="small" text @click="clearJobMessages">清空</el-button>
+      </div>
+      <div class="bt-messages__list">
+        <el-alert
+          v-for="item in jobMessages"
+          :key="item.id"
+          class="bt-message-alert"
+          :class="`is-${item.type}`"
+          :type="item.type"
+          :closable="true"
+          show-icon
+          @close="removeJobMessage(item.id)"
+        >
+          <template #title>
+            <span class="bt-message__title">{{ item.title }}</span>
+            <span class="bt-message__kind">
+              {{ item.kind === 'download' ? '下载' : item.kind === 'backtest' ? '回测' : '提示' }}
+            </span>
+            <span class="bt-message__time">{{ item.time }}</span>
+          </template>
+          <div v-if="item.message" class="bt-message__text">{{ item.message }}</div>
+        </el-alert>
+      </div>
+    </div>
 
     <el-alert
       v-if="downloadExcludedPairs.length && !isAnyRunning"
@@ -219,7 +236,7 @@
     <el-empty
       v-else-if="!backtestResult && !backtestError"
       :image-size="72"
-      :description="downloadNotice ? '数据已更新，点击下方「回测」用新数据重新回测' : '选择时间区间后，点击下方「回测」按钮查看结果'"
+      :description="downloadNotice && ['success', 'warning'].includes(downloadNotice.type) ? '数据已更新，点击下方「回测」用新数据重新回测' : '选择时间区间后，点击下方「回测」按钮查看结果'"
     />
 
     <div v-else-if="backtestResult" class="backtest-result">
@@ -709,7 +726,9 @@ const backtestExcludedSummary = computed(() => props.jobs.backtestExcludedSummar
 const downloadExcludedPairs = bridge('downloadExcludedPairs')
 const downloadExcludedSummary = computed(() => props.jobs.downloadExcludedSummary)
 const downloadNotice = bridge('downloadNotice')
-const clearDownloadNotice = () => props.jobs.clearDownloadNotice()
+const jobMessages = bridge('jobMessages')
+const removeJobMessage = (id) => props.jobs.removeJobMessage(id)
+const clearJobMessages = () => props.jobs.clearJobMessages()
 const downloading = bridge('downloading')
 const downloadJobId = bridge('downloadJobId')
 const downloadStage = bridge('downloadStage')
@@ -3051,7 +3070,56 @@ const equityMaxLabel = computed(() => (_equityMeta.value ? _fmtMoney(_equityMeta
   overflow-wrap: anywhere;
 }
 
-.bt-download-alert,
+.bt-messages {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  margin-bottom: 8px;
+}
+.bt-messages__head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+}
+.bt-messages__title {
+  font-size: 13px;
+  font-weight: 600;
+  color: var(--el-text-color-primary);
+}
+.bt-messages__list {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  max-height: 280px;
+  overflow: auto;
+}
+.bt-message-alert {
+  margin-bottom: 0;
+}
+.bt-message__title {
+  font-weight: 600;
+  margin-right: 8px;
+}
+.bt-message__kind {
+  font-size: 12px;
+  color: var(--el-text-color-secondary);
+  border: 1px solid var(--el-border-color);
+  border-radius: 4px;
+  padding: 1px 5px;
+  margin-right: 8px;
+}
+.bt-message__time {
+  font-size: 12px;
+  color: var(--el-text-color-placeholder);
+  font-variant-numeric: tabular-nums;
+}
+.bt-message__text {
+  font-size: 13px;
+  line-height: 1.5;
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
+}
 .bt-failure-alert {
   margin-bottom: 4px;
 }
