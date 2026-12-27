@@ -3569,7 +3569,12 @@ class GridBotBase(DcaTpBotBase):
         return float("inf")
 
     def _record_entry_signal(self, pair, current_time, rate, entry_tag=""):
-        """记录最近一次入场信号（供保鲜判定与平仓后优先选信号用）。"""
+        """记录最近一次入场信号（供保鲜判定与平仓后优先选信号用）。
+
+        回测不记录：回测中 populate_entry_trend 一次性跑完整区间、confirm 逐根 K 调用，
+        记录时间戳与价格无法代表“当前 K 的信号”；回测保鲜门已跳过，无需此记录。"""
+        if self._is_backtesting():
+            return
         try:
             ts = pd.Timestamp(current_time).timestamp()
         except Exception:
@@ -3658,7 +3663,10 @@ class GridBotBase(DcaTpBotBase):
             if worst is not None and float(score) < worst + gain:
                 return False, "swap_gain_low"
         rec = self._signal_records.get(str(pair)) if hasattr(self, "_signal_records") else None
-        if rec:
+        # 回测跳过保鲜门：freqtrade 回测中 populate_entry_trend 只对完整区间调用一次，
+        # 无法按当前 K 刷新信号记录；且多因子强制 immediate 每根 K 都有信号，
+        # 保鲜（时效/漂移）在回测无意义，仅在实盘用于防止延迟追价。
+        if rec and not self._is_backtesting():
             try:
                 now_ts = pd.Timestamp(current_time).timestamp()
             except Exception:
@@ -4712,8 +4720,11 @@ class GridBotBase(DcaTpBotBase):
         return dataframe
 
     def _record_last_row_signal(self, dataframe, pair, tag):
-        """信号驱动：记录最后一根 K 的入场信号（保鲜判定/平仓优先选信号）。"""
-        if not pair or not self._signal_driven_enabled():
+        """信号驱动：记录最后一根 K 的入场信号（保鲜判定/平仓优先选信号）。
+
+        仅实盘有效：回测中 freqtrade 对完整区间一次性调用 populate_entry_trend，
+        dataframe.iloc[-1] 是回测区间最后一根 K（未来数据），会污染信号记录。"""
+        if not pair or self._is_backtesting() or not self._signal_driven_enabled():
             return
         try:
             if dataframe is None or len(dataframe) == 0:
