@@ -220,6 +220,39 @@ def test_evolve_whitelist_optimal_threshold_and_slow_accumulation():
     assert wl == ["A", "B"] and added == []
 
 
+def test_evolve_whitelist_closed_pair_can_reenter_when_score_still_high():
+    pytest.importorskip("ccxt")
+    from app.services.grid_scanner import evolve_whitelist
+    from strategies.HistoricalScanner import evolve_whitelist as hist_evolve
+
+    for fn in (evolve_whitelist, hist_evolve):
+        # 平仓移出成员后，若评分仍高，允许下次扫描快速重新入选
+        scores = {"A": 80.0, "B": 60.0}
+        wl, added = fn(
+            [], scores, set(), cap=5, mode="accumulate",
+            optimal_min_score=55.0, closed_pairs=set(),
+        )
+        assert wl == ["A"] and added == ["A"]
+        # 下一轮（closed_pairs 已清空）A 仍为最高分 → 可再次入选
+        wl2, added2 = fn(
+            ["A"], scores, set(), cap=1, mode="accumulate",
+            optimal_min_score=55.0, closed_pairs=set(),
+        )
+        assert wl2 == ["A"] and added2 == []
+        # 平仓当轮：A 被移出后若仍达标且为最高分，也允许立即重新入选
+        wl3, added3 = fn(
+            ["A"], scores, set(), cap=5, mode="accumulate",
+            optimal_min_score=55.0, closed_pairs={"A"},
+        )
+        assert wl3 == ["A"] and added3 == ["A"]
+        # 平仓当轮评分低于门槛 → 不允许重新入选
+        wl4, added4 = fn(
+            ["A"], {"A": 50.0, "B": 60.0}, set(), cap=5, mode="accumulate",
+            optimal_min_score=55.0, closed_pairs={"A"},
+        )
+        assert wl4 == ["B"] and added4 == ["B"]
+
+
 def test_evolve_whitelist_closed_pair_removed_and_live_backtest_parity():
     pytest.importorskip("ccxt")
     from app.services.grid_scanner import evolve_whitelist

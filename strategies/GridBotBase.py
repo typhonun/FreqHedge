@@ -525,6 +525,8 @@ def pure_signal_driven_cfg(grid):
         "pool_mult": max(1, min(10, _i("signal_candidate_pool_mult", 3))),
         "min_score": max(0.0, min(100.0, _f("signal_min_score", 60.0))),
         "score_ttl_hours": max(0.1, min(72.0, _f("signal_score_ttl_hours", 6.0))),
+        "score_grace_hours": max(0.0, min(72.0, _f("signal_score_grace_hours", 18.0))),
+        "stale_score_penalty": max(0.0, min(100.0, _f("signal_stale_score_penalty", 10.0))),
         "fresh_bars": max(0, min(10, _i("signal_fresh_bars", 2))),
         "max_drift_steps": max(0.0, min(5.0, _f("signal_max_drift_steps", 0.5))),
         "pair_cooldown_hours": max(0.0, min(72.0, _f("signal_pair_cooldown_hours", 2.0))),
@@ -534,8 +536,13 @@ def pure_signal_driven_cfg(grid):
 
 def pure_signal_admission(score, score_age_hours, cfg):
     """评分准入判定（纯函数）→ (ok, reason)。
-    score=None（最新快照无该对评分/被硬过滤淘汰）→ 拒绝并触发补扫；
-    评分过期 → ("score_stale",)；分数不足 → ("score_low",)。"""
+
+    - score=None（最新快照无该对评分/被硬过滤淘汰）→ ("no_score",) 拒绝并补扫；
+    - age <= TTL：正常门槛 min_score，通过 ("ok",)；
+    - TTL < age <= TTL+宽限期：允许用旧快照但提高门槛 min_score+penalty，
+      通过 ("ok_stale",)，不足 ("score_low_stale",)；
+    - age > TTL+宽限期：硬拒 ("score_stale",) 并补扫。
+    """
     if score is None:
         return False, "no_score"
     try:
@@ -544,11 +551,53 @@ def pure_signal_admission(score, score_age_hours, cfg):
         age = float("inf")
     if not np.isfinite(age) or age < 0:
         age = float("inf")
-    if age > float(cfg.get("score_ttl_hours", 6.0)):
-        return False, "score_stale"
-    if float(score) < float(cfg.get("min_score", 60.0)):
-        return False, "score_low"
-    return True, "ok"
+    try:
+        ttl = float(cfg.get("score_ttl_hours", 6.0))
+    except (TypeError, ValueError):
+        ttl = 6.0
+    try:
+        grace = max(0.0, float(cfg.get("score_grace_hours", 18.0)))
+    except (TypeError, ValueError):
+        grace = 18.0
+    try:
+        penalty = max(0.0, float(cfg.get("stale_score_penalty", 10.0)))
+    except (TypeError, ValueError):
+        penalty = 10.0
+    try:
+        min_score = float(cfg.get("min_score", 60.0))
+    except (TypeError, ValueError):
+        min_score = 60.0
+    sc = float(score)
+    if age <= ttl:
+        if sc < min_score:
+            return False, "score_low"
+        return True, "ok"
+    if age <= ttl + grace:
+        if sc < min_score + penalty:
+            return False, "score_low_stale"
+        return True, "ok_stale"
+    return False, "score_stale"
+
+
+def pure_entry_position_ok(is_short, lower, upper, rate,
+                           max_pos_long=0.50, min_pos_short=0.50):
+    """多因子首仓入场位置过滤（纯函数）→ (ok, range_pos)。
+
+    做多只在区间中下部（pos <= max_pos_long）开首仓，做空只在区间中上部
+    （pos >= min_pos_short）开首仓，避免 immediate 高位接刀/低位追空。
+    区间无效时放行（返回 pos=0.5）。"""
+    try:
+        lo = float(lower)
+        hi = float(upper)
+        px = float(rate)
+    except (TypeError, ValueError):
+        return True, 0.5
+    if not (np.isfinite(lo) and np.isfinite(hi) and np.isfinite(px)) or hi <= lo:
+        return True, 0.5
+    pos = (px - lo) / (hi - lo)
+    if is_short:
+        return bool(pos >= float(min_pos_short)), pos
+    return bool(pos <= float(max_pos_long)), pos
 
 
 def pure_signal_freshness(signal_ts, trigger_price, rate, now_ts, tf_seconds,
@@ -611,10 +660,14 @@ class GridBotBase(DcaTpBotBase):
     # 多因子信号驱动换币内部常量（不暴露配置，实盘/回测同口径）
     _SIGNAL_POOL_MULT = 3              # 候选池 = 最大持仓数 × 倍数
     _SIGNAL_TTL_HOURS = 6.0            # 评分快照有效期（小时）
+    _SIGNAL_GRACE_HOURS = 18.0         # 过期宽限期（小时，总上限 24h）：宽限内用旧快照但提高门槛
+    _SIGNAL_STALE_PENALTY = 10.0       # 宽限期内旧快照的分数惩罚（要求 min_score + 该值）
     _SIGNAL_FRESH_BARS = 2             # 信号保鲜期（根 K）
     _SIGNAL_MAX_DRIFT_STEPS = 0.5      # 补开价格漂移上限（网格步数）
     _SIGNAL_PAIR_COOLDOWN_HOURS = 2.0  # 同对定向补扫冷却（小时）
-    _WHITELIST_SAFETY_REFRESH_HOURS = 12.0  # 无信号时的低频内部安全刷新（小时）
+    _WHITELIST_SAFETY_REFRESH_HOURS = 2.0  # 多因子内部兜底刷新（小时，保持白名单轮换速度）
+    _ENTRY_MAX_RANGE_POS_LONG = 0.50   # 多因子首仓做多位置上限（区间中下部）
+    _ENTRY_MIN_RANGE_POS_SHORT = 0.50  # 多因子首仓做空位置下限（区间中上部）
 
     def __init__(self, *args, **kwargs):
         super().__init__(*args, **kwargs)
@@ -3523,6 +3576,8 @@ class GridBotBase(DcaTpBotBase):
                 "pool_mult": self._SIGNAL_POOL_MULT,
                 "min_score": max(0.0, min(100.0, min_score)),
                 "score_ttl_hours": self._SIGNAL_TTL_HOURS,
+                "score_grace_hours": self._SIGNAL_GRACE_HOURS,
+                "stale_score_penalty": self._SIGNAL_STALE_PENALTY,
                 "fresh_bars": self._SIGNAL_FRESH_BARS,
                 "max_drift_steps": self._SIGNAL_MAX_DRIFT_STEPS,
                 "pair_cooldown_hours": self._SIGNAL_PAIR_COOLDOWN_HOURS,
@@ -3640,9 +3695,12 @@ class GridBotBase(DcaTpBotBase):
         age_h = self._signal_score_age_hours(current_time)
         ok, reason = pure_signal_admission(score, age_h, cfg)
         if not ok:
-            if reason in ("score_stale", "no_score"):
+            if reason in ("score_stale", "no_score", "score_low_stale"):
                 self._maybe_trigger_signal_rescan(pair, current_time, reason=reason)
             return False, reason
+        if reason == "ok_stale":
+            # 宽限期旧快照仍达标：放行本笔，同时异步补扫刷新评分
+            self._maybe_trigger_signal_rescan(pair, current_time, reason="score_grace")
         # 继承对冲换币成本门（滞回）：新对评分须高出现有最差持仓对至少 gain
         gain = 0.0
         try:
@@ -4938,6 +4996,21 @@ class GridBotBase(DcaTpBotBase):
                 if _dbg:
                     logger.info(f"{GRID_TAG} [DBG] {pair} side={side} 拒绝: range fail rate={rate} bounds=[{lower},{upper}] reentry={hedge_reentry} repair={hedge_repair} t={current_time}")
                 return False
+
+            # ★ 多因子首仓入场位置过滤：做多只在区间中下部、做空只在区间中上部，
+            # 避免 immediate「选对即开」在高位接刀/低位追空（实盘/回测同口径）
+            if self._is_multifactor_grid() and not (hedge_reentry or hedge_repair):
+                _pos_ok, _pos = pure_entry_position_ok(
+                    bool(self._is_short), lower, upper, rate,
+                    self._ENTRY_MAX_RANGE_POS_LONG, self._ENTRY_MIN_RANGE_POS_SHORT,
+                )
+                if not _pos_ok:
+                    if _dbg:
+                        logger.info(
+                            f"{GRID_TAG} [DBG] {pair} side={side} 拒绝: entry_position "
+                            f"pos={_pos:.3f} rate={rate} bounds=[{lower},{upper}] t={current_time}"
+                        )
+                    return False
 
             # ★★★ 新增：最小名义价值预校验
             try:
