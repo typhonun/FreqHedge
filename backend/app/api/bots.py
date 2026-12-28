@@ -873,6 +873,7 @@ async def dynamic_whitelist_scan(bot_id: int, payload: DynamicWhitelistRequest):
                 target_count=target_count,
                 closed_pairs=closed_pairs,
                 optimal_min_score=optimal_min_score,
+                accumulate_batch=max(1, min(3, int(target_count or 1))),
             )
             if not new_whitelist:
                 err_code, err_msg = _empty_whitelist_scan_reason(

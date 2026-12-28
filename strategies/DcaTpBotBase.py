@@ -716,10 +716,10 @@ class DcaTpBotBase(IStrategy):
     def _evolve_historical_whitelist(self, score_map: dict, current_time=None,
                                     closed_pairs=None) -> list:
         """与实盘 evolve_whitelist 同口径逐步演化历史白名单：
-        - 持仓币钉住；未持仓成员可被更优候选替换；
+        - 持仓币钉住；未持仓成员保留，仅在更优达标候选出现时替换；
         - 普通模式每轮最多新增 target_count 个；
-        - 最优筛选模式每轮最多新增 1 个且需 >= 最优门槛；
-        - 容量 = maxOpenTrades（对冲固定 1）。"""
+        - 最优筛选模式每轮最多新增 min(3, target_count) 个且需 >= 最优门槛（对冲仍为 1）；
+        - 容量 = maxOpenTrades × 3（多因子，对冲固定 1）。"""
         baseline = list(self._historical_universe_whitelist or [])
         override = getattr(self, "_historical_open_pairs_override", None)
         if callable(override):
@@ -738,6 +738,12 @@ class DcaTpBotBase(IStrategy):
                 }
             except Exception:
                 open_pairs = set()
+        try:
+            is_hedge = bool(self._historical_scanner_config().get("hedge_mode"))
+        except Exception:
+            is_hedge = False
+        target_n = int(self._historical_target_count() or 1)
+        accum_batch = None if is_hedge else max(1, min(3, target_n))
         whitelist, added = evolve_whitelist(
             baseline,
             score_map or {},
@@ -747,6 +753,7 @@ class DcaTpBotBase(IStrategy):
             target_count=self._historical_target_count(),
             closed_pairs=closed_pairs or set(),
             optimal_min_score=self._historical_optimal_min_score(),
+            accumulate_batch=accum_batch,
         )
         min_gain = self._hedge_swap_min_score_gain()
         if min_gain > 0 and added:

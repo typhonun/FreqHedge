@@ -175,11 +175,12 @@ def test_evolve_whitelist_normal_gradual_and_replacement():
     )
     assert wl == ["A", "B", "C"] and added == ["C"]
 
-    # 低于门槛 D/E 不会入选；未持仓且不达标的存量成员会被移出
+    # 成员保留与准入分离：存量低分成员 D 不被清退；低于门槛 D/E 不会被新增
     wl, added = evolve_whitelist(
         ["A", "D"], scores, set(), cap=5, mode="normal", target_count=5, optimal_min_score=30.0,
     )
-    assert wl == ["A", "B", "C"] and "D" not in wl
+    assert wl == ["A", "D", "B", "C"] and "D" in wl
+    assert added == ["B", "C"] and "E" not in wl
 
     # 满容量后：已持仓 A 钉住，未持仓最低分 C 被更高分 F 替换
     full = ["A", "B", "C"]
@@ -218,6 +219,15 @@ def test_evolve_whitelist_optimal_threshold_and_slow_accumulation():
         wl, scores, set(), cap=5, mode="accumulate", optimal_min_score=55.0,
     )
     assert wl == ["A", "B"] and added == []
+
+    # accumulate_batch 可让多因子每轮新增多个达标候选（对冲默认仍为 1）
+    from strategies.HistoricalScanner import evolve_whitelist as hist_evolve
+    for fn in (evolve_whitelist, hist_evolve):
+        wl_b, added_b = fn(
+            [], {"A": 80.0, "B": 70.0, "C": 60.0, "D": 50.0}, set(),
+            cap=10, mode="accumulate", optimal_min_score=55.0, accumulate_batch=3,
+        )
+        assert wl_b == ["A", "B", "C"] and added_b == ["A", "B", "C"]
 
 
 def test_evolve_whitelist_closed_pair_can_reenter_when_score_still_high():

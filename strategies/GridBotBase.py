@@ -580,11 +580,11 @@ def pure_signal_admission(score, score_age_hours, cfg):
 
 
 def pure_entry_position_ok(is_short, lower, upper, rate,
-                           max_pos_long=0.50, min_pos_short=0.50):
+                           max_pos_long=0.85, min_pos_short=0.15):
     """多因子首仓入场位置过滤（纯函数）→ (ok, range_pos)。
 
-    做多只在区间中下部（pos <= max_pos_long）开首仓，做空只在区间中上部
-    （pos >= min_pos_short）开首仓，避免 immediate 高位接刀/低位追空。
+    只拦截极端位置：做多拒绝 range_pos > max_pos_long（默认 0.85，极端高位追多），
+    做空拒绝 range_pos < min_pos_short（默认 0.15，极端低位追空）。
     区间无效时放行（返回 pos=0.5）。"""
     try:
         lo = float(lower)
@@ -666,8 +666,8 @@ class GridBotBase(DcaTpBotBase):
     _SIGNAL_MAX_DRIFT_STEPS = 0.5      # 补开价格漂移上限（网格步数）
     _SIGNAL_PAIR_COOLDOWN_HOURS = 2.0  # 同对定向补扫冷却（小时）
     _WHITELIST_SAFETY_REFRESH_HOURS = 2.0  # 多因子内部兜底刷新（小时，保持白名单轮换速度）
-    _ENTRY_MAX_RANGE_POS_LONG = 0.50   # 多因子首仓做多位置上限（区间中下部）
-    _ENTRY_MIN_RANGE_POS_SHORT = 0.50  # 多因子首仓做空位置下限（区间中上部）
+    _ENTRY_MAX_RANGE_POS_LONG = 0.85   # 多因子首仓做多位置上限（只拦极端高位追多）
+    _ENTRY_MIN_RANGE_POS_SHORT = 0.15  # 多因子首仓做空位置下限（只拦极端低位追空）
 
     def __init__(self, *args, **kwargs):
         super().__init__(*args, **kwargs)
@@ -702,6 +702,10 @@ class GridBotBase(DcaTpBotBase):
         self._signal_records = {}       # {pair: {"ts": float, "price": float, "tag": str}} 最近一次入场信号
         self._signal_cooldown_until = {}  # {pair: unixts} 定向补扫冷却到期时间
         self._signal_scan_last_ts = 0.0   # 全局定向补扫节流基准（每分钟至多一次）
+        # 入场拒绝原因计数（回测结束输出，便于定位信号被哪道门禁拦截）
+        self._entry_reject_counts = {}
+        self._bt_last_candle_time = None
+        self._bt_reject_summary_logged = False
 
     def bot_start(self, **kwargs) -> None:
         ft_cfg = self.config or {}
@@ -3561,6 +3565,23 @@ class GridBotBase(DcaTpBotBase):
         """平仓换币开关：平仓 flat 后是否立即全池扫描补位（默认开启）。"""
         return bool((self._grid_cfg() or {}).get("close_swap_enabled", True))
 
+    def _entry_position_limits(self):
+        """多因子首仓位置过滤阈值（默认只拦极端高位/低位；支持配置覆盖便于参数扫描）。"""
+        g = self._grid_cfg() or {}
+        try:
+            max_long = float(g.get("entry_max_range_pos_long", self._ENTRY_MAX_RANGE_POS_LONG))
+        except (TypeError, ValueError):
+            max_long = self._ENTRY_MAX_RANGE_POS_LONG
+        try:
+            min_short = float(g.get("entry_min_range_pos_short", self._ENTRY_MIN_RANGE_POS_SHORT))
+        except (TypeError, ValueError):
+            min_short = self._ENTRY_MIN_RANGE_POS_SHORT
+        if not np.isfinite(max_long):
+            max_long = self._ENTRY_MAX_RANGE_POS_LONG
+        if not np.isfinite(min_short):
+            min_short = self._ENTRY_MIN_RANGE_POS_SHORT
+        return max(0.0, min(1.0, max_long)), max(0.0, min(1.0, min_short))
+
     def _signal_driven_cfg(self) -> dict:
         """信号驱动配置解析：多因子模式参数全部内化（不再暴露配置），
         最低评分复用多因子「最优入选分」scanner_optimal_min_score。"""
@@ -3622,6 +3643,33 @@ class GridBotBase(DcaTpBotBase):
         except Exception:
             pass
         return float("inf")
+
+    def _record_entry_reject(self, reason: str) -> None:
+        """记录一次入场拒绝原因（回测结束汇总输出；开销极小，实盘同样计数）。"""
+        try:
+            key = str(reason or "unknown")
+            counts = getattr(self, "_entry_reject_counts", None)
+            if counts is None:
+                counts = {}
+                self._entry_reject_counts = counts
+            counts[key] = counts.get(key, 0) + 1
+        except Exception:
+            pass
+
+    def _log_entry_reject_summary(self, tag: str = "回测结束") -> None:
+        """输出入场拒绝原因计数汇总（按次数降序）。"""
+        try:
+            counts = getattr(self, "_entry_reject_counts", None) or {}
+            if not counts:
+                logger.info(f"{GRID_TAG} [{tag}] 入场拒绝统计: 无拒绝记录")
+                return
+            total = sum(counts.values())
+            parts = ", ".join(
+                f"{k}={v}" for k, v in sorted(counts.items(), key=lambda kv: (-kv[1], kv[0]))
+            )
+            logger.info(f"{GRID_TAG} [{tag}] 入场拒绝统计(共{total}次): {parts}")
+        except Exception:
+            pass
 
     def _record_entry_signal(self, pair, current_time, rate, entry_tag=""):
         """记录最近一次入场信号（供保鲜判定与平仓后优先选信号用）。
@@ -4029,7 +4077,12 @@ class GridBotBase(DcaTpBotBase):
             ]
             if partial:
                 dataframe = dataframe.drop(columns=partial)
-            pair = metadata.get("pair")
+        pair = metadata.get("pair")
+        if self._is_backtesting() and "date" in dataframe and len(dataframe) > 0:
+            try:
+                self._bt_last_candle_time = dataframe["date"].iloc[-1]
+            except Exception:
+                pass
             daily = self.dp.get_pair_dataframe(pair=pair, timeframe="1d")
             days = self._smart_range_days()
             if daily is not None and not daily.empty:
@@ -4299,6 +4352,15 @@ class GridBotBase(DcaTpBotBase):
     def bot_loop_start(self, current_time, **kwargs) -> None:
         super().bot_loop_start(current_time, **kwargs)
         self._maybe_publish_hedge_entry_readiness(current_time)
+        if self._is_backtesting() and not getattr(self, "_bt_reject_summary_logged", False):
+            last_ts = getattr(self, "_bt_last_candle_time", None)
+            if last_ts is not None:
+                try:
+                    if pd.Timestamp(current_time) >= pd.Timestamp(last_ts):
+                        self._bt_reject_summary_logged = True
+                        self._log_entry_reject_summary("回测结束")
+                except Exception:
+                    pass
 
     def _hedge_peer_side(self) -> str:
         return "short" if not self._is_short else "long"
@@ -4845,6 +4907,7 @@ class GridBotBase(DcaTpBotBase):
                             )
                         except Exception:
                             pass
+                    self._record_entry_reject("whitelist")
                     if _dbg:
                         logger.info(f"{GRID_TAG} [DBG] {pair} side={side} 拒绝: historical_pair_allowed=False t={current_time}")
                     return False
@@ -4853,11 +4916,13 @@ class GridBotBase(DcaTpBotBase):
                     self._is_whitelist_scanning()
                     or self._is_hedge_switch_pending(pair)
             ):
+                self._record_entry_reject("scan_lock")
                 logger.info(f"{GRID_TAG} [{pair}] 动态白名单扫描/生效中或对冲换币挂起，暂缓新开仓")
                 return False
 
             # ★ 门禁 2：开仓前校验交易对是否在最新白名单内
             if not self._is_backtesting() and not self._is_pair_in_whitelist(pair):
+                self._record_entry_reject("whitelist")
                 if pair not in self._whitelist_entry_block_logged:
                     logger.info(
                         f"{GRID_TAG} [{pair}] 不在当前有效白名单 "
@@ -4883,6 +4948,7 @@ class GridBotBase(DcaTpBotBase):
                     pair, rate, current_time, step=_step
                 )
                 if not _sig_ok:
+                    self._record_entry_reject(_sig_reason)
                     if _dbg:
                         logger.info(f"{GRID_TAG} [DBG] {pair} side={side} 拒绝: signal_admission={_sig_reason} t={current_time}")
                     return False
@@ -4941,10 +5007,12 @@ class GridBotBase(DcaTpBotBase):
 
             candle_str = self._get_candle_str(current_time)
             if self._last_candle_str.get(pair) == candle_str:
+                self._record_entry_reject("duplicate_candle")
                 if _dbg:
                     logger.info(f"{GRID_TAG} [DBG] {pair} side={side} 拒绝: duplicate candle {candle_str}")
                 return False
             if self._data_is_stale(pair, current_time):
+                self._record_entry_reject("stale_data")
                 if _dbg:
                     logger.info(f"{GRID_TAG} [DBG] {pair} side={side} 拒绝: stale data t={current_time}")
                 return False
@@ -4963,6 +5031,7 @@ class GridBotBase(DcaTpBotBase):
                 for t in open_trades
             )
             if same_side_open:
+                self._record_entry_reject("same_side_open")
                 if _dbg:
                     logger.info(f"{GRID_TAG} [DBG] {pair} side={side} 拒绝: same_side_open t={current_time}")
                 return False
@@ -4993,6 +5062,7 @@ class GridBotBase(DcaTpBotBase):
             if not pure_hedge_entry_range_ok(
                 hedge_reentry or hedge_repair, lower, upper, rate
             ):
+                self._record_entry_reject("range")
                 if _dbg:
                     logger.info(f"{GRID_TAG} [DBG] {pair} side={side} 拒绝: range fail rate={rate} bounds=[{lower},{upper}] reentry={hedge_reentry} repair={hedge_repair} t={current_time}")
                 return False
@@ -5000,11 +5070,13 @@ class GridBotBase(DcaTpBotBase):
             # ★ 多因子首仓入场位置过滤：做多只在区间中下部、做空只在区间中上部，
             # 避免 immediate「选对即开」在高位接刀/低位追空（实盘/回测同口径）
             if self._is_multifactor_grid() and not (hedge_reentry or hedge_repair):
+                _max_long, _min_short = self._entry_position_limits()
                 _pos_ok, _pos = pure_entry_position_ok(
                     bool(self._is_short), lower, upper, rate,
-                    self._ENTRY_MAX_RANGE_POS_LONG, self._ENTRY_MIN_RANGE_POS_SHORT,
+                    _max_long, _min_short,
                 )
                 if not _pos_ok:
+                    self._record_entry_reject("entry_position")
                     if _dbg:
                         logger.info(
                             f"{GRID_TAG} [DBG] {pair} side={side} 拒绝: entry_position "
@@ -5050,6 +5122,7 @@ class GridBotBase(DcaTpBotBase):
                         f"= {planned_notional:.2f} 名义价值，低于交易所最低要求 {min_notional:.2f} USDT。"
                         f"已阻止该交易对开仓，避免污染全局资金账本。"
                     )
+                    self._record_entry_reject("min_notional")
                     return False
 
                 # 5. 杠杆被降级时，额外打一条 info，方便用户看到"为什么这个币的止盈/仓位跟预期不一样"
@@ -5068,6 +5141,7 @@ class GridBotBase(DcaTpBotBase):
             # ★ 保证金占用风控：全部持仓占用超限时禁止新开仓
             planned_stake = self._calc_grid_amount(trade=None, price=rate)
             if self._grid_margin_limit_block(pair, None, rate, planned_stake):
+                self._record_entry_reject("margin_limit")
                 if _dbg:
                     logger.info(f"{GRID_TAG} [DBG] {pair} side={side} 拒绝: margin_limit_block t={current_time}")
                 return False
@@ -5078,6 +5152,7 @@ class GridBotBase(DcaTpBotBase):
                 #   做空遇暴涨/做多遇暴跌时拒绝开新仓；限频日志防刷屏。
                 entry_paused, entry_reason = self._check_trend_pause(pair, current_time)
                 if entry_paused:
+                    self._record_entry_reject("trend")
                     log_key = f"trend_entry_{pair}"
                     if log_key not in self._trend_entry_block_logged:
                         logger.warning(f"{GRID_TAG} [{pair}] {entry_reason}，拒绝开仓")
@@ -5090,6 +5165,7 @@ class GridBotBase(DcaTpBotBase):
                 if self._ema_filter_enabled():
                     ema_sig = self._ema_stack_signal(pair, current_time)
                     if ema_sig and ema_sig.get("adverse_enter"):
+                        self._record_entry_reject("ema_filter")
                         ema_log_key = f"ema_entry_{pair}"
                         if ema_log_key not in self._trend_entry_block_logged:
                             stack_cn = "多头" if self._is_short else "空头"
@@ -5105,6 +5181,7 @@ class GridBotBase(DcaTpBotBase):
                 if self._daily_filter_enabled():
                     daily_sig = self._daily_stack_signal(pair, current_time)
                     if daily_sig and daily_sig.get("adverse_enter"):
+                        self._record_entry_reject("daily_filter")
                         daily_log_key = f"daily_entry_{pair}"
                         if daily_log_key not in self._trend_entry_block_logged:
                             stack_cn = "多头" if self._is_short else "空头"
@@ -5120,6 +5197,7 @@ class GridBotBase(DcaTpBotBase):
             #   全部持仓占用率由上方 _grid_margin_limit_block 前置拦截。
             elastic_state = self._elastic_slot_state(pair, current_time)
             if elastic_state == "blocked":
+                self._record_entry_reject("elastic")
                 elastic_log_key = f"elastic_block_{pair}"
                 if elastic_log_key not in self._trend_entry_block_logged:
                     logger.warning(
