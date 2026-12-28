@@ -22,6 +22,9 @@ RESTART_BACKOFF_BASE = 30
 RESTART_BACKOFF_MAX = 300
 # 401 自动恢复（重建配置+重启）冷却时间：避免配置/环境本身错误时每轮巡检都重启实例
 AUTH_RECOVERY_COOLDOWN = 300
+# 连续 timeout（进程活着但 API 响应超时，如回测抢占 CPU）达到该次数才按离线重启；
+# connection refused（进程真死）仍按 FAIL_THRESHOLD 快速恢复，不受影响。
+TIMEOUT_FAIL_THRESHOLD = FAIL_THRESHOLD * 4
 
 _health_thread = None
 _health_stop = threading.Event()
@@ -169,6 +172,21 @@ def _check_one(bot_id: int, side: str):
             state["unauthorized"] = True
             _recover_unauthorized(bot_id, side, url)
             return
+
+        if probe == "timeout":
+            # 进程存活但响应超时（典型：回测/下载抢占 CPU 导致 API 变慢）。
+            # 单独计数、高阈值后才重启，避免把“忙”误判成“死”而 taskkill 实盘进程；
+            # 真正 hang 住的进程在 ~2 分钟纯超时后仍会被恢复。
+            streak = int(state.get("timeout_streak") or 0) + 1
+            state["timeout_streak"] = streak
+            state["last_alive"] = False
+            if streak < TIMEOUT_FAIL_THRESHOLD:
+                return
+            # 达阈值：按离线处理，重置 streak 防止重复累加
+            state["timeout_streak"] = 0
+            state["fail"] = FAIL_THRESHOLD - 1
+        else:
+            state["timeout_streak"] = 0
 
         alive = probe == "alive"
         state.pop("unauthorized", None)

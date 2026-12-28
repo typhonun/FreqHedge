@@ -1135,7 +1135,8 @@ class DcaTpBotBase(IStrategy):
         pair 非空时同时检查该对与组级挂起；pair 为空时仅检查组级。
         """
         grp = self._hedge_group()
-        if not grp:
+        if not grp or self._is_backtesting():
+            # hedge_pending_switch_ 为组级键（无 bot_id），回测不读实盘挂起状态
             return False
         try:
             from core.config_manager import ConfigManager
@@ -1370,6 +1371,10 @@ class DcaTpBotBase(IStrategy):
         now_ts = _time.time()
         self._local_whitelist_scanning = bool(scanning)
         self._local_whitelist_lock_until = (now_ts + ttl_sec) if scanning else 0.0
+        if self._is_backtesting():
+            # 对冲组锁键 hedge_group_scan_lock_{grp} 无 bot_id 命名空间，
+            # 回测不写实盘组锁（本进程 local 标志仍生效）
+            return
         try:
             from core.config_manager import ConfigManager
             ConfigManager.set_bot_kv(self._whitelist_lock_key(), {
@@ -1388,6 +1393,10 @@ class DcaTpBotBase(IStrategy):
                 return True
             self._local_whitelist_scanning = False
 
+        if self._is_backtesting():
+            # 回测不读实盘扫描锁 KV（hedge_group_scan_lock_ 为组级键）
+            return False
+
         try:
             from core.config_manager import ConfigManager
             lock_info = ConfigManager.get_bot_kv(self._whitelist_lock_key())
@@ -1402,9 +1411,10 @@ class DcaTpBotBase(IStrategy):
     def _get_effective_whitelist(self) -> list:
         try:
             from core.config_manager import ConfigManager
-            # 对冲模式：组白名单快照为唯一事实来源（两腿镜像），避免多对漂移
+            # 对冲组白名单快照为实盘协调状态（键不含 bot_id）：
+            # 回测跳过，避免实盘组白名单泄漏进回测决策
             grp = self._hedge_group()
-            if grp:
+            if grp and not self._is_backtesting():
                 snap = ConfigManager.get_bot_kv(f"hedge_group_whitelist_{grp}")
                 if isinstance(snap, dict) and isinstance(snap.get("whitelist"), list):
                     return [str(p) for p in snap["whitelist"] if p]
@@ -1417,6 +1427,8 @@ class DcaTpBotBase(IStrategy):
         return [str(p) for p in cfg_wl if p]
 
     def _get_replacing_pair(self) -> str:
+        if self._is_backtesting():
+            return ""
         try:
             from core.config_manager import ConfigManager
             lock_info = ConfigManager.get_bot_kv(self._whitelist_lock_key())

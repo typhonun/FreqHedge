@@ -17,9 +17,16 @@ SessionLocal = sessionmaker(bind=engine, autoflush=False, autocommit=False)
 def get_conn():
     conn = sqlite3.connect(
         str(DB_FILE),
-        check_same_thread=False
+        check_same_thread=False,
+        timeout=10,
     )
     conn.row_factory = sqlite3.Row
+    # WAL：回测/实盘策略/后端三方并发读写 bot_kv 时减少锁竞争
+    # （journal_mode 为数据库级持久设置，重复执行是无害 no-op）
+    try:
+        conn.execute("PRAGMA journal_mode=WAL")
+    except sqlite3.Error:
+        pass
     return conn
 
 

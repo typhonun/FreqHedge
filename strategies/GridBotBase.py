@@ -1723,6 +1723,8 @@ class GridBotBase(DcaTpBotBase):
         return None
 
     def _combo_exit_reason(self, trade_id):
+        if self._is_backtesting():
+            return None
         bot_id = self._get_bot_id()
         if bot_id is None or trade_id is None:
             return None
@@ -1751,6 +1753,8 @@ class GridBotBase(DcaTpBotBase):
             return None
 
     def _clear_combo_exit_reason(self, trade_id):
+        if self._is_backtesting():
+            return
         bot_id = self._get_bot_id()
         if bot_id is None or trade_id is None:
             return
@@ -4249,6 +4253,10 @@ class GridBotBase(DcaTpBotBase):
                 except (TypeError, ValueError):
                     pass
             return None
+        if self._is_backtesting():
+            # 回测不读实盘共享区间 KV（对冲组级键无 bot_id 命名空间，
+            # 实盘区间会随实盘运行漂移，污染回测结果）
+            return None
         try:
             from core.config_manager import ConfigManager
             data = ConfigManager.get_bot_kv(self._hedge_pair_bounds_kv_key(pair_key))
@@ -4283,6 +4291,9 @@ class GridBotBase(DcaTpBotBase):
         if isinstance(store, dict):
             # 回测：两腿引擎共享同一内存字典，不写全局 KV，避免跨回测污染
             store[pair_key] = payload
+        elif self._is_backtesting():
+            # 单腿回测无共享 store：跳过 KV 写入，避免覆盖实盘对冲组区间
+            return
         else:
             try:
                 from core.config_manager import ConfigManager
@@ -4495,6 +4506,10 @@ class GridBotBase(DcaTpBotBase):
         敞口快照由后端 HedgeRiskService 写入 hedge_group_exposure_{group} KV；
         允许对侧开仓/减仓，仅拦截超重侧加仓。
         """
+        if self._is_backtesting():
+            # 回测由 HedgeGridBacktest._pair_exposure_state 自行模拟敞口，
+            # 不读实盘组敞口快照（hedge_group_exposure_ 无 bot_id 命名空间）
+            return False
         g = self._grid_cfg()
         if not isinstance(g, dict) or not bool(g.get("hedge_mode")):
             return False
@@ -7625,6 +7640,8 @@ class GridBotBase(DcaTpBotBase):
         return f"grid_{suffix}_{self._bot_id}_{self._side_str}"
 
     def _set_bot_grid_pending_level(self, pair, idx: int):
+        if self._is_backtesting():
+            return
         try:
             from core.config_manager import ConfigManager
             ConfigManager.set_bot_kv(self._grid_kv_key("pending_level"), int(idx))
@@ -7632,6 +7649,8 @@ class GridBotBase(DcaTpBotBase):
             pass
 
     def _get_bot_grid_pending_level(self, pair):
+        if self._is_backtesting():
+            return None
         try:
             from core.config_manager import ConfigManager
             raw = ConfigManager.get_bot_kv(self._grid_kv_key("pending_level"))
@@ -7641,6 +7660,8 @@ class GridBotBase(DcaTpBotBase):
             return None
 
     def _clear_bot_grid_pending_level(self, pair):
+        if self._is_backtesting():
+            return
         try:
             from core.config_manager import ConfigManager
             ConfigManager.set_bot_kv(self._grid_kv_key("pending_level"), None)

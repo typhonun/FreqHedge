@@ -2,6 +2,7 @@
 # 把仓库根目录 strategies/（唯一事实来源）同步到 freqtrade 的 user_data/strategies/。
 # freqtrade 通过 --strategy-path 读取该目录；同步采用拷贝（更新才覆盖），
 # 避免 symlink 在部分 Windows 权限配置下不可用。
+import os
 import shutil
 from pathlib import Path
 
@@ -36,7 +37,16 @@ def sync_strategies() -> list[str]:
                     continue
             except OSError:
                 pass
-        shutil.copy2(src, dst)
+        # 原子替换：bot 重启恰逢同步时，不会读到写了一半的策略文件
+        tmp = dst.with_name(dst.name + ".sync_tmp")
+        try:
+            shutil.copy2(src, tmp)
+            os.replace(tmp, dst)
+        finally:
+            try:
+                tmp.unlink(missing_ok=True)
+            except OSError:
+                pass
         changed.append(str(rel))
     if changed:
         print(f"[strategy-sync] 已同步 {len(changed)} 个策略文件到 {STRATEGIES_DST}: {changed}")

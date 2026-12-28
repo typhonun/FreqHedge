@@ -114,7 +114,8 @@ class FreqtradeClient:
 
     @classmethod
     def probe(cls, url) -> str:
-        """三态探测：alive（200）/ unauthorized（401，进程在跑但凭据错）/ down（连不上）。"""
+        """四态探测：alive（200）/ unauthorized（401，进程在跑但凭据错）/
+        timeout（连接建立但响应超时，进程可能只是忙）/ down（连不上，进程真死）。"""
         try:
             r = requests.get(
                 f"{url}/api/v1/status",
@@ -126,6 +127,8 @@ class FreqtradeClient:
             if r.status_code in (401, 403):
                 return "unauthorized"
             return "down"
+        except requests.exceptions.Timeout:
+            return "timeout"
         except Exception:
             return "down"
 

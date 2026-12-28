@@ -45,6 +45,10 @@ def _get_conn():
     # 2) freqtrade 子进程：自己连
     conn = sqlite3.connect(str(DB_FILE), timeout=10, check_same_thread=False)
     conn.row_factory = sqlite3.Row
+    try:
+        conn.execute("PRAGMA journal_mode=WAL")
+    except sqlite3.Error:
+        pass
     return conn
 
 

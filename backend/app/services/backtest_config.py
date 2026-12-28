@@ -533,6 +533,19 @@ def _preflight_backtest_config(
     trading_mode = str(config.get("trading_mode") or "futures").lower()
     whitelist = exchange_config.get("pair_whitelist") or []
     custom_params = config.get("custom_params") or {}
+    # 回测 bot_id 命名空间隔离：策略侧所有 *_{bot_id}_* KV 键（grid_runtime/
+    # pending_level/combo_exit_reason 等）与实盘错开，避免回测进程读写污染
+    # 实盘运行态。对冲组级键（hedge_pair_bounds_/hedge_group_*）不含 bot_id，
+    # 由策略侧 _is_backtesting() 防护兜底。
+    try:
+        bt_bot_id = int(config.get("bot_id") or 0)
+    except (TypeError, ValueError):
+        bt_bot_id = 0
+    if bt_bot_id > 0:
+        config["bot_id"] = -bt_bot_id
+        if isinstance(custom_params, dict):
+            custom_params["bot_id"] = -bt_bot_id
+            config["custom_params"] = custom_params
     scanner_universe = custom_params.get("historical_scanner_universe")
     candidates = list(whitelist)
     if isinstance(scanner_universe, list):
@@ -1149,8 +1162,15 @@ def _prepare_backtest_config(
 ) -> Path:
     """Create an isolated scanner backtest config without widening the live whitelist."""
     _require_futures_backtest(bot)
-    ConfigService.generate_configs(bot_id, _build_config_for_backtest(bot))
-    live_config_path = _require_config_path(bot, bot_id, side)
+    # 运行中的 bot 复用现有实例配置：回测不再重写 config_bot*.json，
+    # 避免 generate_configs/sync_strategies 在回测期间改动实盘文件。
+    cfg_path = ConfigService.config_path(bot_id, side)
+    if str(bot.get("status") or "") == "running" and cfg_path.exists():
+        live_config_path = cfg_path
+        print(f"[backtest] bot={bot_id} 运行中，复用现有实例配置 {live_config_path.name}")
+    else:
+        ConfigService.generate_configs(bot_id, _build_config_for_backtest(bot))
+        live_config_path = _require_config_path(bot, bot_id, side)
 
     if force_fixed_pairs is not None:
         if not force_fixed_pairs:
