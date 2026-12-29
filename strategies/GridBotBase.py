@@ -713,6 +713,11 @@ class GridBotBase(DcaTpBotBase):
         self._anchor_closed_pnl = 0.0
         # 回测按 K 线桶缓存的持仓列表（order_filled 时清空失效）
         self._open_agg_cache = {}
+        # 回测 4h/1d 指标一次性预计算缓存（全量 frame / 指标数组 / 每对最近桶信号结果）
+        self._bt_full_frame_cache = {}
+        self._bt_indicator_cache = {}
+        self._ema_stack_result_cache = {}
+        self._daily_stack_result_cache = {}
 
     def bot_start(self, **kwargs) -> None:
         ft_cfg = self.config or {}
@@ -2355,6 +2360,142 @@ class GridBotBase(DcaTpBotBase):
                 return -1
         return int(time.time() // 900)
 
+    # ── 阶段6：回测 4h/1d 指标一次性向量化预计算 ──────────────────
+    # 4h/1d 指标会被每根主 K 线/每笔持仓反复查询；原实现每个 4h 桶都对整段历史
+    # 重算 EWM/ATR（O(桶数×历史长度)）。这里在回测首次需要时对全量历史一次性计算
+    # 并缓存，查询只做 searchsorted + 数组切片。EWM(adjust=False) 与 rolling 均为
+    # 因果计算，预计算序列在每个时点的值与逐桶前缀重算逐值一致。
+    # 是否启用按数据跨度决定：全量 bar 数不足指标预热所需（min_bars）时跳过预计算，
+    # 回退原逐桶路径（该情况下指标本就因数据不足返回 None）。
+    def _indicator_cache_bucket(self, current_time, tf_seconds):
+        """指标结果缓存桶：回测按对应周期分桶（4h→4h、1d→1d），实盘按 15min。"""
+        if self._is_backtesting():
+            if current_time is None:
+                return None
+            try:
+                ts = pd.Timestamp(current_time)
+                return int(ts.timestamp() // max(1, int(tf_seconds)))
+            except Exception:
+                return None
+        bucket = self._trend_cache_bucket(current_time)
+        return bucket if bucket >= 0 else None
+
+    def _bt_ohlcv_full(self, pair, timeframe):
+        """回测：取全量历史 OHLCV（不按 current_time 截断），按 (pair, timeframe) 缓存。"""
+        cache = self._bt_full_frame_cache
+        key = (pair, timeframe)
+        if key in cache:
+            return cache[key]
+        df = None
+        try:
+            df = self.dp.historic_ohlcv(pair=pair, timeframe=timeframe)
+        except Exception:
+            df = None
+        if df is not None and getattr(df, "empty", True):
+            df = None
+        cache[key] = df
+        return df
+
+    def _bt_ema_stack_arrays(self, pair, timeframe, spans, min_bars):
+        """回测预计算 EMA 排列所需数组（EMA 快/中/慢 + ATR14 + close/date）。
+
+        spans=(fast, mid, slow)；1d 只需快/中，可传 slow==mid 复用。
+        全量数据跨度不足 min_bars（指标预热所需）时返回 None，回退逐桶路径。
+        """
+        cache = self._bt_indicator_cache
+        key = (pair, timeframe, tuple(spans))
+        if key in cache:
+            return cache[key]
+        result = None
+        try:
+            df = self._bt_ohlcv_full(pair, timeframe)
+            if (
+                df is not None
+                and not df.empty
+                and len(df) >= int(min_bars)
+                and {"date", "close", "high", "low"} <= set(df.columns)
+            ):
+                close = df["close"].astype(float)
+                high = df["high"].astype(float)
+                low = df["low"].astype(float)
+                fast, mid, slow = spans
+                ema_f = close.ewm(span=fast, adjust=False).mean().to_numpy(dtype=float)
+                ema_m = close.ewm(span=mid, adjust=False).mean().to_numpy(dtype=float)
+                if slow == mid:
+                    ema_s = ema_m
+                else:
+                    ema_s = close.ewm(span=slow, adjust=False).mean().to_numpy(dtype=float)
+                tr = pd.concat(
+                    [high - low, (high - close.shift()).abs(), (low - close.shift()).abs()],
+                    axis=1,
+                ).max(axis=1)
+                atr = tr.rolling(14).mean().to_numpy(dtype=float)
+                result = {
+                    "dates": df["date"].reset_index(drop=True),
+                    "close": close.to_numpy(dtype=float),
+                    "ema_f": ema_f,
+                    "ema_m": ema_m,
+                    "ema_s": ema_s,
+                    "atr": atr,
+                }
+        except Exception:
+            result = None
+        cache[key] = result
+        return result
+
+    def _bt_ema_signal_lookup(self, arrays, current_time, tf_seconds,
+                              enter_bars, exit_bars, buffer, k, min_bars,
+                              *, daily=False):
+        """从预计算数组按 current_time 取最后一根已收盘 K 线前 k 根信号。
+
+        返回 (handled, result)：handled=False 表示预计算路径不可用/异常，调用方回退
+        原逐桶路径；handled=True 时 result 为信号 dict 或 None（数据不足）。
+        """
+        try:
+            ts = pd.Timestamp(current_time)
+            ts = ts.tz_localize("UTC") if ts.tzinfo is None else ts.tz_convert("UTC")
+            raw_dates = arrays["dates"]
+            dates = raw_dates
+            if not isinstance(dates.dtype, pd.DatetimeTZDtype):
+                dates = pd.to_datetime(dates, utc=True, errors="coerce")
+            limit = ts - pd.Timedelta(seconds=tf_seconds)
+            idx = int(dates.searchsorted(limit, side="right"))
+            if idx < min_bars:
+                return True, None
+            lo = idx - k
+            f_t = arrays["ema_f"][lo:idx]
+            m_t = arrays["ema_m"][lo:idx]
+            c_t = arrays["close"][lo:idx]
+            a_t = arrays["atr"][lo:idx]
+            if daily:
+                bull_rows = (f_t > m_t) & (c_t > f_t)
+                bear_rows = (f_t < m_t) & (c_t < f_t)
+            else:
+                s_t = arrays["ema_s"][lo:idx]
+                bull_rows = (f_t > m_t) & (m_t > s_t) & (c_t > f_t)
+                bear_rows = (f_t < m_t) & (m_t < s_t) & (c_t < f_t)
+            adverse_rows = bull_rows if self._is_short else bear_rows
+            if self._is_short:
+                exit_rows = c_t < (m_t - buffer * a_t)
+            else:
+                exit_rows = c_t > (m_t + buffer * a_t)
+
+            def _all_last(rows, n):
+                seg = rows[-n:]
+                return bool(seg.size >= n and seg.all())
+
+            last_bull = bool(bull_rows[-1]) if bull_rows.size else False
+            last_bear = bool(bear_rows[-1]) if bear_rows.size else False
+            return True, {
+                "stack": "bull" if last_bull else ("bear" if last_bear else "mixed"),
+                "adverse_enter": _all_last(adverse_rows, enter_bars),
+                "exit_ready": _all_last(exit_rows, exit_bars),
+                "enter_bars": enter_bars,
+                "candle_ts": str(raw_dates.iloc[idx - 1]),
+            }
+        except Exception:
+            return False, None
+
     def _trend_4h_metrics_cache(self, pair, bucket) -> dict:
         """4h 指标共享缓存的桶校验：桶不一致时返回空 dict。
 
@@ -2746,14 +2887,49 @@ class GridBotBase(DcaTpBotBase):
         if not self._ema_filter_enabled():
             return None
         fast, mid, slow, enter_bars, exit_bars, buffer, _ = self._ema_filter_params()
-        df = self._get_4h_frame(pair, current_time)
         k = max(enter_bars, exit_bars, 3)
-        if df is None or len(df) < slow + k + 2 or "close" not in df:
+        min_bars = slow + k + 2
+        bucket = None
+        if self._is_backtesting():
+            # 回测按 4h 桶缓存结果（同桶内已收盘 4h 集合不变）；实盘不缓存以支持配置热更新
+            bucket = self._indicator_cache_bucket(current_time, 4 * 3600)
+            if bucket is not None:
+                cached = self._ema_stack_result_cache.get(pair)
+                if cached is not None and cached[0] == bucket:
+                    return cached[1]
+        result = self._ema_stack_signal_compute(
+            pair, current_time, fast, mid, slow, enter_bars, exit_bars,
+            buffer, k, min_bars,
+        )
+        if bucket is not None:
+            self._ema_stack_result_cache[pair] = (bucket, result)
+        return result
+
+    def _ema_stack_signal_compute(self, pair, current_time, fast, mid, slow,
+                                  enter_bars, exit_bars, buffer, k, min_bars):
+        # 阶段6：回测优先走一次性预计算数组（数据跨度不足时回退逐桶路径）
+        if self._is_backtesting() and current_time is not None:
+            arrays = self._bt_ema_stack_arrays(pair, "4h", (fast, mid, slow), min_bars)
+            if arrays is not None:
+                handled, sig = self._bt_ema_signal_lookup(
+                    arrays, current_time, 4 * 3600, enter_bars, exit_bars,
+                    buffer, k, min_bars, daily=False,
+                )
+                if handled:
+                    if sig is None and pair not in self._ema_data_warned:
+                        self._ema_data_warned.add(pair)
+                        logger.warning(
+                            f"{GRID_TAG} [{pair}] EMA结构过滤已启用但 4h 数据不足"
+                            f"（需>{min_bars} 根已收盘K线），该过滤暂不生效"
+                        )
+                    return sig
+        df = self._get_4h_frame(pair, current_time)
+        if df is None or len(df) < min_bars or "close" not in df:
             if pair not in self._ema_data_warned:
                 self._ema_data_warned.add(pair)
                 logger.warning(
                     f"{GRID_TAG} [{pair}] EMA结构过滤已启用但 4h 数据不足"
-                    f"（需>{slow + k + 2} 根已收盘K线），该过滤暂不生效"
+                    f"（需>{min_bars} 根已收盘K线），该过滤暂不生效"
                 )
             return None
         try:
@@ -2898,14 +3074,49 @@ class GridBotBase(DcaTpBotBase):
         if not self._daily_filter_enabled():
             return None
         fast, mid, enter_bars, exit_bars, buffer, _ = self._daily_filter_params()
-        df = self._get_1d_frame(pair, current_time)
         k = max(enter_bars, exit_bars, 3)
-        if df is None or len(df) < mid + k + 2 or "close" not in df:
+        min_bars = mid + k + 2
+        bucket = None
+        if self._is_backtesting():
+            # 回测按 1d 桶缓存结果（同日内已收盘 1d 集合不变）；实盘不缓存
+            bucket = self._indicator_cache_bucket(current_time, 86400)
+            if bucket is not None:
+                cached = self._daily_stack_result_cache.get(pair)
+                if cached is not None and cached[0] == bucket:
+                    return cached[1]
+        result = self._daily_stack_signal_compute(
+            pair, current_time, fast, mid, enter_bars, exit_bars,
+            buffer, k, min_bars,
+        )
+        if bucket is not None:
+            self._daily_stack_result_cache[pair] = (bucket, result)
+        return result
+
+    def _daily_stack_signal_compute(self, pair, current_time, fast, mid,
+                                    enter_bars, exit_bars, buffer, k, min_bars):
+        # 阶段6：回测优先走一次性预计算数组（数据跨度不足时回退逐桶路径）
+        if self._is_backtesting() and current_time is not None:
+            arrays = self._bt_ema_stack_arrays(pair, "1d", (fast, mid, mid), min_bars)
+            if arrays is not None:
+                handled, sig = self._bt_ema_signal_lookup(
+                    arrays, current_time, 86400, enter_bars, exit_bars,
+                    buffer, k, min_bars, daily=True,
+                )
+                if handled:
+                    if sig is None and pair not in self._daily_data_warned:
+                        self._daily_data_warned.add(pair)
+                        logger.warning(
+                            f"{GRID_TAG} [{pair}] 日线趋势过滤已启用但 1d 数据不足"
+                            f"（需>{min_bars} 根已收盘K线），该过滤暂不生效"
+                        )
+                    return sig
+        df = self._get_1d_frame(pair, current_time)
+        if df is None or len(df) < min_bars or "close" not in df:
             if pair not in self._daily_data_warned:
                 self._daily_data_warned.add(pair)
                 logger.warning(
                     f"{GRID_TAG} [{pair}] 日线趋势过滤已启用但 1d 数据不足"
-                    f"（需>{mid + k + 2} 根已收盘K线），该过滤暂不生效"
+                    f"（需>{min_bars} 根已收盘K线），该过滤暂不生效"
                 )
             return None
         try:
