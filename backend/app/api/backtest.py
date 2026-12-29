@@ -424,12 +424,27 @@ def _run_scanner_download(
         group_candle_types = [candle_type] if candle_type else candle_types
         tolerance = max(_tf_to_seconds(tf), 3600)
         if prepend_pairs:
+            # 仅请求实际历史前段缺口（req_start → 各对现有最早 K 线），不再把整个
+            # timerange 交给 --prepend：尾段由下方分窗按现有终点追加，避免同一条
+            # prepend 请求把尾段也纳入描述范围（freqtrade prepend 虽会按现有起点截断，
+            # 收紧区间可让请求范围与真实缺口一致，便于限频估算与日志排查）。
+            prepend_ends = []
+            for pair in prepend_pairs:
+                local = local_map.get(pair)
+                if local is not None:
+                    prepend_ends.append(int(local[0]))
+            if prepend_ends:
+                gap_start = datetime.fromtimestamp(req_start).strftime("%Y%m%d")
+                gap_end = datetime.fromtimestamp(max(prepend_ends)).strftime("%Y%m%d")
+                prepend_timerange = f"{gap_start}-{gap_end}"
+            else:
+                prepend_timerange = timerange
             result = run_command(
                 _build_download_command(
                     config_path,
                     sorted(prepend_pairs),
                     tf,
-                    timerange,
+                    prepend_timerange,
                     trading_mode,
                     prepend=True,
                     candle_types=group_candle_types,
@@ -439,6 +454,11 @@ def _run_scanner_download(
             )
             if not result.get("success"):
                 return False, result.get("error") or result.get("stdout", "")[-3000:]
+            # prepend 成功后本地起点前移到 req_start，保持区间跟踪一致（尾段仍按现有终点判定）
+            for pair in prepend_pairs:
+                previous = local_map.get(pair)
+                if previous is not None:
+                    local_map[pair] = (min(previous[0], req_start), previous[1])
 
         for window in _download_window_ranges(timerange, tf):
             window_range = _timerange_to_ts(window)
@@ -570,6 +590,50 @@ def _run_downloads_parallel(specs: list[dict], run_command) -> tuple[bool, str]:
     if first_error is not None:
         return False, first_error
     return True, ""
+
+
+def _build_download_specs(
+    tasks: list[dict],
+    *,
+    config_path: Path,
+    data_dir: Path,
+    timerange: str,
+    trading_mode: str,
+    stage: str,
+    candle_types: list[str] | None,
+) -> list[dict]:
+    """按 pair 把一组下载任务分片为多个 spec（每片写不同 pair 文件，互不干扰）。
+
+    分片数由 `_download_workers_for_tasks` 决定并受权重预算约束
+    （`_download_concurrency` 默认 1 = 不分片、顺序执行；调高
+    `DCATP_DOWNLOAD_WORKERS` 后才真正多进程并行）。不改变请求总量与内容。
+    """
+    if not tasks:
+        return []
+    workers = _download_workers_for_tasks(tasks)
+    shards = _shard_tasks_by_pair(tasks, workers)
+    if len(shards) <= 1:
+        return [{
+            "config_path": config_path,
+            "data_dir": data_dir,
+            "tasks": tasks,
+            "timerange": timerange,
+            "trading_mode": trading_mode,
+            "stage": stage,
+            "candle_types": candle_types,
+        }]
+    return [
+        {
+            "config_path": config_path,
+            "data_dir": data_dir,
+            "tasks": shard,
+            "timerange": timerange,
+            "trading_mode": trading_mode,
+            "stage": f"{stage}（分片 {index + 1}/{len(shards)}）",
+            "candle_types": candle_types,
+        }
+        for index, shard in enumerate(shards)
+    ]
 
 
 
@@ -795,22 +859,25 @@ async def download_data_start(bot_id: int, req: DownloadDataRequest):
                 "[Stage2] 已过滤阶段 1 已覆盖的回测周期文件，"
                 f"待下载 {len(trade_tasks)} 个。\n"
             )
-            trade_specs = [
-                {
-                    "config_path": trade_config,
-                    "data_dir": data_dir,
-                    "tasks": [
-                        task
-                        for task in trade_tasks
-                        if task["timeframe"] == timeframe
-                    ],
-                    "timerange": download_timerange,
-                    "trading_mode": trading_mode,
-                    "stage": f"阶段 2/2：{timeframe} 回测周期数据",
-                    "candle_types": ["futures"] if trading_mode == "futures" else None,
-                }
-                for timeframe in trade_timeframes
-            ]
+            trade_specs = []
+            for timeframe in trade_timeframes:
+                tf_tasks = [
+                    task for task in trade_tasks
+                    if task["timeframe"] == timeframe
+                ]
+                trade_specs.extend(
+                    _build_download_specs(
+                        tf_tasks,
+                        config_path=trade_config,
+                        data_dir=data_dir,
+                        timerange=download_timerange,
+                        trading_mode=trading_mode,
+                        stage=f"阶段 2/2：{timeframe} 回测周期数据",
+                        candle_types=(
+                            ["futures"] if trading_mode == "futures" else None
+                        ),
+                    )
+                )
             ok, error = _run_downloads_parallel(trade_specs, run_command)
             if not ok:
                 return {"success": False, "error": error}
@@ -999,18 +1066,21 @@ async def download_data_start(bot_id: int, req: DownloadDataRequest):
         tf_groups: dict[str, list[dict]] = {}
         for task in download_tasks:
             tf_groups.setdefault(task["timeframe"], []).append(task)
-        specs = [
-            {
-                "config_path": config_path,
-                "data_dir": data_dir,
-                "tasks": tasks,
-                "timerange": download_timerange,
-                "trading_mode": trading_mode,
-                "stage": f"下载数据（{timeframe}）",
-                "candle_types": ["futures"] if trading_mode == "futures" else None,
-            }
-            for timeframe, tasks in tf_groups.items()
-        ]
+        specs = []
+        for timeframe, tasks in tf_groups.items():
+            specs.extend(
+                _build_download_specs(
+                    tasks,
+                    config_path=config_path,
+                    data_dir=data_dir,
+                    timerange=download_timerange,
+                    trading_mode=trading_mode,
+                    stage=f"下载数据（{timeframe}）",
+                    candle_types=(
+                        ["futures"] if trading_mode == "futures" else None
+                    ),
+                )
+            )
         ok, error = _run_downloads_parallel(specs, run_command)
         if not ok:
             return {"success": False, "error": error}

@@ -60,3 +60,35 @@ def test_download_workers_for_tasks_adaptive(monkeypatch):
     flat = [t for shard in shards for t in shard]
     assert sorted(t["pair"] for t in flat) == sorted(t["pair"] for t in many)
     assert len(shards) == 3
+
+
+def test_build_download_specs_shards_by_pair_only_with_budget(monkeypatch):
+    from app.api.backtest import _build_download_specs
+    tasks = [
+        {"pair": f"P{i}/USDT:USDT", "timeframe": "5m", "covered": False}
+        for i in range(6)
+    ]
+    common = dict(
+        config_path=Path("cfg.json"),
+        data_dir=Path("data"),
+        timerange="20240101-20240201",
+        trading_mode="futures",
+        stage="下载数据（5m）",
+        candle_types=["futures"],
+    )
+    # 默认权重预算=1：不分片，单 spec 覆盖全部任务
+    monkeypatch.setenv("DCATP_DOWNLOAD_WORKERS", "1")
+    single = _build_download_specs(tasks, **common)
+    assert len(single) == 1
+    assert sorted(t["pair"] for t in single[0]["tasks"]) == sorted(
+        t["pair"] for t in tasks
+    )
+    # 预算放宽到 2：按 pair 分片且不重不漏
+    monkeypatch.setenv("DCATP_DOWNLOAD_WORKERS", "2")
+    split = _build_download_specs(tasks, **common)
+    assert len(split) == 2
+    flat = [t for spec in split for t in spec["tasks"]]
+    assert sorted(t["pair"] for t in flat) == sorted(t["pair"] for t in tasks)
+    assert all("分片" in spec["stage"] for spec in split)
+    # 空任务不生成 spec
+    assert _build_download_specs([], **common) == []
