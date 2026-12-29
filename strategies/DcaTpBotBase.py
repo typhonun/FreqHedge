@@ -76,8 +76,9 @@ from HistoricalScanner import (
     evolve_whitelist,
     historical_direction_scores,
     historical_hedge_scores,
-    historical_funding_rates,
+    historical_funding_rates_prepared,
     load_snapshot_cache,
+    prepare_scan_views,
 )
 import logging
 
@@ -302,6 +303,9 @@ class DcaTpBotBase(IStrategy):
         self._pump_block_logged = set()
         self._historical_universe_frames = None
         self._historical_funding_frames = None
+        self._historical_prepared_views = None
+        self._historical_daily_prepared_views = None
+        self._historical_funding_prepared = None
         self._historical_universe_whitelist = None
         self._historical_universe_ranked = None
         self._historical_universe_scores = None
@@ -1141,7 +1145,28 @@ class DcaTpBotBase(IStrategy):
         frames = self._historical_frames()
         direction = "SHORT" if self._is_short else "LONG"
         funding_frames, funding_seconds = self._historical_funding()
-        rates = historical_funding_rates(funding_frames, now, funding_seconds)
+        # 阶段3：预计算 numpy 时间序列视图，逐 cutoff 走 searchsorted 快速路径，
+        # 与逐币 pandas 过滤路径（_closed_history / historical_funding_rates）结果一致，
+        # 避免回测每个快照对全量 4h/1d/资金费率 DataFrame 反复做布尔过滤。
+        prepared_views = self._historical_prepared_views
+        if prepared_views is None:
+            prepared_views = prepare_scan_views(frames)
+            self._historical_prepared_views = prepared_views
+        daily_prepared = self._historical_daily_prepared_views
+        if daily_prepared is None:
+            daily_prepared = prepare_scan_views(daily_frames) if daily_frames else {}
+            self._historical_daily_prepared_views = daily_prepared
+        funding_prepared = self._historical_funding_prepared
+        if funding_prepared is None:
+            funding_prepared = prepare_scan_views(
+                funding_frames,
+                timeframe_seconds=funding_seconds,
+                need_volume=False,
+            )
+            self._historical_funding_prepared = funding_prepared
+        rates = historical_funding_rates_prepared(
+            funding_prepared, now, timeframe_seconds=funding_seconds
+        )
         if use_scores:
             # 非对冲：普通/最优筛选都保存全池分数表，白名单由策略侧按
             # 实盘同口径逐轮逐步累积演化（持仓钉住、每轮限量新增/替换）
@@ -1154,11 +1179,13 @@ class DcaTpBotBase(IStrategy):
                     funding_rates=rates,
                     mcap_top_n=mcap_top_n,
                     mcap_supplies=mcap_supplies or None,
+                    prepared=prepared_views,
                     keep=keep,
                     min_atr_pct=min_atr_pct,
                     max_hurst=max_hurst,
                     max_adx=max_adx,
                     daily_frames=daily_frames,
+                    daily_prepared=daily_prepared,
                     daily_trend_enable=daily_trend_enable,
                     daily_ema_fast=daily_ema_fast,
                     daily_ema_mid=daily_ema_mid,
@@ -1173,11 +1200,13 @@ class DcaTpBotBase(IStrategy):
                     funding_rates=rates,
                     mcap_top_n=mcap_top_n,
                     mcap_supplies=mcap_supplies or None,
+                    prepared=prepared_views,
                     keep=keep,
                     min_atr_pct=min_atr_pct,
                     max_hurst=max_hurst,
                     max_adx=max_adx,
                     daily_frames=daily_frames,
+                    daily_prepared=daily_prepared,
                     daily_trend_enable=daily_trend_enable,
                     daily_ema_fast=daily_ema_fast,
                     daily_ema_mid=daily_ema_mid,
