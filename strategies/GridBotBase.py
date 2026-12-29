@@ -64,6 +64,7 @@ def _bootstrap_core_path() -> None:
 _bootstrap_core_path()
 
 from freqtrade.persistence import Trade
+from freqtrade.persistence.trade_model import LocalTrade
 from freqtrade.strategy import merge_informative_pair
 from DcaTpBotBase import DcaTpBotBase
 
@@ -706,6 +707,10 @@ class GridBotBase(DcaTpBotBase):
         self._entry_reject_counts = {}
         self._bt_last_candle_time = None
         self._bt_reject_summary_logged = False
+        # 回测已平仓盈亏增量累计（LocalTrade.bt_trades 仅平仓时追加，游标避免每次全量遍历）
+        self._anchor_closed_ref = None
+        self._anchor_closed_idx = 0
+        self._anchor_closed_pnl = 0.0
 
     def bot_start(self, **kwargs) -> None:
         ft_cfg = self.config or {}
@@ -7306,6 +7311,60 @@ class GridBotBase(DcaTpBotBase):
     # 工具函数
     # ============================================================
 
+    def _total_grid_realized_profit(self) -> float:
+        """本方向全部 trade 的 grid_realized_profit 之和（分格口径已实现盈亏）。
+
+        回测（无 DB）：已平仓 trade 在 LocalTrade.bt_trades 仅平仓时追加（追加前
+        order_filled 已完成尾仓结算，故读到的值为终值），用游标增量累计、每笔只读
+        一次；持仓部分实时读取（数量受 max_open_trades 约束）。避免每次调用全量
+        遍历，消除动态金额锚点在高成交数回测下的二次方开销，求和顺序与原全量
+        遍历一致（已平仓在前、持仓在后）。
+        实盘（DB）：保持原全量遍历，口径不变。
+        """
+        want_short = bool(self._is_short)
+        if not getattr(Trade, "use_db", True):
+            try:
+                closed = LocalTrade.bt_trades
+            except Exception:
+                closed = []
+            if getattr(self, "_anchor_closed_ref", None) is not closed:
+                # bt_trades 被重置（新一轮回测会话）→ 游标归零
+                self._anchor_closed_ref = closed
+                self._anchor_closed_idx = 0
+                self._anchor_closed_pnl = 0.0
+            idx = self._anchor_closed_idx
+            total = self._anchor_closed_pnl
+            if len(closed) < idx:
+                idx, total = 0, 0.0
+            while idx < len(closed):
+                t = closed[idx]
+                idx += 1
+                if bool(getattr(t, "is_short", False)) != want_short:
+                    continue
+                try:
+                    total += self._get_float(t, "grid_realized_profit", 0.0)
+                except Exception:
+                    pass
+            self._anchor_closed_idx = idx
+            self._anchor_closed_pnl = total
+            try:
+                open_trades = Trade.get_trades_proxy(is_open=True)
+            except Exception:
+                open_trades = []
+            for t in self._own_side_trades(open_trades):
+                try:
+                    total += self._get_float(t, "grid_realized_profit", 0.0)
+                except Exception:
+                    pass
+            return total
+        total = 0.0
+        for t in self._own_side_trades(Trade.get_trades_proxy()):
+            try:
+                total += self._get_float(t, "grid_realized_profit", 0.0)
+            except Exception:
+                pass
+        return total
+
     def _calc_bot_anchor_equity(self, price: float) -> float:
         """动态金额锚点：初始资金(dry_run_wallet) + 本机器人累计盈亏(分格口径已实现 + 浮动)。
 
@@ -7324,34 +7383,31 @@ class GridBotBase(DcaTpBotBase):
             initial = 0.0
         if not np.isfinite(initial) or initial <= 0:
             return 0.0
-        total_pnl = 0.0
         try:
             # 对冲回测两腿共享 Trade 表：只统计本方向交易，
             # 对齐实盘「本进程 trades（单方向）」口径；同时保证
             # _grid_unrealized_usdt 使用的 self._is_short 与持仓方向一致。
-            trades = self._own_side_trades(Trade.get_trades_proxy())
+            total_pnl = self._total_grid_realized_profit()
+            open_trades = self._own_side_trades(
+                Trade.get_trades_proxy(is_open=True)
+            )
         except Exception:
             return initial
-        for t in trades or []:
+        for t in open_trades or []:
+            # rate 优先用本进程当前价（trade 自带），缺失时用入参 price
+            rate = float(getattr(t, "open_rate", 0) or 0) or float(price or 0)
             try:
-                total_pnl += self._get_float(t, "grid_realized_profit", 0.0)
+                dp_rate = self.dp.current_rate(t.pair) if self.dp else 0
+            except Exception:
+                dp_rate = 0
+            if dp_rate and float(dp_rate) > 0:
+                rate = float(dp_rate)
+            try:
+                u = self._grid_unrealized_usdt(t, rate)
+                if np.isfinite(u):
+                    total_pnl += u
             except Exception:
                 pass
-            if bool(getattr(t, "is_open", True)):
-                # rate 优先用本进程当前价（trade 自带），缺失时用入参 price
-                rate = float(getattr(t, "open_rate", 0) or 0) or float(price or 0)
-                try:
-                    dp_rate = self.dp.current_rate(t.pair) if self.dp else 0
-                except Exception:
-                    dp_rate = 0
-                if dp_rate and float(dp_rate) > 0:
-                    rate = float(dp_rate)
-                try:
-                    u = self._grid_unrealized_usdt(t, rate)
-                    if np.isfinite(u):
-                        total_pnl += u
-                except Exception:
-                    pass
         anchor = initial + total_pnl
         return anchor if np.isfinite(anchor) else initial
 

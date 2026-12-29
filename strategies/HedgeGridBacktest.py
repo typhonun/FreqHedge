@@ -184,12 +184,17 @@ class _HedgeLegWallets:
             total = float((engine.config or {}).get("dry_run_wallet", 0) or 0)
         except (TypeError, ValueError):
             total = 0.0
-        pnl = 0.0
-        for t in self._own_trades():
-            try:
-                pnl += engine._get_float(t, "grid_realized_profit", 0.0)
-            except Exception:
-                pass
+        # 回测下走引擎增量累计（已平仓游标 + 持仓实时），避免每次全量遍历；
+        # 引擎方法不可用/异常时回退原全量遍历，口径不变。
+        try:
+            pnl = engine._total_grid_realized_profit()
+        except Exception:
+            pnl = 0.0
+            for t in self._own_trades():
+                try:
+                    pnl += engine._get_float(t, "grid_realized_profit", 0.0)
+                except Exception:
+                    pass
         return total + pnl
 
     def _leg_used_margin(self) -> float:
