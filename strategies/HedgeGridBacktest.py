@@ -342,6 +342,9 @@ class HedgeGridBacktest(GridBotBase):
         self._combo_active_pair = None
         self._combo_events = []
         self._last_rate = {}
+        # 回测按 K 线桶缓存的持仓聚合（order_filled 时清空失效）
+        self._open_pair_set_cache = {}
+        self._pair_exposure_cache = {}
         # 已平仓盈亏增量累计（LocalTrade.bt_trades 只在平仓时追加，避免每根K线全量遍历）
         self._combo_closed_profit = 0.0
         self._combo_closed_idx = 0
@@ -471,7 +474,7 @@ class HedgeGridBacktest(GridBotBase):
                 continue
         self._combo_closed_idx = idx
 
-    def _hedge_accounting(self):
+    def _hedge_accounting(self, current_time=None):
         """返回 (equity_by_pair, open_pairs, open_counts, open_sides, exposure)。
 
         equity_by_pair = 该对已平仓累计已实现 + 该对持仓 total_profit（浮盈+持仓已实现），
@@ -483,10 +486,7 @@ class HedgeGridBacktest(GridBotBase):
         open_counts = {}
         open_sides = {"long": set(), "short": set()}
         exposure = {}
-        try:
-            open_trades = Trade.get_trades_proxy(is_open=True)
-        except Exception:
-            open_trades = []
+        open_trades = self._open_trades_cached(current_time)
         for trade in open_trades or []:
             try:
                 pair = str(getattr(trade, "pair", "") or "")
@@ -523,23 +523,40 @@ class HedgeGridBacktest(GridBotBase):
         equity_map, _, _, _, _ = self._hedge_accounting()
         return sum(equity_map.values())
 
-    def _combo_open_pair_set(self) -> set:
+    def _combo_open_pair_set(self, current_time=None) -> set:
+        bucket = self._bt_candle_bucket(current_time)
+        cache = getattr(self, "_open_pair_set_cache", None)
+        if cache is None:
+            cache = self._open_pair_set_cache = {}
+        if bucket is not None and bucket in cache:
+            return set(cache[bucket])
         try:
-            return {
+            pairs = {
                 str(t.pair)
-                for t in Trade.get_trades_proxy(is_open=True)
+                for t in self._open_trades_cached(current_time)
                 if getattr(t, "pair", None)
             }
         except Exception:
-            return set()
+            pairs = set()
+        if bucket is not None:
+            cache.clear()
+            cache[bucket] = pairs
+        return set(pairs)
 
-    def _pair_exposure_state(self, pair: str) -> tuple[bool, bool, float, str]:
+    def _pair_exposure_state(self, pair: str, current_time=None) -> tuple[bool, bool, float, str]:
         """当前交易对多空腿是否在仓、净敞口比与超重侧（用于加仓门禁/配对判定）。"""
+        bucket = self._bt_candle_bucket(current_time)
+        cache = getattr(self, "_pair_exposure_cache", None)
+        if cache is None:
+            cache = self._pair_exposure_cache = {}
+        key = (bucket, str(pair))
+        if bucket is not None and key in cache:
+            return cache[key]
         has_long = False
         has_short = False
         long_notional = 0.0
         short_notional = 0.0
-        for trade in self._combo_open_trades() or []:
+        for trade in self._combo_open_trades(current_time) or []:
             if str(getattr(trade, "pair", "") or "") != str(pair):
                 continue
             side = "short" if getattr(trade, "is_short", False) else "long"
@@ -559,13 +576,15 @@ class HedgeGridBacktest(GridBotBase):
             "long" if long_notional > short_notional
             else ("short" if short_notional > long_notional else "")
         )
-        return has_long, has_short, ratio, dominant
+        result = (has_long, has_short, ratio, dominant)
+        if bucket is not None:
+            if cache and next(iter(cache))[0] != bucket:
+                cache.clear()
+            cache[key] = result
+        return result
 
-    def _combo_open_trades(self):
-        try:
-            return Trade.get_trades_proxy(is_open=True)
-        except Exception:
-            return []
+    def _combo_open_trades(self, current_time=None):
+        return self._open_trades_cached(current_time)
 
     def _combo_long_engine(self):
         self._ensure_legs()
@@ -855,7 +874,7 @@ class HedgeGridBacktest(GridBotBase):
     def _portfolio_event_base(self, current_time, equity_map, open_pairs,
                               open_counts, round_profit, *, subtype, mode,
                               target, switch_enabled):
-        open_trades = self._combo_open_trades()
+        open_trades = self._combo_open_trades(current_time)
         per_leg = {}
         for trade in open_trades or []:
             side = "short" if getattr(trade, "is_short", False) else "long"
@@ -1012,7 +1031,7 @@ class HedgeGridBacktest(GridBotBase):
         ):
             return
         self._ensure_legs()
-        equity_map, open_pairs, open_counts, open_sides, _exposure = self._hedge_accounting()
+        equity_map, open_pairs, open_counts, open_sides, _exposure = self._hedge_accounting(current_time)
 
         # 0) 组合强平确认
         if self._portfolio_force_exit:
@@ -1279,7 +1298,7 @@ class HedgeGridBacktest(GridBotBase):
                 logger.info(f"[HedgeGrid] [DBG] {pair} side={side} 拒绝: pair_allowed=False wl={sorted(self._combo_current_whitelist() or [])} t={current_time}")
             return False
         # max_pairs 语义 = 两腿并集同时持有的对冲交易对数上限
-        open_pairs = self._combo_open_pair_set()
+        open_pairs = self._combo_open_pair_set(current_time)
         if pure_hedge_union_cap_blocked(open_pairs, pair, self._max_pairs):
             logger.info(
                 f"[HedgeGrid] 两腿并集持仓已达上限 {self._max_pairs}，拒绝新交易对 {pair}"
@@ -1288,7 +1307,7 @@ class HedgeGridBacktest(GridBotBase):
         # 成对开仓：对侧未持仓时，要求对侧此刻也满足入场条件，避免单腿裸奔
         if self._require_paired_entry:
             pair_key = str(pair)
-            has_long, has_short, _, _ = self._pair_exposure_state(pair_key)
+            has_long, has_short, _, _ = self._pair_exposure_state(pair_key, current_time)
             side_key = str(side or "").lower()
             counterpart = "long" if side_key == "short" else "short"
             counterpart_open = has_short if counterpart == "short" else has_long
@@ -1338,7 +1357,7 @@ class HedgeGridBacktest(GridBotBase):
         # 强制配对/净敞口带：单腿状态或超重侧禁止继续加仓（对侧仍可开仓/减仓）
         if self._net_exposure_band > 0:
             pair_key = str(getattr(trade, "pair", ""))
-            has_long, has_short, ratio, dominant = self._pair_exposure_state(pair_key)
+            has_long, has_short, ratio, dominant = self._pair_exposure_state(pair_key, current_time)
             side = "short" if getattr(trade, "is_short", False) else "long"
             if not (has_long and has_short):
                 logger.info(f"[HedgeGrid] 🛡 单腿状态禁止加仓 | {pair_key} side={side}")
@@ -1374,6 +1393,14 @@ class HedgeGridBacktest(GridBotBase):
 
     def order_filled(self, pair, trade, order, current_time, **kwargs):
         self._ensure_legs()
+        # 成交改变两腿共享 Trade 表的持仓集合：清空父/双腿本 K 线持仓聚合缓存
+        self._open_agg_cache.clear()
+        self._open_pair_set_cache.clear()
+        self._pair_exposure_cache.clear()
+        for engine in self._hedge_legs.values():
+            leg_cache = getattr(engine, "_open_agg_cache", None)
+            if leg_cache is not None:
+                leg_cache.clear()
         try:
             price = getattr(order, "safe_price", None) or getattr(order, "average", None)
             if price:

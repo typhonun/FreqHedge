@@ -711,6 +711,8 @@ class GridBotBase(DcaTpBotBase):
         self._anchor_closed_ref = None
         self._anchor_closed_idx = 0
         self._anchor_closed_pnl = 0.0
+        # 回测按 K 线桶缓存的持仓列表（order_filled 时清空失效）
+        self._open_agg_cache = {}
 
     def bot_start(self, **kwargs) -> None:
         ft_cfg = self.config or {}
@@ -901,6 +903,44 @@ class GridBotBase(DcaTpBotBase):
     def _is_backtesting(self) -> bool:
         runmode = (self.config or {}).get("runmode")
         return getattr(runmode, "value", runmode) in ("backtest", "hyperopt")
+
+    def _bt_candle_bucket(self, current_time):
+        """回测按 K 线分桶的整数 key；非回测/无时间返回 None。"""
+        if not self._is_backtesting() or current_time is None:
+            return None
+        try:
+            ts = pd.Timestamp(current_time)
+            tf_seconds = max(1, int(self._timeframe_seconds()))
+            return int(ts.timestamp() // tf_seconds)
+        except Exception:
+            return None
+
+    def _open_trades_cached(self, current_time=None):
+        """当前持仓 trade 列表（回测按 K 线桶缓存，成交时失效）。
+
+        回测同一根 K 线内 confirm/adjust/exit/tick 多次查询持仓时复用同一份列表，
+        避免重复构建 get_trades_proxy(is_open=True)；回测所有成交都会触发
+        order_filled 清空缓存，持仓集合变化后必然重查，口径与实时查询一致。
+        非回测或无 current_time 时直接实时查询，不缓存。
+        """
+        bucket = self._bt_candle_bucket(current_time)
+        cache = getattr(self, "_open_agg_cache", None)
+        if cache is None:
+            cache = self._open_agg_cache = {}
+        if bucket is None:
+            try:
+                return list(Trade.get_trades_proxy(is_open=True))
+            except Exception:
+                return []
+        if bucket in cache:
+            return cache[bucket]
+        try:
+            trades = list(Trade.get_trades_proxy(is_open=True))
+        except Exception:
+            trades = []
+        cache.clear()
+        cache[bucket] = trades
+        return trades
 
     # ── 阶段3：回测配置缓存与 analyzed dataframe numpy 视图 ──────
     # 配置在回测期间不变，解析一次缓存；实盘保持动态读取（热更新）。
@@ -1624,6 +1664,7 @@ class GridBotBase(DcaTpBotBase):
 
             # 回测时截断到current_time之前的数据
             if self._is_backtesting() and current_time is not None and "date" in df:
+                idx = None
                 try:
                     ts = pd.Timestamp(current_time)
                     ts = ts.tz_localize("UTC") if ts.tzinfo is None else ts.tz_convert("UTC")
@@ -1632,14 +1673,16 @@ class GridBotBase(DcaTpBotBase):
                         dates = pd.to_datetime(dates, utc=True, errors="coerce")
                     limit = ts - pd.Timedelta(seconds=self._timeframe_seconds())
                     idx = int(dates.searchsorted(limit, side="right"))
-                    df = df.iloc[:idx] if idx > 0 else None
-                    if df is None or df.empty:
-                        return 0.0
                 except Exception:
-                    pass
+                    idx = None
+                if idx is not None:
+                    if idx <= 0:
+                        return 0.0
+                    # 直接按位置取收盘价，避免 df.iloc[:idx] 复制整段前缀（O(n) 切片）
+                    return float(df['close'].iat[idx - 1])
 
             # 使用最后一根K线的收盘价
-            return float(df['close'].iloc[-1])
+            return float(df['close'].iat[-1])
         except Exception:
             return 0.0
 
@@ -3479,10 +3522,7 @@ class GridBotBase(DcaTpBotBase):
         cfg = self._elastic_slots_cfg()
         if not cfg:
             return 0
-        try:
-            trades = list(Trade.get_open_trades())
-        except Exception:
-            return 0
+        trades = self._open_trades_cached(current_time)
         try:
             now_ts = (
                 float(pd.Timestamp(current_time).timestamp())
@@ -3960,10 +4000,7 @@ class GridBotBase(DcaTpBotBase):
         cfg = self._elastic_slots_cfg()
         if not cfg:
             return "normal"
-        try:
-            open_count = len(Trade.get_open_trades())
-        except Exception:
-            open_count = 0
+        open_count = len(self._open_trades_cached(current_time))
         if open_count < cfg["base"]:
             return "normal"
 
@@ -5180,10 +5217,10 @@ class GridBotBase(DcaTpBotBase):
                 hedge_immediate and self._hedge_reentry_pending_for(pair, current_time)
             )
 
-            try:
-                open_trades = list(Trade.get_trades_proxy(pair=pair, is_open=True))
-            except Exception:
-                open_trades = []
+            open_trades = [
+                t for t in self._open_trades_cached(current_time)
+                if getattr(t, "pair", None) == pair
+            ]
             same_side_open = any(
                 bool(getattr(t, "is_short", False)) == bool(self._is_short)
                 for t in open_trades
@@ -6335,6 +6372,8 @@ class GridBotBase(DcaTpBotBase):
     # 订单成交回调
     # ============================================================
     def order_filled(self, pair, trade, order, current_time, **kwargs):
+        # 成交会改变持仓集合/数量，清空本 K 线持仓缓存，后续查询重新取实时持仓
+        self._open_agg_cache.clear()
         try:
             super().order_filled(pair, trade, order, current_time, **kwargs)
         except Exception:
