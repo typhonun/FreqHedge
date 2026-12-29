@@ -139,6 +139,7 @@
       :initial-entry-max-range-pos-long="scannerFilters.entryMaxRangePosLong"
       :initial-entry-min-range-pos-short="scannerFilters.entryMinRangePosShort"
       :initial-per-round-batch="scannerFilters.perRoundBatch"
+      :initial-dynamic-whitelist-interval-hours="scannerFilters.dynamicWhitelistIntervalHours"
       :initial-swap-min-score-gain="scannerFilters.swapMinScoreGain"
       :initial-evict-stale-rounds="scannerFilters.evictStaleRounds"
       :initial-evict-hysteresis="scannerFilters.evictHysteresis"
@@ -252,6 +253,7 @@ const scannerFilters = computed(() => {
     entryMaxRangePosLong: Math.min(1, Math.max(0, Number(config.entry_max_range_pos_long ?? 0.85) || 0)),
     entryMinRangePosShort: Math.min(1, Math.max(0, Number(config.entry_min_range_pos_short ?? 0.15) || 0)),
     perRoundBatch: Math.max(0, Number(config.scanner_per_round_batch ?? 0) || 0),
+    dynamicWhitelistIntervalHours: Math.max(0, Math.min(24, Math.round(Number(config.dynamic_whitelist_interval_hours ?? 2) || 0))),
     swapMinScoreGain: Math.max(0, Number(config.scanner_swap_min_score_gain ?? 5) || 0),
     evictStaleRounds: Math.max(0, Math.round(Number(config.scanner_evict_stale_rounds ?? 2) || 0)),
     evictHysteresis: Math.max(0, Number(config.scanner_evict_hysteresis ?? 5) || 0),

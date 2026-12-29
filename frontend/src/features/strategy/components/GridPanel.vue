@@ -644,7 +644,7 @@
           </el-form-item>
         </div>
 
-        <!-- 行2（多因子非对冲）：平仓换币 + 定时刷新 + 换币评分增益 -->
+        <!-- 行2（多因子非对冲）：平仓换币 -->
         <div v-if="isScanner && !isHedgeMode" class="form-row">
           <el-form-item label="平仓换币" class="form-item-half">
             <div class="input-with-icon">
@@ -656,40 +656,6 @@
                   本开关决定移出后是否立即全池扫描补位：<br/>
                   开 = 立刻换币扫描补位；关 = 只移出，等待后续开仓信号/定向补扫自然补位。
                 </template>
-                <el-icon class="section-label__info"><InfoFilled /></el-icon>
-              </el-tooltip>
-            </div>
-          </el-form-item>
-          <el-form-item label="定时刷新间隔(h)" class="form-item-half">
-            <div class="input-with-icon">
-              <el-input-number
-                v-model="config.grid.dynamic_whitelist_interval_hours"
-                :min="0" :max="24" :step="1" :precision="0"
-                controls-position="right" class="num-input"
-              />
-              <el-tooltip placement="top" effect="dark">
-                <template #content>
-                  候选池定时兜底刷新间隔（小时）；<br/>
-                  兜底刷新：信号驱动为主，定时仅作评分/候选池兜底；0=仅平仓/信号触发；<br/>
-                  满仓自动降频：持仓槽位已满时刷新间隔 ×3，避免备选成员无意义高频替换。<br/>
-                  候选池容量 = 最大持仓数 × 3（候选≠必开仓，开仓仍受评分/信号/位置/槽位门禁）。
-                </template>
-                <el-icon class="section-label__info"><InfoFilled /></el-icon>
-              </el-tooltip>
-            </div>
-          </el-form-item>
-        </div>
-
-        <!-- 多因子非对冲：换币评分增益（替换未持仓成员的最小增益门） -->
-        <div v-if="isScanner && !isHedgeMode" class="form-row">
-          <el-form-item label="换币评分增益" class="form-item-half">
-            <div class="input-with-icon">
-              <el-input-number
-                v-model="config.grid.scanner_swap_min_score_gain"
-                :min="0" :max="100" :step="1" :precision="1"
-                :controls="false" class="num-input"
-              />
-              <el-tooltip placement="top" effect="dark" content="替换未持仓白名单成员时，新候选评分须高出被替换者至少该增益才换币；0=关闭。避免分数微小抖动造成高频换手">
                 <el-icon class="section-label__info"><InfoFilled /></el-icon>
               </el-tooltip>
             </div>

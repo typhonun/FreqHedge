@@ -740,6 +740,10 @@ export function useBotSaveFlow(deps) {
       100,
       Math.max(0, Number(filters.optimalMinScore ?? scannerFilters.value.optimalMinScore ?? 55))
     )
+    // 位置过滤参数对齐多空侧：做多只写做多上限，做空只写做空下限，双向都写
+    const scanDir = String(botBaseInfo.value.direction || '').toLowerCase()
+    const writeLongPos = scanDir !== 'short'
+    const writeShortPos = scanDir !== 'long'
     if (strategyType.value === 'grid') {
       if (strategyConfig.grid) {
         strategyConfig.grid.scanner_volume_top_n = volumeTopN
@@ -749,10 +753,15 @@ export function useBotSaveFlow(deps) {
         strategyConfig.grid.scanner_min_atr_pct = Math.max(0, Number(filters.minAtrPct ?? 3) || 0)
         strategyConfig.grid.scanner_max_hurst = Number(filters.maxHurst ?? 0.65) || 0
         strategyConfig.grid.scanner_max_adx = Math.max(0, Number(filters.maxAdx ?? 0) || 0)
-        strategyConfig.grid.entry_max_range_pos_long = Math.min(1, Math.max(0, Number(filters.entryMaxRangePosLong ?? 0.85) || 0))
-        strategyConfig.grid.entry_min_range_pos_short = Math.min(1, Math.max(0, Number(filters.entryMinRangePosShort ?? 0.15) || 0))
+        if (writeLongPos) {
+          strategyConfig.grid.entry_max_range_pos_long = Math.min(1, Math.max(0, Number(filters.entryMaxRangePosLong ?? 0.85) || 0))
+        }
+        if (writeShortPos) {
+          strategyConfig.grid.entry_min_range_pos_short = Math.min(1, Math.max(0, Number(filters.entryMinRangePosShort ?? 0.15) || 0))
+        }
         strategyConfig.grid.scanner_per_round_batch = Math.max(0, Number(filters.perRoundBatch ?? 0) || 0)
-        strategyConfig.grid.scanner_swap_min_score_gain = Math.max(0, Number(filters.swapMinScoreGain ?? 5) || 0)
+        strategyConfig.grid.dynamic_whitelist_interval_hours = Math.max(0, Math.min(24, Math.round(Number(filters.dynamicWhitelistIntervalHours ?? strategyConfig.grid.dynamic_whitelist_interval_hours ?? 2) || 0)))
+        strategyConfig.grid.scanner_swap_min_score_gain = Math.max(0, Number(filters.swapMinScoreGain ?? strategyConfig.grid.scanner_swap_min_score_gain ?? 5) || 0)
         strategyConfig.grid.scanner_evict_stale_rounds = Math.max(0, Math.round(Number(filters.evictStaleRounds ?? 2) || 0))
         strategyConfig.grid.scanner_evict_hysteresis = Math.max(0, Number(filters.evictHysteresis ?? 5) || 0)
       }
@@ -767,10 +776,15 @@ export function useBotSaveFlow(deps) {
       strategyConfig.pair_switch.scanner_min_atr_pct = Math.max(0, Number(filters.minAtrPct ?? 3) || 0)
       strategyConfig.pair_switch.scanner_max_hurst = Number(filters.maxHurst ?? 0.65) || 0
       strategyConfig.pair_switch.scanner_max_adx = Math.max(0, Number(filters.maxAdx ?? 0) || 0)
-      strategyConfig.pair_switch.entry_max_range_pos_long = Math.min(1, Math.max(0, Number(filters.entryMaxRangePosLong ?? 0.85) || 0))
-      strategyConfig.pair_switch.entry_min_range_pos_short = Math.min(1, Math.max(0, Number(filters.entryMinRangePosShort ?? 0.15) || 0))
+      if (writeLongPos) {
+        strategyConfig.pair_switch.entry_max_range_pos_long = Math.min(1, Math.max(0, Number(filters.entryMaxRangePosLong ?? 0.85) || 0))
+      }
+      if (writeShortPos) {
+        strategyConfig.pair_switch.entry_min_range_pos_short = Math.min(1, Math.max(0, Number(filters.entryMinRangePosShort ?? 0.15) || 0))
+      }
       strategyConfig.pair_switch.scanner_per_round_batch = Math.max(0, Number(filters.perRoundBatch ?? 0) || 0)
-      strategyConfig.pair_switch.scanner_swap_min_score_gain = Math.max(0, Number(filters.swapMinScoreGain ?? 5) || 0)
+      strategyConfig.pair_switch.dynamic_whitelist_interval_hours = Math.max(0, Math.min(24, Math.round(Number(filters.dynamicWhitelistIntervalHours ?? strategyConfig.pair_switch.dynamic_whitelist_interval_hours ?? 2) || 0)))
+      strategyConfig.pair_switch.scanner_swap_min_score_gain = Math.max(0, Number(filters.swapMinScoreGain ?? strategyConfig.pair_switch.scanner_swap_min_score_gain ?? 5) || 0)
       strategyConfig.pair_switch.scanner_evict_stale_rounds = Math.max(0, Math.round(Number(filters.evictStaleRounds ?? 2) || 0))
       strategyConfig.pair_switch.scanner_evict_hysteresis = Math.max(0, Number(filters.evictHysteresis ?? 5) || 0)
     }

@@ -62,26 +62,36 @@
             v-model="optimalMinScore" :min="0" :max="100"
             size="small" controls-position="right" class="num-input short"
           />
-          <span class="field-label">做多位置上限</span>
-          <el-input-number
-            v-model="entryMaxRangePosLong" :min="0" :max="1" :step="0.05"
-            size="small" controls-position="right" class="num-input short"
-          />
-          <span class="field-label">做空位置下限</span>
-          <el-input-number
-            v-model="entryMinRangePosShort" :min="0" :max="1" :step="0.05"
-            size="small" controls-position="right" class="num-input short"
-          />
+          <template v-if="showLong">
+            <span class="field-label">做多位置上限</span>
+            <el-input-number
+              v-model="entryMaxRangePosLong" :min="0" :max="1" :step="0.05"
+              size="small" controls-position="right" class="num-input short"
+            />
+          </template>
+          <template v-if="showShort">
+            <span class="field-label">做空位置下限</span>
+            <el-input-number
+              v-model="entryMinRangePosShort" :min="0" :max="1" :step="0.05"
+              size="small" controls-position="right" class="num-input short"
+            />
+          </template>
         </div>
         <div class="accumulate-row">
-          <span class="field-label">换币最小增益（0 关闭）</span>
+          <span class="field-label">定时刷新间隔(h)</span>
+          <el-input-number
+            v-model="dynamicWhitelistIntervalHours" :min="0" :max="24" :step="1" :precision="0"
+            size="small" controls-position="right" class="num-input short"
+          />
+          <span class="field-label">换币评分增益（0 关闭）</span>
           <el-input-number
             v-model="swapMinScoreGain" :min="0" :max="100" :step="1" :precision="1"
             size="small" controls-position="right" class="num-input short"
           />
         </div>
         <div class="filter-hint">
-          换币最小增益：替换未持仓成员时新候选须高出被替换者至少该分值，避免抖动换手；<br/>
+          定时刷新间隔：候选池定时兜底刷新间隔（小时），兜底刷新（信号驱动为主）、0=仅平仓/信号触发、满仓自动降频（间隔×3）；<br/>
+          换币评分增益：替换未持仓成员时新候选须高出被替换者至少该分值，避免抖动换手；<br/>
           多因子模式内置信号驱动：候选池常驻评分，开仓信号出现即按评分准入，评分过期/缺失时自动定向补扫。<br/>
           预览列出全部达标候选，实际入选受白名单容量限制（最大持仓数 × 3）。<br/>
           每轮新增/替换、未持仓淘汰轮数、滞回容差为高级内部参数，已按默认值内置（0=自动/按默认），仍可通过配置文件覆盖。
@@ -227,6 +237,7 @@ const props = defineProps({
   initialEntryMaxRangePosLong: { type: Number, default: 0.85 },
   initialEntryMinRangePosShort: { type: Number, default: 0.15 },
   initialPerRoundBatch: { type: Number, default: 0 },
+  initialDynamicWhitelistIntervalHours: { type: Number, default: 2 },
   initialSwapMinScoreGain: { type: Number, default: 5 },
   initialEvictStaleRounds: { type: Number, default: 2 },
   initialEvictHysteresis: { type: Number, default: 5 },
@@ -267,6 +278,11 @@ const entryMinRangePosShort = ref(
 )
 const perRoundBatch = ref(
   Number.isFinite(Number(props.initialPerRoundBatch)) ? Number(props.initialPerRoundBatch) : 0
+)
+const dynamicWhitelistIntervalHours = ref(
+  Number.isFinite(Number(props.initialDynamicWhitelistIntervalHours))
+    ? Number(props.initialDynamicWhitelistIntervalHours)
+    : 2
 )
 const swapMinScoreGain = ref(
   Number.isFinite(Number(props.initialSwapMinScoreGain)) ? Number(props.initialSwapMinScoreGain) : 5
@@ -324,6 +340,12 @@ watch(
   () => props.initialPerRoundBatch,
   (v) => {
     perRoundBatch.value = Number.isFinite(Number(v)) ? Number(v) : 0
+  }
+)
+watch(
+  () => props.initialDynamicWhitelistIntervalHours,
+  (v) => {
+    dynamicWhitelistIntervalHours.value = Number.isFinite(Number(v)) ? Number(v) : 2
   }
 )
 watch(
@@ -422,6 +444,7 @@ const confirm = () => {
       entryMaxRangePosLong: Math.min(1, Math.max(0, Number(entryMaxRangePosLong.value) || 0)),
       entryMinRangePosShort: Math.min(1, Math.max(0, Number(entryMinRangePosShort.value) || 0)),
       perRoundBatch: Math.max(0, Number(perRoundBatch.value) || 0),
+      dynamicWhitelistIntervalHours: Math.max(0, Math.min(24, Math.round(Number(dynamicWhitelistIntervalHours.value) || 0))),
       swapMinScoreGain: Math.max(0, Number(swapMinScoreGain.value) || 0),
       evictStaleRounds: Math.max(0, Math.round(Number(evictStaleRounds.value) || 0)),
       evictHysteresis: Math.max(0, Number(evictHysteresis.value) || 0),
