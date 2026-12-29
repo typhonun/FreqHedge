@@ -4393,6 +4393,7 @@ class GridBotBase(DcaTpBotBase):
             return
         if not self._hedge_group() or not pair:
             return
+        from core.config_manager import ConfigManager
         try:
             ConfigManager.set_bot_kv(
                 self._hedge_entry_ready_kv_key(pair),
@@ -4405,48 +4406,88 @@ class GridBotBase(DcaTpBotBase):
                     "open": bool(open_flag),
                 },
             )
-        except Exception:
-            pass
+        except Exception as e:
+            now = time.time()
+            last = getattr(self, "_hedge_ready_kv_err_ts", 0.0)
+            if now - last > 60.0:
+                self._hedge_ready_kv_err_ts = now
+                logger.warning(
+                    f"{GRID_TAG} [{pair}] side={self._side_str} "
+                    f"hedge_ready KV 写入失败（对侧将视为不可入场）: {e}"
+                )
 
     def _hedge_entry_ready_snapshot(self, pair, rate, current_time):
         """本腿此刻是否可入场（轻量门禁，无区间平移等副作用）→ (ready, open)。"""
+        why = ""
         try:
             if self._is_whitelist_scanning() or self._is_hedge_switch_pending(pair):
-                return False, False
-            if not self._is_pair_in_whitelist(pair):
-                return False, False
-            if self._data_is_stale(pair, current_time):
-                return False, False
+                why = "whitelist_scanning_or_switch_pending"
+            elif not self._is_pair_in_whitelist(pair):
+                why = "not_in_whitelist"
+            elif self._data_is_stale(pair, current_time):
+                why = "stale_data"
+            else:
+                try:
+                    open_trades = list(Trade.get_trades_proxy(pair=pair, is_open=True))
+                except Exception:
+                    open_trades = []
+                same_side_open = any(
+                    bool(getattr(t, "is_short", False)) == bool(self._is_short)
+                    for t in open_trades
+                )
+                if same_side_open:
+                    return False, True
+                shared = self._get_hedge_shared_bounds(pair)
+                if shared:
+                    lo, hi = shared
+                    if not pure_hedge_entry_range_ok(False, lo, hi, rate):
+                        why = f"shared_bounds_out_of_range rate={rate} bounds=[{lo},{hi}]"
+                if not why:
+                    planned_stake = self._calc_grid_amount(trade=None, price=rate)
+                    if self._grid_margin_limit_block(pair, None, rate, planned_stake):
+                        why = "margin_limit"
+                    elif self._elastic_slot_state(pair, current_time) == "blocked":
+                        why = "elastic_slot_blocked"
+                    else:
+                        return True, False
             try:
-                open_trades = list(Trade.get_trades_proxy(pair=pair, is_open=True))
+                if _os.environ.get("GRID_CONFIRM_DEBUG") == "1":
+                    logger.info(
+                        f"{GRID_TAG} [{pair}] side={self._side_str} "
+                        f"hedge_ready=False reason={why or 'unknown'}"
+                    )
             except Exception:
-                open_trades = []
-            same_side_open = any(
-                bool(getattr(t, "is_short", False)) == bool(self._is_short)
-                for t in open_trades
-            )
-            if same_side_open:
-                return False, True
-            shared = self._get_hedge_shared_bounds(pair)
-            if shared:
-                lo, hi = shared
-                if not pure_hedge_entry_range_ok(False, lo, hi, rate):
-                    return False, False
-            planned_stake = self._calc_grid_amount(trade=None, price=rate)
-            if self._grid_margin_limit_block(pair, None, rate, planned_stake):
-                return False, False
-            if self._elastic_slot_state(pair, current_time) == "blocked":
-                return False, False
-            return True, False
-        except Exception:
+                pass
+            return False, False
+        except Exception as e:
+            try:
+                if _os.environ.get("GRID_CONFIRM_DEBUG") == "1":
+                    logger.info(
+                        f"{GRID_TAG} [{pair}] side={self._side_str} "
+                        f"hedge_ready=False reason=exception:{e}"
+                    )
+            except Exception:
+                pass
             return False, False
 
     def _maybe_publish_hedge_entry_readiness(self, current_time):
-        if self._is_backtesting() or not self._hedge_shared_bounds_enabled():
+        if self._is_backtesting():
             return
-        if not self._hedge_group():
+        if not self._hedge_shared_bounds_enabled() or not self._hedge_group():
+            now_ts = time.time()
+            if now_ts - getattr(self, "_hedge_ready_gate_off_ts", 0.0) > 300.0:
+                self._hedge_ready_gate_off_ts = now_ts
+                logger.info(
+                    f"{GRID_TAG} side={self._side_str} hedge_ready publish 跳过: "
+                    f"hedge_mode={self._grid_cfg().get('hedge_mode') if isinstance(self._grid_cfg(), dict) else '?'} "
+                    f"hedge_group={self._hedge_group()!r}"
+                )
             return
         candle_str = self._get_candle_str(current_time)
+        try:
+            _dbg = _os.environ.get("GRID_CONFIRM_DEBUG") == "1"
+        except Exception:
+            _dbg = False
         try:
             pairs = list(self._get_effective_whitelist() or [])
         except Exception:
@@ -4458,17 +4499,41 @@ class GridBotBase(DcaTpBotBase):
                 )
             except Exception:
                 pairs = []
+        if not pairs:
+            now_ts = time.time()
+            if now_ts - getattr(self, "_hedge_ready_empty_wl_ts", 0.0) > 300.0:
+                self._hedge_ready_empty_wl_ts = now_ts
+                logger.info(
+                    f"{GRID_TAG} side={self._side_str} hedge_ready publish: "
+                    f"白名单为空，本腿不发布任何就绪记录"
+                )
+        skip_logged = getattr(self, "_hedge_ready_skip_logged", None)
+        if skip_logged is None:
+            skip_logged = self._hedge_ready_skip_logged = {}
         for pair in pairs:
             if self._hedge_ready_published.get(pair) == candle_str:
                 continue
             try:
                 df, _ = self.dp.get_analyzed_dataframe(pair, self.timeframe)
                 if df is None or df.empty:
+                    if skip_logged.get(pair) != candle_str:
+                        skip_logged[pair] = candle_str
+                        logger.info(
+                            f"{GRID_TAG} [{pair}] side={self._side_str} "
+                            f"hedge_ready publish skip: dp 无数据"
+                            f"（检查 freqtrade config pair_whitelist 是否覆盖该 pair）"
+                        )
                     continue
                 rate = float(df.iloc[-1].get("close") or 0.0)
                 if rate <= 0:
                     continue
-            except Exception:
+            except Exception as e:
+                if skip_logged.get(pair) != candle_str:
+                    skip_logged[pair] = candle_str
+                    logger.info(
+                        f"{GRID_TAG} [{pair}] side={self._side_str} "
+                        f"hedge_ready publish skip: dp 异常 {e}"
+                    )
                 continue
             ready, open_flag = self._hedge_entry_ready_snapshot(pair, rate, current_time)
             self._publish_hedge_entry_readiness(pair, candle_str, ready, open_flag)
@@ -4478,7 +4543,9 @@ class GridBotBase(DcaTpBotBase):
         if not self._hedge_shared_bounds_enabled() or not self._hedge_group():
             return True
         peer_side = self._hedge_peer_side()
+        record = None
         try:
+            from core.config_manager import ConfigManager
             record = ConfigManager.get_bot_kv(
                 self._hedge_entry_ready_kv_key(pair, side=peer_side)
             )
@@ -4490,8 +4557,26 @@ class GridBotBase(DcaTpBotBase):
         if counterpart_open:
             return True
         if not known:
+            try:
+                if _os.environ.get("GRID_CONFIRM_DEBUG") == "1":
+                    logger.info(
+                        f"{GRID_TAG} [{pair}] side={self._side_str} peer_probe: "
+                        f"对侧({peer_side})无就绪记录/已过期 record={record} "
+                        f"candle={candle_str} → 拒绝"
+                    )
+            except Exception:
+                pass
             return False
-        return pure_hedge_paired_entry_allowed(True, False, counterpart_ok)
+        ok = pure_hedge_paired_entry_allowed(True, False, counterpart_ok)
+        try:
+            if not ok and _os.environ.get("GRID_CONFIRM_DEBUG") == "1":
+                logger.info(
+                    f"{GRID_TAG} [{pair}] side={self._side_str} peer_probe: "
+                    f"对侧({peer_side})ready=False record={record} → 拒绝"
+                )
+        except Exception:
+            pass
+        return ok
 
     def _current_full_reduce_reason(self, trade) -> str:
         """整笔平仓原因：时间止损/对冲逆势护栏输出独立标签，便于报告区分。"""

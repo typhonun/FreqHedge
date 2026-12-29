@@ -471,7 +471,37 @@ class ConfigService:
         pairs = [
             pair for pair in pairs if isinstance(pair, str) and pair
         ]
-        if not pairs and pair_sel == "scanner":
+        if not pairs and pair_sel == "hedge":
+            # 对冲模式白名单由 hedge_group_whitelist_{组} 快照动态下发，但
+            # freqtrade StaticPairList 仍需至少一个交易对才能启动。优先用组
+            # 快照做启动白名单：dp 只分析该列表内的 pair，而两腿成对开仓的
+            # 就绪探测依赖 dp 数据，空列表会导致永远无法发布就绪记录。
+            hedge_grid = (
+                (strategy_params or {}).get("grid")
+                if isinstance(strategy_params, dict)
+                else None
+            )
+            grp = str((hedge_grid or {}).get("hedge_group") or "")
+            if grp:
+                try:
+                    from app.db import get_conn as _get_kv_conn
+                    conn = _get_kv_conn()
+                    try:
+                        row = conn.execute(
+                            "SELECT value FROM bot_kv WHERE key=?",
+                            (f"hedge_group_whitelist_{grp}",),
+                        ).fetchone()
+                    finally:
+                        conn.close()
+                    if row is not None:
+                        snap_raw = row["value"] if hasattr(row, "keys") else row[0]
+                        snap = json.loads(snap_raw) if snap_raw else None
+                        wl = snap.get("whitelist") if isinstance(snap, dict) else None
+                        if isinstance(wl, list):
+                            pairs = [p for p in wl if isinstance(p, str) and p]
+                except Exception as e:
+                    print(f"[config] 读取对冲组白名单快照失败 group={grp}: {e}")
+        if not pairs and pair_sel in ("scanner", "hedge"):
             # Freqtrade's StaticPairList requires at least one configured symbol.
             # The strategy-side empty whitelist state blocks this bootstrap pair
             # until the dynamic scanner publishes real candidates.

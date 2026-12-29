@@ -23,6 +23,7 @@ from app.services.bot_validation import (
     _normalize_scanner_direction_targets,
     _normalize_manual_grid_config,
     _clear_manual_grid_kv,
+    _seed_hedge_group_whitelist,
     _validate_grid_capital,
     _pair_side_occupancy,
     _bot_scope,
@@ -333,6 +334,7 @@ async def create_bot(payload: BotPayload):
     try:
         ConfigService.generate_configs(bot["id"], data)
         _initialize_empty_scanner_whitelist(bot["id"], data)
+        _seed_hedge_group_whitelist(data)
         _clear_manual_grid_kv(bot["id"], data)
     except Exception as e:
         print(f"[API] create_bot 配置生成失败，回滚新建记录 bot={bot['id']}: {e}")
@@ -360,6 +362,7 @@ async def update_bot(bot_id: int, payload: BotPayload):
             raise HTTPException(404, "bot not found")
         ConfigService.generate_configs(bot_id, data)
         _initialize_empty_scanner_whitelist(bot_id, data)
+        _seed_hedge_group_whitelist(data)
         _clear_manual_grid_kv(bot_id, data, previous_bot)
     except Exception as e:
         if previous_row:

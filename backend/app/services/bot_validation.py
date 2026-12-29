@@ -48,6 +48,52 @@ def _initialize_empty_scanner_whitelist(bot_id: int, data: dict):
                     ConfigManager.set_bot_kv(key, None)
 
 
+def _seed_hedge_group_whitelist(data: dict):
+    """对冲组白名单快照兜底：手选交易对保存时与组快照完全不相交则重建。
+
+    组名由机器人名推导，重建同名组会命中旧快照（如"未命名机器人"），
+    导致策略侧 _get_effective_whitelist 永远返回旧名单、手选 pair 被静默拦截。
+    仅当快照缺失/损坏或与手选 pair 完全不相交时写入，避免覆盖扫描演化出的名单。
+    """
+    base = data.get("base") or {}
+    grid = ((data.get("gridConfig") or {}).get("grid") or {})
+    if not (base.get("pairSelectionMode") == "hedge" or grid.get("hedge_mode")):
+        return
+    pairs = []
+    for item in base.get("pair") or []:
+        name = item.get("name") if isinstance(item, dict) else item
+        if isinstance(name, str) and name:
+            pairs.append(name)
+    pairs = list(dict.fromkeys(pairs))
+    if not pairs:
+        return
+    group = str(grid.get("hedge_group") or "").strip()
+    if not group:
+        return
+    key = f"hedge_group_whitelist_{group}"
+    try:
+        snap = ConfigManager.get_bot_kv(key)
+        if isinstance(snap, dict):
+            current = [str(p) for p in (snap.get("whitelist") or []) if p]
+            if current and set(current) & set(pairs):
+                return
+        import time as _time
+        ConfigManager.set_bot_kv(key, {
+            "whitelist": pairs,
+            "updated_at": _time.time(),
+            "source": "manual_save",
+            "last_scan_result": "seeded",
+            "open_pairs": [],
+            "added_pairs": [],
+            "removed_pairs": [],
+            "closed_pair": "",
+            "blocked_reason": "",
+        })
+        print(f"[hedge] 组白名单快照已按手选 pair 重建 group={group} pairs={pairs}")
+    except Exception as e:
+        print(f"[hedge] 组白名单快照重建失败 group={group}（非致命）: {e}")
+
+
 def _is_manual_grid_payload(data: dict) -> bool:
     """判断本次保存是否手动网格：显式 manual，或没有 scanner/hedge 标记的普通网格。"""
     base = data.get("base") or {}
