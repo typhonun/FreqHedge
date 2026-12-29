@@ -23,59 +23,38 @@
       </div>
 
       <div class="control-block">
-        <div class="block-title">目标筛选数量{{ directionHint }}</div>
-        <div class="fields">
-          <div class="field" v-if="showLong">
-            <span class="field-label">做多</span>
-            <el-input-number
-              v-model="longCount" :min="0" :max="10"
-              size="small" controls-position="right" class="num-input short"
-            />
-          </div>
-          <div class="field" v-if="showShort">
-            <span class="field-label">做空</span>
-            <el-input-number
-              v-model="shortCount" :min="0" :max="10"
-              size="small" controls-position="right" class="num-input short"
-            />
-          </div>
-          <el-button type="primary" :loading="loading" @click="startScan" class="scan-btn">
-            {{ loading ? '扫描中...' : '立即扫描' }}
-          </el-button>
-        </div>
-        <div class="accumulate-row">
-          <el-checkbox v-model="accumulate" size="small">
-            最优筛选模式
-          </el-checkbox>
-          <span class="accumulate-hint">
-            {{ accumulate
-              ? '每轮按全池分数取最高且达标的 1 个逐步加入白名单，持仓钉住，未持仓可被更优候选替换，最多累积到最大持仓数'
-              : '勾选后：每轮只新增 1 个达标的最高分币种，逐步累积到最大持仓数；未勾选按目标筛选数量每轮新增，同样逐步累积到最大持仓数' }}
-          </span>
-        </div>
-        <div class="accumulate-row">
-          <span class="field-label">准入最低分</span>
-          <el-input-number
-            v-model="optimalMinScore" :min="0" :max="100"
-            size="small" controls-position="right" class="num-input short"
-          />
-          <span class="accumulate-hint">
-            选币门槛 = 开仓门槛：预览只列出评分 ≥ 该值的候选，开仓信号出现时也要求评分 ≥ 该值；<br/>
-            未持仓且不再达标的存量白名单成员会被移出，没有达标的就不补位
-          </span>
-        </div>
+        <div class="block-title">白名单容量说明</div>
         <div class="filter-hint">
-          多因子模式内置信号驱动：候选池常驻评分，开仓信号出现即按评分准入，不再有固定刷新间隔；评分过期/缺失时自动定向补扫。<br/>
-          白名单容量统一为最大持仓数 × 3；已持仓币钉住，未持仓币可被更优候选替换；通过硬过滤且达到准入最低分的候选不足时实际数量会少于 N 个。
+          系统按评分筛选达到准入最低分的交易对进入候选白名单；<br/>
+          预览列出全部达标候选，实际入选受白名单容量限制（最大持仓数 × 3）；<br/>
+          已持仓币钉住，未持仓币可被更优候选替换，多次扫描逐步累积。
         </div>
-        <div
-          v-if="belowOptimalThreshold"
-          class="filter-hint"
-          style="color: var(--el-color-warning);"
-        >
-          全池最高分 {{ maxResultScore.toFixed(1) }} 低于当前准入最低分 {{ optimalMinScore }}，不会入选；
-          请降低准入最低分（也可先保存启动，策略会继续按重试间隔扫描，有达标币时自动填入白名单）
-        </div>
+        <el-button type="primary" :loading="loading" @click="startScan" class="scan-btn">
+          {{ loading ? '扫描中...' : '立即扫描' }}
+        </el-button>
+      </div>
+      <div class="accumulate-row">
+        <span class="field-label">准入最低分</span>
+        <el-input-number
+          v-model="optimalMinScore" :min="0" :max="100"
+          size="small" controls-position="right" class="num-input short"
+        />
+        <span class="accumulate-hint">
+          选币门槛 = 开仓门槛：预览只列出评分 ≥ 该值的候选，开仓信号出现时也要求评分 ≥ 该值；<br/>
+          未持仓且不再达标的存量白名单成员会被移出，没有达标的就不补位
+        </span>
+      </div>
+      <div class="filter-hint">
+        多因子模式内置信号驱动：候选池常驻评分，开仓信号出现即按评分准入，不再有固定刷新间隔；评分过期/缺失时自动定向补扫。<br/>
+        预览列出全部达标候选，实际入选受白名单容量限制（最大持仓数 × 3）。
+      </div>
+      <div
+        v-if="belowOptimalThreshold"
+        class="filter-hint"
+        style="color: var(--el-color-warning);"
+      >
+        全池最高分 {{ maxResultScore.toFixed(1) }} 低于当前准入最低分 {{ optimalMinScore }}，不会入选；
+        请降低准入最低分（也可先保存启动，策略会继续按重试间隔扫描，有达标币时自动填入白名单）
       </div>
     </div>
 
@@ -144,7 +123,7 @@
     </el-table>
     <el-empty
       v-else
-      description="当前没有通过风控硬过滤的币种；可保存目标数量启动，动态白名单会按设定周期继续扫描。"
+      description="当前没有通过风控硬过滤的币种；可保存启动，动态白名单会按设定周期继续扫描补位。"
       :image-size="80"
     />
 
@@ -152,10 +131,9 @@
       <el-button @click="onClose">取消</el-button>
       <el-button
         type="primary"
-        :disabled="effectiveLongCount + effectiveShortCount === 0"
         @click="confirm"
       >
-        {{ selectedRows.length ? `确认选择 (已选 ${selectedRows.length} 个)` : '保存目标并启动动态筛选' }}
+        {{ selectedRows.length ? `确认选择 (已选 ${selectedRows.length} 个)` : '保存并启动动态筛选' }}
       </el-button>
     </template>
   </el-dialog>
@@ -196,10 +174,7 @@ const emit = defineEmits(['confirm'])
 
 const visible = defineModel({ type: Boolean, default: false })
 
-// 初始目标数量由父组件传入（已持久化的该机器人的配置），默认 0
 const props = defineProps({
-  initialLong: { type: Number, default: 0 },
-  initialShort: { type: Number, default: 0 },
   initialVolumeTopN: { type: Number, default: 200 },
   initialMcapTopN: { type: Number, default: 200 },
   initialAccumulate: { type: Boolean, default: false },
@@ -224,11 +199,6 @@ const directionHint = computed(() => (
     : props.direction === 'short' ? '（当前方向：做空，仅筛选做空）'
       : ''
 ))
-const effectiveLongCount = computed(() => (showLong.value ? (Number(longCount.value) || 0) : 0))
-const effectiveShortCount = computed(() => (showShort.value ? (Number(shortCount.value) || 0) : 0))
-
-const longCount = ref(props.initialLong || 0)
-const shortCount = ref(props.initialShort || 0)
 const accumulate = ref(Boolean(props.initialAccumulate))
 const optimalMinScore = ref(
   Number.isFinite(Number(props.initialOptimalMinScore))
@@ -236,23 +206,6 @@ const optimalMinScore = ref(
     : 55
 )
 
-// 方向为单选时反方向目标数强制清零（界面隐藏且不下发 params；切回双向需重新填）
-const enforceDirectionCounts = () => {
-  if (props.direction === 'long') shortCount.value = 0
-  if (props.direction === 'short') longCount.value = 0
-}
-enforceDirectionCounts()
-watch(() => props.direction, enforceDirectionCounts)
-
-// 切换机器人/重新打开时同步已保存的目标数量
-watch(
-  () => [props.initialLong, props.initialShort],
-  ([l, s]) => {
-    longCount.value = l || 0
-    shortCount.value = s || 0
-    enforceDirectionCounts()
-  }
-)
 watch(
   () => props.initialAccumulate,
   (v) => {
@@ -289,25 +242,13 @@ const belowOptimalThreshold = computed(() => (
 ))
 
 const startScan = async () => {
-  if (effectiveLongCount.value + effectiveShortCount.value === 0) {
-    ElMessage.warning(
-      props.direction === 'long' ? '请设置做多目标数量'
-        : props.direction === 'short' ? '请设置做空目标数量'
-          : '请至少设置一个做多或做空目标数量',
-    )
-    return
-  }
-
   loading.value = true
   selectedRows.value = []
   scanCompleted.value = false
   saveFilters()
   try {
     const f = filters.value
-    // 单向模式只下发该方向数量（另一方向恒 0），后端只返回该方向候选
     const params = {
-      long_count: effectiveLongCount.value,
-      short_count: effectiveShortCount.value,
       volume_top_n: f.volumeTopN,
       mcap_max_rank: f.mcapTopN,
       optimal_min_score: Math.min(100, Math.max(0, Number(optimalMinScore.value) || 55)),
@@ -323,7 +264,7 @@ const startScan = async () => {
     results.value = merged
     scanCompleted.value = true
     if (merged.length === 0) {
-      ElMessage.info(`无候选达到准入最低分 ${optimalMinScore.value}（或 TopN/硬过滤后为空）；可先保存目标数量启动，策略会继续按重试间隔扫描补位`)
+      ElMessage.info(`无候选达到准入最低分 ${optimalMinScore.value}（或 TopN/硬过滤后为空）；可先保存启动，策略会继续按重试间隔扫描补位`)
     } else if (belowOptimalThreshold.value) {
       ElMessage.warning(`全池最高分 ${maxResultScore.value.toFixed(1)} 低于准入最低分 ${optimalMinScore.value}，最优筛选模式下不会入选`)
     }
@@ -342,7 +283,7 @@ const confirm = () => {
   emit(
     'confirm',
     selectedRows.value,
-    { long: effectiveLongCount.value, short: effectiveShortCount.value, accumulate: accumulate.value },
+    accumulate.value,
     {
       ...filters.value,
       optimalMinScore: Math.min(100, Math.max(0, Number(optimalMinScore.value) || 55)),

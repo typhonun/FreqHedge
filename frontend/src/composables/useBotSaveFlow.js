@@ -54,7 +54,7 @@ export function stableStringify(obj) {
  * - botId, isCopy, copyFromId, isEdit: ComputedRef
  * - strategyType: ComputedRef<string>；strategyDef: ComputedRef<def>
  * - botBaseInfo, botRisk: Ref；strategyConfig: reactive 对象
- * - pairSelectMode, scannerTargets, cachedScannerPairs, cachedHedgePairs, manualPairs: Ref
+ * - pairSelectMode, cachedScannerPairs, cachedHedgePairs, manualPairs: Ref
  * - getExchangeAccount: (id) => account|null；isDryRun: ComputedRef<boolean>
  * - isHedgeMode, isScannerMode, scannerFilters, scannerAccumulate: ComputedRef
  * - isSinglePair: ComputedRef<boolean>；minGridCapital: Ref<number>
@@ -79,7 +79,6 @@ export function useBotSaveFlow(deps) {
     botRisk,
     strategyConfig,
     pairSelectMode,
-    scannerTargets,
     cachedScannerPairs,
     cachedHedgePairs,
     manualPairs,
@@ -119,31 +118,6 @@ export function useBotSaveFlow(deps) {
   const buildPayload = () => {
     const dir = botBaseInfo.value.direction
     const dryRun = isDryRun.value
-
-    // ★ scanner 模式统一守护：scannerTargets ref 在「未经扫描器确认」或「详情
-    // 加载未初始化」时值为 0；直接把 0 盖写到 cfg.scanner_target_* 会清零目标
-    // 数量，后端 _check_scanner_targets 据此抛 422。仅当 ref>0 时才覆盖，
-    // 否则保留 cfg 里已加载的持久化值。Grid 与 DCA 两条分支共用。
-    if (pairSelectMode.value === 'scanner') {
-      const st = scannerTargets.value
-      const cfg = strategyType.value === 'grid' ? strategyConfig.grid : strategyConfig.pair_switch
-      if (cfg) {
-        if (Number(st.long) > 0) cfg.scanner_target_long = Number(st.long)
-        if (Number(st.short) > 0) cfg.scanner_target_short = Number(st.short)
-        // 方向变更/首次编辑时启用方向目标数量可能仍为 0（bot 44 即 short=3、long=0
-        // 后切到做多）；后端按启用方向校验会 422。按启用方向补齐至少 1，
-        // 数量取 maxOpenTrades 与对侧已设值中的较小正值，避免凭空放大持仓数。
-        const fallbackTarget = Math.max(1, Number(botBaseInfo.value.maxOpenTrades) || 1)
-        if ((dir === 'long' || dir === 'both') && !(Number(cfg.scanner_target_long) > 0)) {
-          cfg.scanner_target_long = fallbackTarget
-          scannerTargets.value.long = fallbackTarget
-        }
-        if ((dir === 'short' || dir === 'both') && !(Number(cfg.scanner_target_short) > 0)) {
-          cfg.scanner_target_short = fallbackTarget
-          scannerTargets.value.short = fallbackTarget
-        }
-      }
-    }
 
     const isGridScanner = ['scanner', 'hedge'].includes(pairSelectMode.value) && strategyType.value === 'grid'
 
@@ -434,16 +408,6 @@ export function useBotSaveFlow(deps) {
     if (!botBaseInfo.value.pair?.length && !['scanner', 'hedge'].includes(pairSelectMode.value)) {
       ElMessage.warning('请至少选择一个交易对')
       return false
-    }
-    if (pairSelectMode.value === 'scanner' && !scannerAccumulate.value) {
-      const longTarget = Number(scannerTargets.value.long)
-      const shortTarget = Number(scannerTargets.value.short)
-      if ((!Number.isInteger(longTarget) || longTarget < 0)
-          || (!Number.isInteger(shortTarget) || shortTarget < 0)
-          || longTarget + shortTarget < 1) {
-        ElMessage.warning('多因子模式请至少设置一个做多或做空目标数量')
-        return false
-      }
     }
     if (isSinglePair.value && botBaseInfo.value.pair.length !== 1) {
       ElMessage.warning(`${strategyDef.value.label} 只能选择 1 个交易对`)
@@ -758,7 +722,7 @@ export function useBotSaveFlow(deps) {
       } else if (typeof detail === 'string') {
         msg = detail
       }
-      logger.error('[syncConfig] failed:', msg, 'payload=', buildPayload(), 'diag=', { pairSelectMode: pairSelectMode.value, direction: botBaseInfo.value.direction, scannerTargets: scannerTargets.value })
+      logger.error('[syncConfig] failed:', msg, 'payload=', buildPayload(), 'diag=', { pairSelectMode: pairSelectMode.value, direction: botBaseInfo.value.direction })
       return false
     } finally {
       syncing.value = false
@@ -768,12 +732,8 @@ export function useBotSaveFlow(deps) {
   const handleScannerConfirm = (selected, targets = {}, filters = {}) => {
     const newPairs = selected.map(s => ({ name: s.symbol, direction: s.direction }))
 
-    let tLong = Number(targets.long) || 0
-    let tShort = Number(targets.short) || 0
-    if (botBaseInfo.value.direction === 'long') tShort = 0
-    else if (botBaseInfo.value.direction === 'short') tLong = 0
-    const tAccumulate = Boolean(targets.accumulate)
-    scannerTargets.value = { long: tLong, short: tShort }
+    // 多因子目标数量已改为系统内部派生，不再向前端/配置下发 scanner_target_long/short；
+    // 方向由 enableLong/enableShort 控制，每轮新增/替换数量由系统自动计算。
     const volumeTopN = Math.min(2000, Math.max(0, Number(filters.volumeTopN ?? scannerFilters.value.volumeTopN)))
     const mcapTopN = Math.min(2000, Math.max(0, Number(filters.mcapTopN ?? scannerFilters.value.mcapTopN)))
     const optimalMinScore = Math.min(
@@ -782,22 +742,18 @@ export function useBotSaveFlow(deps) {
     )
     if (strategyType.value === 'grid') {
       if (strategyConfig.grid) {
-        strategyConfig.grid.scanner_target_long = tLong
-        strategyConfig.grid.scanner_target_short = tShort
         strategyConfig.grid.scanner_volume_top_n = volumeTopN
         strategyConfig.grid.scanner_mcap_top_n = mcapTopN
-        strategyConfig.grid.scanner_accumulate = tAccumulate
+        strategyConfig.grid.scanner_accumulate = Boolean(targets.accumulate)
         strategyConfig.grid.scanner_optimal_min_score = optimalMinScore
       }
     } else {
       if (!strategyConfig.pair_switch || typeof strategyConfig.pair_switch !== 'object') {
         strategyConfig.pair_switch = { mode: 'manual', dynamic_whitelist: false }
       }
-      strategyConfig.pair_switch.scanner_target_long = tLong
-      strategyConfig.pair_switch.scanner_target_short = tShort
       strategyConfig.pair_switch.scanner_volume_top_n = volumeTopN
       strategyConfig.pair_switch.scanner_mcap_top_n = mcapTopN
-      strategyConfig.pair_switch.scanner_accumulate = tAccumulate
+      strategyConfig.pair_switch.scanner_accumulate = Boolean(targets.accumulate)
       strategyConfig.pair_switch.scanner_optimal_min_score = optimalMinScore
     }
     if (pairSelectMode.value !== 'scanner') {
@@ -815,8 +771,8 @@ export function useBotSaveFlow(deps) {
     }
 
     if (strategyType.value !== 'grid') {
-      if (tLong > 0 && tShort > 0) botBaseInfo.value.direction = 'both'
-      else if (tShort > 0) botBaseInfo.value.direction = 'short'
+      if (targets.long > 0 && targets.short > 0) botBaseInfo.value.direction = 'both'
+      else if (targets.short > 0) botBaseInfo.value.direction = 'short'
       else botBaseInfo.value.direction = 'long'
     } else if (botBaseInfo.value.direction === 'both') {
       botBaseInfo.value.direction = 'long'
@@ -1069,14 +1025,6 @@ export function useBotSaveFlow(deps) {
         }))
 
         strategyConfig.side = configDir
-      }
-
-      const scannerCountCfg = strategyType.value === 'grid'
-        ? (strategyConfig.grid || {})
-        : (strategyConfig.pair_switch || {})
-      scannerTargets.value = {
-        long: Number(scannerCountCfg.scanner_target_long) || 0,
-        short: Number(scannerCountCfg.scanner_target_short) || 0,
       }
 
       if (!isCopy.value) {

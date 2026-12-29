@@ -129,8 +129,6 @@
       v-model="scannerVisible"
       :direction="botBaseInfo.direction"
       :taken-pairs="takenPairsPlain"
-      :initial-long="scannerTargets.long"
-      :initial-short="scannerTargets.short"
       :initial-volume-top-n="scannerFilters.volumeTopN"
       :initial-mcap-top-n="scannerFilters.mcapTopN"
       :initial-accumulate="scannerAccumulate"
@@ -227,7 +225,6 @@ const pairSelectMode = ref('manual')
 const scannerVisible = ref(false)
 const hedgeScannerVisible = ref(false)
 // 多因子扫描目标数量（随策略配置持久化，默认 0）
-const scannerTargets = ref({ long: 0, short: 0 })
 const cachedScannerPairs = ref([])
 const cachedHedgePairs = ref([])
 const manualPairs = ref([])
@@ -503,12 +500,11 @@ const onTimeframeChange = async (newTf) => {
 watch(
   () => botBaseInfo.value.direction,
   (dir) => {
-    if (dir === 'long') scannerTargets.value.short = 0
-    else if (dir === 'short') scannerTargets.value.long = 0
-    else return
     const zeroed = dir === 'long' ? 'scanner_target_short' : 'scanner_target_long'
-    if (strategyConfig.grid) strategyConfig.grid[zeroed] = 0
-    if (strategyConfig.pair_switch) strategyConfig.pair_switch[zeroed] = 0
+    if (dir === 'long' || dir === 'short') {
+      if (strategyConfig.grid) strategyConfig.grid[zeroed] = 0
+      if (strategyConfig.pair_switch) strategyConfig.pair_switch[zeroed] = 0
+    }
   },
 )
 
@@ -677,7 +673,6 @@ const {
   botRisk,
   strategyConfig,
   pairSelectMode,
-  scannerTargets,
   cachedScannerPairs,
   cachedHedgePairs,
   manualPairs,

@@ -753,17 +753,14 @@ def _precompute_historical_scanner(
         optimal_min_score = float(scanner.get("scanner_optimal_min_score", 55.0))
     except (TypeError, ValueError):
         optimal_min_score = 55.0
-    target_key = "scanner_target_short" if side == "short" else "scanner_target_long"
-    try:
-        if hedge:
-            # 对冲回测与实盘一致：强制单币（active_pair），忽略多币目标数。
-            target_count = 1
-        else:
-            target_count = int(scanner.get(target_key, 0) or 0)
-    except (TypeError, ValueError):
-        target_count = 0
-    if target_count <= 0 and not hedge:
-        target_count = max(1, int(bot.get("maxOpenTrades", 1) or 1))
+    # 多因子目标数量已改为系统内部派生：旧配置字段不再影响回测选择身份。
+    # 普通模式每轮最多新增 min(3, cap) 个；最优筛选模式每轮新增 1 个；对冲仍为 1。
+    if hedge:
+        target_count = 1
+    elif accumulate:
+        target_count = 1
+    else:
+        target_count = min(3, whitelist_cap)
     if target_count <= 0:
         target_count = 1
 

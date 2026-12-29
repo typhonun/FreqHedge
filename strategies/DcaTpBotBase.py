@@ -634,18 +634,24 @@ class DcaTpBotBase(IStrategy):
 
     def _historical_target_count(self) -> int:
         config = self._historical_scanner_config()
-        # 对冲模式：交易对上限 = max_open_trades（两腿共享同一组交易对）。
+        # 对冲模式：交易对上限 = max_open_trades（两腿共享同一组交易对），每轮只处理 1 个。
         try:
             if bool(config.get("hedge_mode")):
-                return self._hedge_max_pairs()
+                return 1
         except Exception:
             pass
-        key = "scanner_target_short" if self._is_short else "scanner_target_long"
         try:
-            target = int(config.get(key, 0) or 0)
+            if bool(config.get("scanner_accumulate")):
+                # 最优筛选模式：每轮只新增 1 个达到最优门槛的最高分候选。
+                return 1
+        except Exception:
+            pass
+        # 普通模式：每轮最多新增 min(3, cap) 个达标候选，最终白名单上限仍由 maxOpenTrades 控制。
+        try:
+            max_open = max(1, int((self.config or {}).get("max_open_trades", 1) or 1))
         except (TypeError, ValueError):
-            target = 0
-        return max(1, target or int((self.config or {}).get("max_open_trades", 1) or 1))
+            max_open = 1
+        return min(3, max_open)
 
     def _historical_accumulate_enabled(self) -> bool:
         """「最优筛选」模式：每轮全池分数表取最高且达标的 1 个逐步累积，

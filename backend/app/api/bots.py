@@ -16,7 +16,6 @@ from app.core.defaults import BOT_DEFAULTS, HEDGE_OPTIMAL_MIN_SCORE, RISK_DEFAUL
 from app.core.strategy_registry import get_strategy
 from app.services.exchange_service import ExchangeService
 from app.services.bot_validation import (
-    _scanner_target_count,
     _initialize_empty_scanner_whitelist,
     _is_manual_grid_payload,
     _normalize_grid_trend_filter,
@@ -180,21 +179,8 @@ class BotPayload(BaseModel):
                 for cfg in (self.longConfig, self.shortConfig)
             ]
 
-        def target_count(direction):
-            key = f"scanner_target_{direction}"
-            for cfg in configs:
-                try:
-                    value = int(cfg.get(key) or 0)
-                except (TypeError, ValueError):
-                    continue
-                if value > 0:
-                    return value
-            return 0
-
-        if base.enableLong and target_count("long") < 1:
-            raise ValueError("多因子做多方向需要设置目标做多数量")
-        if base.enableShort and target_count("short") < 1:
-            raise ValueError("多因子做空方向需要设置目标做空数量")
+        # 多因子目标筛选数量已改为系统内部派生，前端不再需要单独填写；
+        # 启用方向由 enableLong/enableShort 控制，无需以目标数量作为方向校验。
         if not base.pair:
             if base.pairSelectionMode != "scanner":
                 raise ValueError("空白名单只能在多因子模式下启动")
@@ -761,10 +747,9 @@ async def dynamic_whitelist_scan(bot_id: int, payload: DynamicWhitelistRequest):
                 whitelist_cap = whitelist_cap * _pool_mult
         except (TypeError, ValueError):
             pass
-        target_count = (
-            whitelist_cap if is_hedge_grid
-            else _scanner_target_count(bot, payload.direction.upper())
-        )
+        # 每轮新增/替换数量已内部化：普通模式每轮最多新增 min(3, cap) 个达标候选；
+        # 最优筛选模式每轮只新增 1 个达到最优门槛的最高分候选；对冲普通模式按 cap 轮换。
+        target_count = whitelist_cap if is_hedge_grid else min(3, whitelist_cap)
 
         try:
             volume_top_n = int(filter_config.get("scanner_volume_top_n", 200))

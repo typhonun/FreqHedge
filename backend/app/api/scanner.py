@@ -26,7 +26,6 @@ def _scanner_http_error(exc: Exception) -> HTTPException:
         detail = "行情扫描失败，请稍后重试"
     logger.warning(f"[Scanner] 上游行情接口异常: {exc}")
     return HTTPException(502, detail)
-
 class BotBoundsRequest(BaseModel):
     bot_id: int
     side: str = "long"
@@ -34,10 +33,9 @@ class BotBoundsRequest(BaseModel):
     pairs: Optional[list] = None
     persist: bool = True
 
+
 @router.get("/grid")
 async def scan_grid_pairs(
-    long_count: int = Query(3, ge=0, le=10),
-    short_count: int = Query(0, ge=0, le=10),
     volume_top_n: int = Query(200, ge=0, le=2000),
     mcap_max_rank: int = Query(200, ge=0, le=2000),
     optimal_min_score: float = Query(55.0, ge=0, le=100),
@@ -46,7 +44,8 @@ async def scan_grid_pairs(
     try:
         result = await asyncio.to_thread(
             scanner.scan,
-            long_count, short_count,
+            target_long=volume_top_n,
+            target_short=volume_top_n,
             top_n=volume_top_n,
             mcap_max_rank=mcap_max_rank,
             min_score=optimal_min_score,
