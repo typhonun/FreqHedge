@@ -39,6 +39,8 @@ from app.services.bot_hedge import (
     _clear_removed_pair_runtime,
     _apply_swap_cost_gate,
     _resolve_optimal_min_score,
+    _resolve_swap_min_score_gain,
+    _resolve_evict_params,
     _evolve_hedge_whitelist,
     _update_hedge_scan_status,
     _build_hedge_group_status,
@@ -500,18 +502,88 @@ async def hedge_group_status(bot_id: int):
 
 @router.get("/{bot_id}/whitelist-status")
 async def whitelist_status(bot_id: int, side: str = "long"):
-    """多因子动态白名单运行态：有效白名单/是否扫描中/上次成功时间/最近一次扫描失败原因。"""
+    """多因子动态白名单运行态：有效白名单/是否扫描中/上次成功时间/最近一次扫描失败原因/
+    每个白名单币未开仓原因（候选池 vs 开仓资格，便于前端解释为何白名单有币但未开仓）。"""
+    import asyncio as _asyncio
+    from app.services.grid_scanner import OPTIMAL_MIN_SCORE
     state = ConfigManager.get_bot_kv(_whitelist_state_key(bot_id, side))
     lock = ConfigManager.get_bot_kv(_whitelist_lock_key(bot_id, side))
     state = state if isinstance(state, dict) else {}
     lock = lock if isinstance(lock, dict) else {}
     wl = state.get("whitelist")
     wl = [str(p) for p in wl if p] if isinstance(wl, list) else []
+    scores = state.get("scores") if isinstance(state.get("scores"), dict) else {}
+    stale_counts = state.get("stale_counts") if isinstance(state.get("stale_counts"), dict) else {}
     try:
         expire_at = float(lock.get("expire_at") or 0)
     except (TypeError, ValueError):
         expire_at = 0.0
     scanning = bool(lock.get("scanning")) and (expire_at <= 0 or _time.time() < expire_at)
+
+    bot = BotManager.get(bot_id) or {}
+    grid_cfg = {}
+    if str(bot.get("strategyType") or "") == "grid":
+        grid_cfg = ((bot.get("gridConfig") or {}).get("grid") or {})
+    is_hedge = bool(grid_cfg.get("hedge_mode"))
+    try:
+        max_open = max(1, int(bot.get("maxOpenTrades") or 1))
+    except (TypeError, ValueError):
+        max_open = 1
+    try:
+        min_score = _resolve_optimal_min_score(
+            grid_cfg,
+            is_hedge,
+            hedge_default=HEDGE_OPTIMAL_MIN_SCORE,
+            normal_default=OPTIMAL_MIN_SCORE,
+        )
+    except Exception:
+        min_score = OPTIMAL_MIN_SCORE
+    open_pairs = set()
+    try:
+        pos = await _asyncio.to_thread(PositionService.get_open_positions, bot_id)
+        for _k in ("long", "short"):
+            for t in (pos.get(_k) or []):
+                p = str(t.get("pair") or "")
+                if p:
+                    open_pairs.add(p)
+    except Exception:
+        pass
+    full = len(open_pairs) >= max_open
+    try:
+        raw_rej = ConfigManager.get_bot_kv(f"grid_whitelist_pair_status_{bot_id}_{side}")
+        pair_rej = (raw_rej.get("pairs") if isinstance(raw_rej, dict) else {}) or {}
+    except Exception:
+        pair_rej = {}
+    pair_status = []
+    for p in wl:
+        raw_sc = scores.get(p)
+        try:
+            sc = float(raw_sc) if raw_sc is not None else None
+        except (TypeError, ValueError):
+            sc = None
+        rec = pair_rej.get(p) if isinstance(pair_rej, dict) else None
+        reject_reason = rec.get("reason") if isinstance(rec, dict) else None
+        reject_at = rec.get("at") if isinstance(rec, dict) else None
+        if p in open_pairs:
+            status, reason = "holding", "holding"
+        elif full:
+            status, reason = "waiting", "slot_full"
+        elif sc is None:
+            status, reason = "waiting", "no_score"
+        elif min_score is not None and sc < min_score:
+            status, reason = "waiting", "score_low"
+        elif reject_reason:
+            status, reason = "waiting", str(reject_reason)
+        else:
+            status, reason = "waiting", "waiting_signal"
+        pair_status.append({
+            "pair": p,
+            "status": status,
+            "reason": reason,
+            "score": sc,
+            "min_score": min_score,
+            "reject_at": reject_at,
+        })
     return {
         "whitelist": wl,
         "scanning": scanning,
@@ -519,6 +591,14 @@ async def whitelist_status(bot_id: int, side: str = "long"):
         "error": lock.get("error"),
         "error_code": lock.get("error_code"),
         "error_at": lock.get("error_at"),
+        "scores": scores,
+        "stale_counts": stale_counts,
+        "open_pairs": sorted(open_pairs),
+        "max_open_trades": max_open,
+        "open_count": len(open_pairs),
+        "full": full,
+        "min_score": min_score,
+        "pair_status": pair_status,
     }
 
 
@@ -729,6 +809,19 @@ async def dynamic_whitelist_scan(bot_id: int, payload: DynamicWhitelistRequest):
             hedge_default=HEDGE_OPTIMAL_MIN_SCORE,
             normal_default=OPTIMAL_MIN_SCORE,
         )
+        # 换币最小增益门 + 未持仓成员滞回淘汰（实盘/回测同口径）
+        swap_min_gain = _resolve_swap_min_score_gain(filter_config, is_hedge_grid)
+        evict_stale_rounds, evict_hysteresis = _resolve_evict_params(filter_config)
+        stale_key = (
+            f"hedge_whitelist_stale_{hedge_group}"
+            if is_hedge_grid
+            else f"grid_whitelist_stale_{bot_id}_{side}"
+        )
+        try:
+            _stale_raw = ConfigManager.get_bot_kv(stale_key)
+            stale_counts = dict(_stale_raw) if isinstance(_stale_raw, dict) else {}
+        except Exception:
+            stale_counts = {}
 
         try:
             whitelist_cap = max(1, int(bot.get("maxOpenTrades") or 1))
@@ -820,6 +913,10 @@ async def dynamic_whitelist_scan(bot_id: int, payload: DynamicWhitelistRequest):
                 mode="accumulate" if accumulate else "normal",
                 target_count=whitelist_cap,
                 optimal_min_score=optimal_min_score,
+                min_gain=swap_min_gain,
+                evict_hysteresis=evict_hysteresis,
+                evict_stale_rounds=evict_stale_rounds,
+                stale_counts=stale_counts,
             )
             if not new_whitelist:
                 err_code, err_msg = _empty_whitelist_scan_reason(
@@ -890,7 +987,22 @@ async def dynamic_whitelist_scan(bot_id: int, payload: DynamicWhitelistRequest):
                 closed_pairs=closed_pairs,
                 optimal_min_score=optimal_min_score,
                 accumulate_batch=1 if accumulate else max(1, min(3, int(target_count or 1))),
+                min_gain=swap_min_gain,
+                evict_hysteresis=evict_hysteresis,
+                evict_stale_rounds=evict_stale_rounds,
+                stale_counts=stale_counts,
             )
+            # 换币成本门（非对冲多因子）：不满足最小增益则原地保留原白名单
+            if swap_min_gain > 0 and added_pairs:
+                gated_wl, gated_added = _apply_swap_cost_gate(
+                    baseline,
+                    new_whitelist,
+                    added_pairs,
+                    score_map,
+                    closed_pairs=closed_pairs,
+                    min_gain=swap_min_gain,
+                )
+                new_whitelist, added_pairs = gated_wl, gated_added
             if not new_whitelist:
                 err_code, err_msg = _empty_whitelist_scan_reason(
                     score_map, target_count, accumulate, optimal_min_score
@@ -913,6 +1025,12 @@ async def dynamic_whitelist_scan(bot_id: int, payload: DynamicWhitelistRequest):
                 f"[API] {mode_label}扫描 | 新增={added_pairs} | "
                 f"白名单容量={whitelist_cap} | 白名单={new_whitelist}"
             )
+
+        # 持久化滞回淘汰计数（实盘跨轮状态，与回测策略属性同口径）
+        try:
+            ConfigManager.set_bot_kv(stale_key, dict(stale_counts or {}))
+        except Exception:
+            pass
 
         # 5) 网格：对所有新进入白名单的币预取区间
         pair_ranges = {}
@@ -981,16 +1099,12 @@ async def dynamic_whitelist_scan(bot_id: int, payload: DynamicWhitelistRequest):
         if whitelist_unchanged:
             success = True
         else:
-            if is_hedge_grid:
-                # 软轮换：配置落盘 + 热重载，成功则不重启整进程；失败走重启兜底
-                main_reload_ok = await asyncio.to_thread(
-                    ConfigService.update_whitelist, bot_id, side, new_whitelist, True
-                )
-                success = True
-            else:
-                success = await asyncio.to_thread(
-                    ConfigService.update_whitelist, bot_id, side, new_whitelist
-                )
+            # 白名单变更与进程重启解耦：先配置落盘 + 热重载，成功则不重启整进程；
+            # 仅当热重载失败时才重启兜底（非对冲与对冲同口径，降低高频换币重启成本）。
+            main_reload_ok = await asyncio.to_thread(
+                ConfigService.update_whitelist, bot_id, side, new_whitelist, True
+            )
+            success = True
             if not success:
                 ConfigManager.set_bot_kv(lock_key, {"scanning": False, "updated_at": _time.time()})
                 _clear_hedge_pending(hedge_group, "whitelist_update_failed", pair=closed_pair or None)
@@ -1061,16 +1175,15 @@ async def dynamic_whitelist_scan(bot_id: int, payload: DynamicWhitelistRequest):
                     [(bot_id, side), (peer_bot["id"], peer_side)],
                 )
             else:
-                latest_bot = BotManager.get(bot_id)
-                if latest_bot and latest_bot.get("status") == "running":
-                    await asyncio.to_thread(BotManager.restart, bot_id, True)
-                    restarted = True
+                # 白名单无变化：配置未改，无需重启（仅更新状态 KV/scores，策略实时读取）
+                restarted = False
             ConfigManager.set_bot_kv(state_key, {
                 "whitelist": new_whitelist,
                 "new_pair": new_pair,
                 "restarted": restarted,
                 "unchanged": True,
                 "scores": score_map,
+                "stale_counts": dict(stale_counts or {}),
                 "applied_at": _time.time(),
             })
             ConfigManager.set_bot_kv(lock_key, {
@@ -1177,8 +1290,8 @@ async def dynamic_whitelist_scan(bot_id: int, payload: DynamicWhitelistRequest):
                     pass
             else:
                 latest_bot = BotManager.get(bot_id)
-                if latest_bot and latest_bot.get("status") == "running":
-                    print(f"[API] 白名单已写入，重启 bot={bot_id} 使新白名单生效...")
+                if latest_bot and latest_bot.get("status") == "running" and not main_reload_ok:
+                    print(f"[API] 白名单热重载失败，回退重启 bot={bot_id} 使新白名单生效...")
                     await asyncio.to_thread(BotManager.restart, bot_id, True)
                     restarted = True
         except Exception as e:
@@ -1200,6 +1313,7 @@ async def dynamic_whitelist_scan(bot_id: int, payload: DynamicWhitelistRequest):
             "new_pair": new_pair,
             "restarted": restarted,
             "scores": score_map,
+            "stale_counts": dict(stale_counts or {}),
             "applied_at": _time.time(),
         })
         ConfigManager.set_bot_kv(lock_key, {

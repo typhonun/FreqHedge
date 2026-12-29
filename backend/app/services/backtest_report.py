@@ -2292,7 +2292,10 @@ _GRID_KEY_HINTS = {
     "trailing_down", "dynamic_amount_enable", "trend_filter",
     "scanner_volume_top_n", "scanner_mcap_top_n", "scanner_target_long",
     "scanner_target_short", "scanner_accumulate", "scanner_optimal_min_score",
-    "dynamic_whitelist", "hedge_joint_switch", "hedge_tp_switch",
+    "scanner_per_round_batch", "scanner_swap_min_score_gain",
+    "scanner_evict_stale_rounds", "scanner_evict_hysteresis",
+    "dynamic_whitelist", "dynamic_whitelist_interval_hours",
+    "hedge_joint_switch", "hedge_tp_switch",
     "hedge_pair_tp_enabled", "hedge_pair_tp_mode", "hedge_pair_tp_ratio",
     "hedge_pair_tp_amount", "hedge_pair_tp_switch",
     "hedge_portfolio_tp_enabled", "hedge_portfolio_tp_mode",
@@ -2584,7 +2587,11 @@ def _cfg_grid_rows(configured_grid: dict, effective_grid: dict) -> list[dict]:
         row("扫描目标数", scanner_targets),
         row("最优筛选", lambda g: _cfg_bool_text(_cfg_get(g, "scanner_accumulate"))),
         row("最优入选分", optimal_score),
+        row("换币最小增益", lambda g: _cfg_value(_cfg_get(g, "scanner_swap_min_score_gain"))),
+        row("未持仓淘汰轮数", lambda g: _cfg_value(_cfg_get(g, "scanner_evict_stale_rounds"))),
+        row("滞回容差", lambda g: _cfg_value(_cfg_get(g, "scanner_evict_hysteresis"))),
         row("动态白名单", lambda g: _cfg_bool_text(_cfg_get(g, "dynamic_whitelist"))),
+        row("定时刷新间隔(h)", lambda g: _cfg_value(_cfg_get(g, "dynamic_whitelist_interval_hours"))),
         row("单币对冲止盈", hedge_pair_tp),
         row("对冲组合止盈", hedge_portfolio_tp),
         row("对冲组合止损", hedge_portfolio_sl),
@@ -2631,10 +2638,14 @@ def _cfg_dca_rows(configured_params: dict, effective_params: dict) -> list[dict]
     return [
         row("交易对切换模式", lambda p: _cfg_value(_cfg_get(p, "mode"))),
         row("动态白名单", lambda p: _cfg_bool_text(_cfg_get(p, "dynamic_whitelist"))),
+        row("定时刷新间隔(h)", lambda p: _cfg_value(_cfg_get(p, "dynamic_whitelist_interval_hours"))),
         row("扫描器 TopN", top_n),
         row("扫描目标数", targets),
         row("最优筛选", lambda p: _cfg_bool_text(_cfg_get(p, "scanner_accumulate"))),
         row("最优入选分", lambda p: _cfg_value(_cfg_get(p, "scanner_optimal_min_score"))),
+        row("换币最小增益", lambda p: _cfg_value(_cfg_get(p, "scanner_swap_min_score_gain"))),
+        row("未持仓淘汰轮数", lambda p: _cfg_value(_cfg_get(p, "scanner_evict_stale_rounds"))),
+        row("滞回容差", lambda p: _cfg_value(_cfg_get(p, "scanner_evict_hysteresis"))),
     ]
 
 

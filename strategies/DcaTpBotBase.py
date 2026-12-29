@@ -155,6 +155,27 @@ def pure_hedge_should_timed_scan(hedge_group, is_short) -> bool:
     return not bool(is_short)
 
 
+FULL_SLOT_REFRESH_MULT = 3.0
+
+
+def pure_effective_refresh_interval(interval_hours, full_slots, full_mult=FULL_SLOT_REFRESH_MULT) -> float:
+    """满仓降频（纯函数）：满仓时候选池备胎替换无开仓收益，定时刷新间隔放大。
+    interval<=0 保持 0（仅平仓/信号触发）；full_slots=False 返回原间隔。"""
+    try:
+        base = float(interval_hours or 0.0)
+    except (TypeError, ValueError):
+        return 0.0
+    if base <= 0:
+        return 0.0
+    try:
+        mult = float(full_mult or 1.0)
+    except (TypeError, ValueError):
+        mult = 1.0
+    if mult < 1.0:
+        mult = 1.0
+    return base * mult if full_slots else base
+
+
 class DcaTpBotBase(IStrategy):
     """多空共用基类：所有逻辑都在这里，用 self._is_short 判方向"""
 
@@ -675,6 +696,45 @@ class DcaTpBotBase(IStrategy):
             value = 0.0
         return value if value > 0 else 0.0
 
+    def _scanner_swap_min_score_gain(self) -> float:
+        """换币最小增益门（实盘/回测同口径）：对冲读 hedge_swap_min_score_gain，
+        多因子读 scanner_swap_min_score_gain，缺省 5.0；<=0 表示关闭。"""
+        config = self._historical_scanner_config()
+        is_hedge = bool(config.get("hedge_mode"))
+        key = "hedge_swap_min_score_gain" if is_hedge else "scanner_swap_min_score_gain"
+        raw = config.get(key)
+        if raw is None:
+            raw = 5.0
+        try:
+            value = float(raw)
+        except (TypeError, ValueError):
+            value = 5.0
+        return value if value > 0 else 0.0
+
+    def _scanner_evict_stale_rounds(self) -> int:
+        """未持仓成员滞回淘汰轮数（实盘/回测同口径），缺省 2；0=关闭。"""
+        config = self._historical_scanner_config()
+        raw = config.get("scanner_evict_stale_rounds")
+        if raw is None:
+            raw = 2
+        try:
+            value = int(raw)
+        except (TypeError, ValueError):
+            value = 2
+        return max(0, value)
+
+    def _scanner_evict_hysteresis(self) -> float:
+        """未持仓成员滞回容差（实盘/回测同口径），缺省 5.0；0=不留容差。"""
+        config = self._historical_scanner_config()
+        raw = config.get("scanner_evict_hysteresis")
+        if raw is None:
+            raw = 5.0
+        try:
+            value = float(raw)
+        except (TypeError, ValueError):
+            value = 5.0
+        return max(0.0, value)
+
     def _historical_whitelist_cap(self) -> int:
         """白名单容量统一为最大持仓数（对冲=交易对数，弹性仓位取基础最大持仓数）。
 
@@ -719,10 +779,23 @@ class DcaTpBotBase(IStrategy):
         except Exception:
             return 1
 
+    def _is_full_slots(self, current_time=None) -> bool:
+        """当前是否已满仓（持仓数 >= 有效最大持仓数），用于满仓降频。"""
+        try:
+            open_count = len(Trade.get_open_trades())
+        except Exception:
+            open_count = 0
+        try:
+            cap = max(1, int(self._max_open_cap_effective(current_time) or 1))
+        except Exception:
+            cap = 1
+        return open_count >= cap
+
     def _evolve_historical_whitelist(self, score_map: dict, current_time=None,
                                     closed_pairs=None) -> list:
         """与实盘 evolve_whitelist 同口径逐步演化历史白名单：
-        - 持仓币钉住；未持仓成员保留，仅在更优达标候选出现时替换；
+        - 持仓币钉住；未持仓成员保留，仅在更优达标候选出现时替换（受最小增益门约束）；
+        - 未持仓成员滞回淘汰（连续 N 轮掉出全池/低于门槛-滞回带则移出）；
         - 普通模式每轮最多新增 target_count 个；
         - 最优筛选模式每轮最多新增 min(3, target_count) 个且需 >= 最优门槛（对冲仍为 1）；
         - 容量 = maxOpenTrades × 3（多因子，对冲固定 1）。"""
@@ -750,6 +823,11 @@ class DcaTpBotBase(IStrategy):
             is_hedge = False
         target_n = int(self._historical_target_count() or 1)
         accum_batch = None if is_hedge else max(1, min(3, target_n))
+        stale_counts = getattr(self, "_historical_whitelist_stale_counts", None)
+        if not isinstance(stale_counts, dict):
+            stale_counts = {}
+            self._historical_whitelist_stale_counts = stale_counts
+        min_gain = self._scanner_swap_min_score_gain()
         whitelist, added = evolve_whitelist(
             baseline,
             score_map or {},
@@ -760,8 +838,11 @@ class DcaTpBotBase(IStrategy):
             closed_pairs=closed_pairs or set(),
             optimal_min_score=self._historical_optimal_min_score(),
             accumulate_batch=accum_batch,
+            min_gain=min_gain,
+            evict_hysteresis=self._scanner_evict_hysteresis(),
+            evict_stale_rounds=self._scanner_evict_stale_rounds(),
+            stale_counts=stale_counts,
         )
-        min_gain = self._hedge_swap_min_score_gain()
         if min_gain > 0 and added:
             whitelist, added = apply_swap_cost_gate(
                 baseline,
@@ -943,6 +1024,7 @@ class DcaTpBotBase(IStrategy):
         now = pd.Timestamp(current_time)
         now = now.tz_localize("UTC") if now.tzinfo is None else now.tz_convert("UTC")
         interval = max(0.0, float(self._dynamic_whitelist_interval_hours()))
+        interval = pure_effective_refresh_interval(interval, self._is_full_slots(current_time))
         last = self._historical_universe_last_scan
         close_refresh_due = (
             self._historical_universe_pending_at is not None
@@ -1195,7 +1277,9 @@ class DcaTpBotBase(IStrategy):
             now = _time.time()
             empty_wl = not self._get_effective_whitelist()
             failed = bool(getattr(self, "_whitelist_scan_failed", False))
-            interval_s = interval_h * 3600.0
+            full_slots = self._is_full_slots()
+            effective_interval_h = pure_effective_refresh_interval(interval_h, full_slots)
+            interval_s = effective_interval_h * 3600.0
             if empty_wl or failed:
                 # 空白名单或上次扫描失败：按短间隔重试，不等待完整周期
                 interval_s = min(interval_s, self._WHITELIST_RETRY_MIN_SECONDS)
@@ -1225,7 +1309,9 @@ class DcaTpBotBase(IStrategy):
 
             logger.info(
                 f"{PAIR_SWITCH_TAG} 定时刷新动态白名单 | "
-                f"间隔={interval_h}h | 距上次扫描 {((now - last) / 3600.0):.1f}h"
+                f"间隔={interval_h}h"
+                f"{f'→满仓降频={effective_interval_h:g}h' if full_slots else ''} | "
+                f"距上次扫描 {((now - last) / 3600.0):.1f}h"
                 f"{' | 空白名单立即补扫' if empty_wl else (' | 上次失败重试' if failed else '')}"
             )
             # closed_pair 传空串：不移除任何币，纯粹把最优币轮换进白名单

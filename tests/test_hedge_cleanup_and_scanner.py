@@ -325,12 +325,19 @@ def test_backtest_evolve_historical_whitelist_applies_swap_cost_gate():
         n for n in tree.body
         if isinstance(n, ast.ClassDef) and n.name == "DcaTpBotBase"
     )
+    names = (
+        "_evolve_historical_whitelist",
+        "_hedge_swap_min_score_gain",
+        "_scanner_swap_min_score_gain",
+        "_scanner_evict_stale_rounds",
+        "_scanner_evict_hysteresis",
+    )
     nodes = [
         n for n in cls.body
         if isinstance(n, ast.FunctionDef)
-        and n.name in ("_evolve_historical_whitelist", "_hedge_swap_min_score_gain")
+        and n.name in names
     ]
-    assert len(nodes) == 2
+    assert len(nodes) == len(names)
     ns = {
         "evolve_whitelist": evolve_whitelist,
         "apply_swap_cost_gate": apply_swap_cost_gate,
@@ -339,6 +346,9 @@ def test_backtest_evolve_historical_whitelist_applies_swap_cost_gate():
     exec(compile(ast.Module(body=nodes, type_ignores=[]), "DcaTpBotBase.py", "exec"), ns)  # noqa: S102
     evolve_fn = ns["_evolve_historical_whitelist"]
     gain_fn = ns["_hedge_swap_min_score_gain"]
+    swap_gain_fn = ns["_scanner_swap_min_score_gain"]
+    evict_rounds_fn = ns["_scanner_evict_stale_rounds"]
+    evict_hyst_fn = ns["_scanner_evict_hysteresis"]
 
     class _Stub:
         def __init__(self, hedge=True):
@@ -350,6 +360,7 @@ def test_backtest_evolve_historical_whitelist_applies_swap_cost_gate():
             return {
                 "hedge_mode": self._hedge,
                 "hedge_swap_min_score_gain": 5.0,
+                "scanner_swap_min_score_gain": 5.0,
             }
 
         def _historical_whitelist_cap(self):
@@ -367,6 +378,15 @@ def test_backtest_evolve_historical_whitelist_applies_swap_cost_gate():
         def _hedge_swap_min_score_gain(self):
             return gain_fn(self)
 
+        def _scanner_swap_min_score_gain(self):
+            return swap_gain_fn(self)
+
+        def _scanner_evict_stale_rounds(self):
+            return evict_rounds_fn(self)
+
+        def _scanner_evict_hysteresis(self):
+            return evict_hyst_fn(self)
+
     # 对冲：C=53 相对被替换最弱 B=50 增益 3 < 5 → 不换币
     stub = _Stub(hedge=True)
     assert evolve_fn(stub, {"A": 90.0, "B": 50.0, "C": 53.0}, None, None) == ["A", "B"]
@@ -375,6 +395,9 @@ def test_backtest_evolve_historical_whitelist_applies_swap_cost_gate():
     stub = _Stub(hedge=True)
     assert evolve_fn(stub, {"A": 90.0, "B": 50.0, "C": 56.0}, None, None) == ["A", "C"]
 
-    # 非对冲：不应用换币成本门
+    # 非对冲：同样应用最小增益门（C=53 增益 3 < 5 → 不换币）
     stub = _Stub(hedge=False)
-    assert evolve_fn(stub, {"A": 90.0, "B": 50.0, "C": 53.0}, None, None) == ["A", "C"]
+    assert evolve_fn(stub, {"A": 90.0, "B": 50.0, "C": 53.0}, None, None) == ["A", "B"]
+    # 非对冲：增益 6 >= 5 → 放行替换
+    stub = _Stub(hedge=False)
+    assert evolve_fn(stub, {"A": 90.0, "B": 50.0, "C": 56.0}, None, None) == ["A", "C"]

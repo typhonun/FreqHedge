@@ -27,6 +27,10 @@ def evolve_whitelist(
     closed_pairs=None,
     optimal_min_score=OPTIMAL_MIN_SCORE,
     accumulate_batch=None,
+    min_gain=0.0,
+    evict_hysteresis=0.0,
+    evict_stale_rounds=0,
+    stale_counts=None,
 ):
     """按扫描模式逐步演化白名单，返回 (new_whitelist, added_pairs)。
 
@@ -34,7 +38,12 @@ def evolve_whitelist(
     - 白名单容量 cap 统一为 maxOpenTrades（对冲固定 1）；
     - 已持仓币钉住不动；未持仓白名单成员保留，仅在出现更优达标候选时被替换；
     - 选币门槛 = 开仓门槛：新增/替换候选都必须达到 optimal_min_score；
-      未持仓存量成员不因评分暂时回落被清退（开仓准入时仍会拦截低分）；
+    - 最小增益门（min_gain）：替换时新候选分数须高出被替换的最弱未持仓成员至少
+      min_gain，避免分数微小抖动造成高频换手；0=关闭（旧行为）；
+    - 滞回淘汰（evict_hysteresis / evict_stale_rounds）：未持仓成员在最新评分表中
+      缺失（被硬过滤淘汰）或分数低于 optimal_min_score - evict_hysteresis 时计一次
+      stale；连续 evict_stale_rounds 轮 stale 则移出白名单。stale 计数由调用方通过
+      stale_counts 字典跨轮持久化（原地更新）；evict_stale_rounds<=0 时关闭淘汰；
     - 普通模式：每轮最多新增 target_count 个达标候选；
     - 最优筛选模式：每轮新增 accumulate_batch 个（默认 1）达标候选；
     - 分数只用于排序/替换比较，硬过滤由调用方（score_map）保证。
@@ -75,6 +84,18 @@ def evolve_whitelist(
         min_score = float(optimal_min_score) if optimal_min_score is not None else None
     except (TypeError, ValueError):
         min_score = None
+    try:
+        min_gain = max(0.0, float(min_gain or 0.0))
+    except (TypeError, ValueError):
+        min_gain = 0.0
+    try:
+        evict_hysteresis = max(0.0, float(evict_hysteresis or 0.0))
+    except (TypeError, ValueError):
+        evict_hysteresis = 0.0
+    try:
+        evict_stale_rounds = max(0, int(evict_stale_rounds or 0))
+    except (TypeError, ValueError):
+        evict_stale_rounds = 0
 
     held = []
     seen = set()
@@ -91,10 +112,35 @@ def evolve_whitelist(
     for p in baseline_list:
         if p in open_set or p in closed_set or p in seen:
             continue
-        # 成员保留与开仓准入分离：存量成员不因评分暂时回落被清退，
-        # 仅在后续出现更优达标候选时被替换（开仓时由准入层校验评分）。
         retained_non_held.append(p)
         seen.add(p)
+
+    # 滞回淘汰：未持仓成员在最新评分表中缺失（硬过滤淘汰）或低于
+    # optimal_min_score - evict_hysteresis 时计一次 stale，连续 evict_stale_rounds
+    # 轮 stale 则移出白名单（持仓成员永不淘汰）。
+    if evict_stale_rounds > 0 and retained_non_held:
+        survivors = []
+        for p in retained_non_held:
+            sc = scores.get(p)
+            stale = (sc is None) or (
+                min_score is not None and sc < min_score - evict_hysteresis
+            )
+            if stale_counts is not None:
+                cnt = (int(stale_counts.get(p, 0) or 0) + 1) if stale else 0
+                stale_counts[p] = cnt
+                evict_now = cnt >= evict_stale_rounds
+            else:
+                evict_now = stale and evict_stale_rounds <= 1
+            if evict_now:
+                seen.discard(p)
+            else:
+                survivors.append(p)
+        retained_non_held = survivors
+    if stale_counts is not None:
+        keep_stale = set(retained_non_held)
+        for k in list(stale_counts.keys()):
+            if k not in keep_stale:
+                stale_counts.pop(k, None)
 
     if len(held) >= cap:
         retained_non_held = []
@@ -145,7 +191,7 @@ def evolve_whitelist(
                     worst_idx = idx
             if worst_idx is None:
                 break
-            if sc <= worst_score:
+            if sc <= worst_score or (sc - worst_score) < min_gain:
                 break
             old = current[worst_idx]
             current[worst_idx] = sym

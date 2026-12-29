@@ -1,5 +1,7 @@
 # backend/app/services/bot_hedge.py
 """动态白名单与对冲辅助（自 api/bots.py 外提，纯搬移无行为变更）。"""
+import math
+
 from app.core.config_manager import ConfigManager
 from app.services.bot_manager import BotManager
 from app.services.config_service import ConfigService
@@ -267,6 +269,45 @@ def _resolve_optimal_min_score(
     return max(0.0, min(100.0, value))
 
 
+def _resolve_swap_min_score_gain(filter_config: dict, is_hedge: bool) -> float:
+    """解析换币最小增益门（实盘/回测同口径）：对冲用 hedge_swap_min_score_gain，
+    多因子用 scanner_swap_min_score_gain，缺省 5.0；<=0 关闭。"""
+    cfg = filter_config or {}
+    key = "hedge_swap_min_score_gain" if is_hedge else "scanner_swap_min_score_gain"
+    raw = cfg.get(key)
+    if raw is None:
+        raw = 5.0
+    try:
+        value = float(raw)
+    except (TypeError, ValueError):
+        value = 5.0
+    if not math.isfinite(value):
+        value = 5.0
+    return value if value > 0 else 0.0
+
+
+def _resolve_evict_params(filter_config: dict) -> tuple[int, float]:
+    """解析未持仓成员滞回淘汰参数 (rounds, hysteresis)，缺省 (2, 5.0)。"""
+    cfg = filter_config or {}
+    raw_rounds = cfg.get("scanner_evict_stale_rounds")
+    if raw_rounds is None:
+        raw_rounds = 2
+    try:
+        rounds = int(raw_rounds)
+    except (TypeError, ValueError):
+        rounds = 2
+    raw_hyst = cfg.get("scanner_evict_hysteresis")
+    if raw_hyst is None:
+        raw_hyst = 5.0
+    try:
+        hyst = float(raw_hyst)
+    except (TypeError, ValueError):
+        hyst = 5.0
+    if not math.isfinite(hyst):
+        hyst = 5.0
+    return max(0, rounds), max(0.0, hyst)
+
+
 def _evolve_hedge_whitelist(
     baseline: list,
     score_map: dict,
@@ -277,11 +318,17 @@ def _evolve_hedge_whitelist(
     mode: str = "normal",
     target_count: int | None = None,
     optimal_min_score: float | None = None,
+    min_gain: float = 0.0,
+    evict_hysteresis: float = 0.0,
+    evict_stale_rounds: int = 0,
+    stale_counts: dict | None = None,
 ) -> tuple[list, list]:
     """对冲多对白名单演化：与多因子同口径（持仓钉住、空位轮换、容量=交易对数）。
 
     mode='normal'：每轮按分数补齐/替换到容量 cap；
     mode='accumulate'：每轮只新增 1 个 score>=optimal_min_score 的最高分候选。
+    min_gain / evict_hysteresis / evict_stale_rounds / stale_counts 与
+    grid_scanner.evolve_whitelist 同口径。
     """
     from app.services.grid_scanner import OPTIMAL_MIN_SCORE, evolve_whitelist
 
@@ -299,6 +346,10 @@ def _evolve_hedge_whitelist(
         target_count=target_count,
         closed_pairs=set(closed_pairs or []),
         optimal_min_score=float(optimal_min_score),
+        min_gain=min_gain,
+        evict_hysteresis=evict_hysteresis,
+        evict_stale_rounds=evict_stale_rounds,
+        stale_counts=stale_counts,
     )
 
 

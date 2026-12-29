@@ -424,13 +424,25 @@ def _load_periodic_scan_fn():
     tree = ast.parse((ROOT / "strategies" / "DcaTpBotBase.py").read_text(encoding="utf-8"))
     cls = next(n for n in tree.body if isinstance(n, ast.ClassDef) and n.name == "DcaTpBotBase")
     fn = next(n for n in cls.body if isinstance(n, ast.FunctionDef) and n.name == "_maybe_periodic_whitelist_scan")
+    pure_refresh = next(
+        n for n in tree.body
+        if isinstance(n, ast.FunctionDef) and n.name == "pure_effective_refresh_interval"
+    )
     ns = {
         "_time": _time,
         "logger": logging.getLogger("test"),
         "PAIR_SWITCH_TAG": "[PS]",
         "pure_hedge_should_timed_scan": lambda grp, is_short: True,
+        "FULL_SLOT_REFRESH_MULT": 3.0,
     }
-    exec(compile(ast.Module(body=[fn], type_ignores=[]), "DcaTpBotBase.py", "exec"), ns)
+    exec(
+        compile(
+            ast.Module(body=[pure_refresh, fn], type_ignores=[]),
+            "DcaTpBotBase.py",
+            "exec",
+        ),
+        ns,
+    )
     return ns["_maybe_periodic_whitelist_scan"]
 
 
@@ -465,6 +477,9 @@ class _PeriodicSelf:
         return self._last_whitelist_scan_ts
 
     def _is_whitelist_scanning(self):
+        return False
+
+    def _is_full_slots(self, current_time=None):
         return False
 
     def _fire_dynamic_whitelist_scan(self, closed_pair):

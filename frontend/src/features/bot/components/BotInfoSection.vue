@@ -127,6 +127,26 @@
                 >
                   当前有效白名单为空，策略会按重试间隔继续扫描补位（空白名单启动属正常状态）
                 </div>
+                <div v-if="pairStatusList.length > 0" class="pair-status-box">
+                  <div class="inline-field__hint" style="margin-top: 6px;">
+                    候选池 {{ pairStatusList.length }} 个 · 持仓 {{ holdingCount }} ·
+                    槽位 {{ whitelistStatus.open_count }}/{{ whitelistStatus.max_open_trades
+                    }}{{ whitelistStatus.full ? '（已满仓）' : '' }} · 准入分 {{ whitelistStatus.min_score }}
+                  </div>
+                  <div class="pair-status-list">
+                    <span v-for="item in pairStatusList" :key="item.pair" class="pair-status-item">
+                      <span class="pair-name">{{ shortPair(item.pair) }}</span>
+                      <el-tag
+                        size="small"
+                        :type="item.status === 'holding' ? 'success' : 'info'"
+                      >{{ reasonLabel(item.reason) }}</el-tag>
+                      <span v-if="item.score != null" class="pair-score">{{ Number(item.score).toFixed(1) }}</span>
+                    </span>
+                  </div>
+                  <div class="inline-field__hint">
+                    候选池 = 有资格开仓的备选；还需 新鲜信号 + 位置过滤 + 空余槽位 才会真正开仓。
+                  </div>
+                </div>
               </div>
 
               <!-- 对冲模式（仅网格）：单币多空对冲，保存时自动创建多/空两个机器人 -->
@@ -203,6 +223,42 @@ const pairSelectModeModel = computed({
   get: () => props.pairSelectMode,
   set: (v) => emit('update:pairSelectMode', v),
 })
+
+const pairStatusList = computed(() => {
+  const list = props.whitelistStatus?.pair_status
+  return Array.isArray(list) ? list : []
+})
+const holdingCount = computed(() =>
+  pairStatusList.value.filter((item) => item.status === 'holding').length
+)
+const shortPair = (pair) => String(pair || '').split('/')[0]
+const REASON_LABELS = {
+  holding: '持仓中',
+  slot_full: '槽位已满',
+  no_score: '无评分/硬过滤',
+  score_low: '评分不足',
+  waiting_signal: '候选·等信号',
+  scan_lock: '扫描锁/换币挂起',
+  whitelist: '不在白名单',
+  duplicate_candle: '同K已尝试',
+  stale_data: '行情过期',
+  same_side_open: '已有同向持仓',
+  range: '价格区间外',
+  entry_position: '入场位置过滤',
+  min_notional: '低于最小下单额',
+  margin_limit: '保证金占用限制',
+  trend: '趋势过滤',
+  ema_filter: 'EMA 排列过滤',
+  daily_filter: '日线过滤',
+  elastic: '弹性槽位拦截',
+  swap_gain_low: '换币增益不足',
+  score_low_stale: '旧快照评分不足',
+  score_stale: '评分过期',
+  signal_expired: '信号过期',
+  price_drift: '价格漂移过大',
+  disabled: '未启用',
+}
+const reasonLabel = (reason) => REASON_LABELS[String(reason || '')] || String(reason || '-')
 </script>
 
 <style scoped>
@@ -425,5 +481,27 @@ const pairSelectModeModel = computed({
 
 .inline-check {
   margin-left: 4px;
+}
+
+.pair-status-box {
+  margin-top: 6px;
+}
+.pair-status-list {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 6px 12px;
+  margin-top: 6px;
+}
+.pair-status-item {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  font-size: 12px;
+}
+.pair-name {
+  font-weight: 600;
+}
+.pair-score {
+  color: var(--el-text-color-secondary);
 }
 </style>

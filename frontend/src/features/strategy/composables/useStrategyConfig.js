@@ -441,6 +441,9 @@ const createDefaultStrategyConfig = (side = "long") => ({
         scanner_mcap_top_n: 200,
         scanner_accumulate: false,
         scanner_optimal_min_score: 55,
+        scanner_swap_min_score_gain: 5,
+        scanner_evict_stale_rounds: 2,
+        scanner_evict_hysteresis: 5,
         // 候选池硬过滤（0/禁用时按含义生效）
         scanner_min_atr_pct: 3,
         scanner_max_hurst: 0.65,
@@ -693,6 +696,15 @@ const normalizeAmountMode = (config) => {
     }
     if (config.pair_switch.scanner_optimal_min_score == null) {
         config.pair_switch.scanner_optimal_min_score = 55
+    }
+    if (config.pair_switch.scanner_swap_min_score_gain == null) {
+        config.pair_switch.scanner_swap_min_score_gain = 5
+    }
+    if (config.pair_switch.scanner_evict_stale_rounds == null) {
+        config.pair_switch.scanner_evict_stale_rounds = 2
+    }
+    if (config.pair_switch.scanner_evict_hysteresis == null) {
+        config.pair_switch.scanner_evict_hysteresis = 5
     }
     if (config.pair_switch.scanner_min_atr_pct == null) {
         config.pair_switch.scanner_min_atr_pct = 3

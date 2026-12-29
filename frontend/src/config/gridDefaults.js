@@ -40,6 +40,11 @@ export const GRID_DEFAULTS = Object.freeze({
   // ★ 最优筛选：每轮全池取最高且达标的 1 个逐步累积，白名单上限=最大持仓数
   scanner_accumulate: false,
   scanner_optimal_min_score: 55, // 最优筛选每轮新增币的最低评分门槛
+  // 换币最小增益门（非对冲多因子）：替换未持仓成员时新候选须高出被替换者至少该增益
+  scanner_swap_min_score_gain: 5,
+  // 未持仓成员滞回淘汰：连续 N 轮掉出全池/低于(门槛-滞回带)则移出白名单（0=关闭）
+  scanner_evict_stale_rounds: 2,
+  scanner_evict_hysteresis: 5,
   // 候选池硬过滤（0/禁用时按含义生效）
   scanner_min_atr_pct: 3,
   scanner_max_hurst: 0.65,

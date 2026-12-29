@@ -752,6 +752,9 @@ export function useBotSaveFlow(deps) {
         strategyConfig.grid.entry_max_range_pos_long = Math.min(1, Math.max(0, Number(filters.entryMaxRangePosLong ?? 0.85) || 0))
         strategyConfig.grid.entry_min_range_pos_short = Math.min(1, Math.max(0, Number(filters.entryMinRangePosShort ?? 0.15) || 0))
         strategyConfig.grid.scanner_per_round_batch = Math.max(0, Number(filters.perRoundBatch ?? 0) || 0)
+        strategyConfig.grid.scanner_swap_min_score_gain = Math.max(0, Number(filters.swapMinScoreGain ?? 5) || 0)
+        strategyConfig.grid.scanner_evict_stale_rounds = Math.max(0, Math.round(Number(filters.evictStaleRounds ?? 2) || 0))
+        strategyConfig.grid.scanner_evict_hysteresis = Math.max(0, Number(filters.evictHysteresis ?? 5) || 0)
       }
     } else {
       if (!strategyConfig.pair_switch || typeof strategyConfig.pair_switch !== 'object') {
@@ -767,6 +770,9 @@ export function useBotSaveFlow(deps) {
       strategyConfig.pair_switch.entry_max_range_pos_long = Math.min(1, Math.max(0, Number(filters.entryMaxRangePosLong ?? 0.85) || 0))
       strategyConfig.pair_switch.entry_min_range_pos_short = Math.min(1, Math.max(0, Number(filters.entryMinRangePosShort ?? 0.15) || 0))
       strategyConfig.pair_switch.scanner_per_round_batch = Math.max(0, Number(filters.perRoundBatch ?? 0) || 0)
+      strategyConfig.pair_switch.scanner_swap_min_score_gain = Math.max(0, Number(filters.swapMinScoreGain ?? 5) || 0)
+      strategyConfig.pair_switch.scanner_evict_stale_rounds = Math.max(0, Math.round(Number(filters.evictStaleRounds ?? 2) || 0))
+      strategyConfig.pair_switch.scanner_evict_hysteresis = Math.max(0, Number(filters.evictHysteresis ?? 5) || 0)
     }
     if (pairSelectMode.value !== 'scanner') {
       if (Array.isArray(botBaseInfo.value.pair)) {

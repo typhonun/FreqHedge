@@ -86,6 +86,10 @@ def _scanner_selection_identity(scanner) -> dict:
         "dynamic_whitelist_interval_hours": _float("dynamic_whitelist_interval_hours"),
         "scanner_accumulate": bool(scanner.get("scanner_accumulate", False)),
         "scanner_optimal_min_score": _float("scanner_optimal_min_score"),
+        # 换币最小增益门与未持仓成员滞回淘汰（影响白名单演化，需进身份）
+        "scanner_swap_min_score_gain": _float("scanner_swap_min_score_gain", 5.0),
+        "scanner_evict_stale_rounds": _int("scanner_evict_stale_rounds"),
+        "scanner_evict_hysteresis": _float("scanner_evict_hysteresis", 5.0),
         "scanner_target_long": _int("scanner_target_long"),
         "scanner_target_short": _int("scanner_target_short"),
         # 候选池硬过滤与每轮新增/替换数量（影响选币与白名单演化，需进身份）
@@ -150,7 +154,7 @@ def _scanner_manifest_index_identity(
     scanner = _scanner_config(bot, side) or {}
     scanner_identity = _scanner_selection_identity(scanner)
     return {
-        "version": 4,
+        "version": 5,
         "bot_id": bot_id,
         "side": "hedge" if scanner.get("hedge_mode") else side,
         "timerange": timerange,
@@ -805,7 +809,7 @@ def _precompute_historical_scanner(
         mcap_supplies = _pair_mcap_supplies(pairs, supplies)
 
     selection_identity = {
-        "version": 6,
+        "version": 7,
         "side": identity["side"],
         "trading_mode": identity["trading_mode"],
         "scanner": identity["scanner"],

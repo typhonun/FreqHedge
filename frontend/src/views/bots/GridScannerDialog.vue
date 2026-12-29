@@ -49,11 +49,12 @@
       </div>
 
       <div class="control-block">
-        <div class="block-title">白名单/开仓门禁</div>
+        <div class="block-title">候选池 / 开仓资格（白名单 ≠ 必然开仓）</div>
         <div class="filter-hint">
-          准入分与入场位置过滤决定是否进入白名单/开仓；<br/>
-          每轮新增/替换数量控制换仓速度（0=自动：普通 min(3,cap)、最优 1、对冲 1）。<br/>
-          默认保持现行：准入分 55、入场位置 0.85/0.15、每轮 0（自动）。
+          <b>候选池</b>：按准入分与硬过滤进入白名单（容量 = 最大持仓数 × 3），是「有资格开仓」的备选集合；<br/>
+          <b>开仓资格</b>：候选池成员还需同时满足 评分达标 + 新鲜开仓信号 + 位置过滤 + 未被冷却 + 有空余持仓槽位 才会真正开仓。<br/>
+          因此白名单里有币未开仓属于正常状态（槽位满 / 无信号 / 分数回落 / 位置过高 / 冷却中）。<br/>
+          默认保持现行：准入分 55、入场位置 0.85/0.15。
         </div>
         <div class="accumulate-row">
           <span class="field-label">准入最低分</span>
@@ -71,15 +72,19 @@
             v-model="entryMinRangePosShort" :min="0" :max="1" :step="0.05"
             size="small" controls-position="right" class="num-input short"
           />
-          <span class="field-label">每轮新增/替换（0 自动）</span>
+        </div>
+        <div class="accumulate-row">
+          <span class="field-label">换币最小增益（0 关闭）</span>
           <el-input-number
-            v-model="perRoundBatch" :min="0" :max="10"
+            v-model="swapMinScoreGain" :min="0" :max="100" :step="1" :precision="1"
             size="small" controls-position="right" class="num-input short"
           />
         </div>
         <div class="filter-hint">
-          多因子模式内置信号驱动：候选池常驻评分，开仓信号出现即按评分准入，不再有固定刷新间隔；评分过期/缺失时自动定向补扫。<br/>
-          预览列出全部达标候选，实际入选受白名单容量限制（最大持仓数 × 3）。
+          换币最小增益：替换未持仓成员时新候选须高出被替换者至少该分值，避免抖动换手；<br/>
+          多因子模式内置信号驱动：候选池常驻评分，开仓信号出现即按评分准入，评分过期/缺失时自动定向补扫。<br/>
+          预览列出全部达标候选，实际入选受白名单容量限制（最大持仓数 × 3）。<br/>
+          每轮新增/替换、未持仓淘汰轮数、滞回容差为高级内部参数，已按默认值内置（0=自动/按默认），仍可通过配置文件覆盖。
         </div>
         <el-button type="primary" :loading="loading" @click="startScan" class="scan-btn">
           {{ loading ? '扫描中...' : '立即扫描' }}
@@ -222,6 +227,9 @@ const props = defineProps({
   initialEntryMaxRangePosLong: { type: Number, default: 0.85 },
   initialEntryMinRangePosShort: { type: Number, default: 0.15 },
   initialPerRoundBatch: { type: Number, default: 0 },
+  initialSwapMinScoreGain: { type: Number, default: 5 },
+  initialEvictStaleRounds: { type: Number, default: 2 },
+  initialEvictHysteresis: { type: Number, default: 5 },
   // 当前机器人交易方向：'long' 只筛做多、'short' 只筛做空、'both' 双向都筛
   direction: { type: String, default: 'both' },
   // 已被其他机器人同方向占用的交易对 {pair: ['long'|'short']}
@@ -259,6 +267,15 @@ const entryMinRangePosShort = ref(
 )
 const perRoundBatch = ref(
   Number.isFinite(Number(props.initialPerRoundBatch)) ? Number(props.initialPerRoundBatch) : 0
+)
+const swapMinScoreGain = ref(
+  Number.isFinite(Number(props.initialSwapMinScoreGain)) ? Number(props.initialSwapMinScoreGain) : 5
+)
+const evictStaleRounds = ref(
+  Number.isFinite(Number(props.initialEvictStaleRounds)) ? Number(props.initialEvictStaleRounds) : 2
+)
+const evictHysteresis = ref(
+  Number.isFinite(Number(props.initialEvictHysteresis)) ? Number(props.initialEvictHysteresis) : 5
 )
 
 watch(
@@ -307,6 +324,24 @@ watch(
   () => props.initialPerRoundBatch,
   (v) => {
     perRoundBatch.value = Number.isFinite(Number(v)) ? Number(v) : 0
+  }
+)
+watch(
+  () => props.initialSwapMinScoreGain,
+  (v) => {
+    swapMinScoreGain.value = Number.isFinite(Number(v)) ? Number(v) : 5
+  }
+)
+watch(
+  () => props.initialEvictStaleRounds,
+  (v) => {
+    evictStaleRounds.value = Number.isFinite(Number(v)) ? Number(v) : 2
+  }
+)
+watch(
+  () => props.initialEvictHysteresis,
+  (v) => {
+    evictHysteresis.value = Number.isFinite(Number(v)) ? Number(v) : 5
   }
 )
 watch(
@@ -387,6 +422,9 @@ const confirm = () => {
       entryMaxRangePosLong: Math.min(1, Math.max(0, Number(entryMaxRangePosLong.value) || 0)),
       entryMinRangePosShort: Math.min(1, Math.max(0, Number(entryMinRangePosShort.value) || 0)),
       perRoundBatch: Math.max(0, Number(perRoundBatch.value) || 0),
+      swapMinScoreGain: Math.max(0, Number(swapMinScoreGain.value) || 0),
+      evictStaleRounds: Math.max(0, Math.round(Number(evictStaleRounds.value) || 0)),
+      evictHysteresis: Math.max(0, Number(evictHysteresis.value) || 0),
     }
   )
   onClose()
