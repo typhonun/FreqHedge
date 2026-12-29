@@ -60,6 +60,7 @@
               候选池：按准入分与硬过滤进入白名单（容量=最大持仓数×3），是有资格开仓的备选集合。<br/>
               开仓资格：还需 评分达标 + 新鲜信号 + 位置过滤 + 未冷却 + 有空余槽位 才真正开仓。<br/>
               所以白名单有币未开仓属正常（槽位满 / 无信号 / 分数回落 / 位置过高 / 冷却中）。<br/>
+              多因子固定批量累积：每轮最多新增 3 个达标候选，逐步填满候选池（不提供最优/普通切换）。<br/>
               每轮新增/替换、未持仓淘汰轮数、滞回容差为高级内部参数，按默认内置，可通过配置文件覆盖。
             </template>
             <el-icon class="label-info"><InfoFilled /></el-icon>
@@ -257,7 +258,6 @@ const visible = defineModel({ type: Boolean, default: false })
 const props = defineProps({
   initialVolumeTopN: { type: Number, default: 200 },
   initialMcapTopN: { type: Number, default: 200 },
-  initialAccumulate: { type: Boolean, default: false },
   initialOptimalMinScore: { type: Number, default: 55 },
   initialMinAtrPct: { type: Number, default: 3 },
   initialMaxHurst: { type: Number, default: 0.65 },
@@ -289,7 +289,6 @@ const directionHint = computed(() => (
     : props.direction === 'short' ? '（当前方向：做空，仅筛选做空）'
       : ''
 ))
-const accumulate = ref(Boolean(props.initialAccumulate))
 const optimalMinScore = ref(
   Number.isFinite(Number(props.initialOptimalMinScore))
     ? Number(props.initialOptimalMinScore)
@@ -322,12 +321,6 @@ const evictHysteresis = ref(
   Number.isFinite(Number(props.initialEvictHysteresis)) ? Number(props.initialEvictHysteresis) : 5
 )
 
-watch(
-  () => props.initialAccumulate,
-  (v) => {
-    accumulate.value = Boolean(v)
-  }
-)
 watch(
   () => props.initialOptimalMinScore,
   (v) => {
@@ -412,7 +405,6 @@ const maxResultScore = computed(() => results.value.reduce(
 ))
 const belowOptimalThreshold = computed(() => (
   scanCompleted.value
-  && accumulate.value
   && results.value.length > 0
   && maxResultScore.value < Number(optimalMinScore.value || 0)
 ))
@@ -445,7 +437,7 @@ const startScan = async () => {
     if (merged.length === 0) {
       ElMessage.info(`无候选达到准入最低分 ${optimalMinScore.value}（或 TopN/硬过滤后为空）；可先保存启动，策略会继续按重试间隔扫描补位`)
     } else if (belowOptimalThreshold.value) {
-      ElMessage.warning(`全池最高分 ${maxResultScore.value.toFixed(1)} 低于准入最低分 ${optimalMinScore.value}，最优筛选模式下不会入选`)
+      ElMessage.warning(`全池最高分 ${maxResultScore.value.toFixed(1)} 低于准入最低分 ${optimalMinScore.value}，不会入选`)
     }
   } catch (e) {
     ElMessage.error('扫描失败，请检查后端服务')
@@ -462,7 +454,7 @@ const confirm = () => {
   emit(
     'confirm',
     selectedRows.value,
-    accumulate.value,
+    { accumulate: false },
     {
       ...filters.value,
       optimalMinScore: Math.min(100, Math.max(0, Number(optimalMinScore.value) || 55)),

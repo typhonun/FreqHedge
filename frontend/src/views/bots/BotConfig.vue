@@ -131,7 +131,6 @@
       :taken-pairs="takenPairsPlain"
       :initial-volume-top-n="scannerFilters.volumeTopN"
       :initial-mcap-top-n="scannerFilters.mcapTopN"
-      :initial-accumulate="scannerAccumulate"
       :initial-optimal-min-score="scannerFilters.optimalMinScore"
       :initial-min-atr-pct="scannerFilters.minAtrPct"
       :initial-max-hurst="scannerFilters.maxHurst"

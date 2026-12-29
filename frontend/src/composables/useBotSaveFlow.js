@@ -748,7 +748,8 @@ export function useBotSaveFlow(deps) {
       if (strategyConfig.grid) {
         strategyConfig.grid.scanner_volume_top_n = volumeTopN
         strategyConfig.grid.scanner_mcap_top_n = mcapTopN
-        strategyConfig.grid.scanner_accumulate = Boolean(targets.accumulate)
+        // 多因子面板隐藏最优/普通切换：固定普通批量累积（每轮最多 3 个达标候选）
+        strategyConfig.grid.scanner_accumulate = false
         strategyConfig.grid.scanner_optimal_min_score = optimalMinScore
         strategyConfig.grid.scanner_min_atr_pct = Math.max(0, Number(filters.minAtrPct ?? 3) || 0)
         strategyConfig.grid.scanner_max_hurst = Number(filters.maxHurst ?? 0.65) || 0
@@ -771,7 +772,8 @@ export function useBotSaveFlow(deps) {
       }
       strategyConfig.pair_switch.scanner_volume_top_n = volumeTopN
       strategyConfig.pair_switch.scanner_mcap_top_n = mcapTopN
-      strategyConfig.pair_switch.scanner_accumulate = Boolean(targets.accumulate)
+      // 多因子面板隐藏最优/普通切换：固定普通批量累积（每轮最多 3 个达标候选）
+      strategyConfig.pair_switch.scanner_accumulate = false
       strategyConfig.pair_switch.scanner_optimal_min_score = optimalMinScore
       strategyConfig.pair_switch.scanner_min_atr_pct = Math.max(0, Number(filters.minAtrPct ?? 3) || 0)
       strategyConfig.pair_switch.scanner_max_hurst = Number(filters.maxHurst ?? 0.65) || 0
