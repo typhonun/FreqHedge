@@ -2,7 +2,12 @@
   <el-dialog v-model="visible" title="多因子选币" width="800px" @close="onClose">
     <div class="controls">
       <div class="control-block">
-        <div class="block-title">筛选范围</div>
+        <div class="block-title">
+          筛选范围
+          <el-tooltip placement="top" effect="dark" content="24h成交量/市值 TopN 用于圈定候选池；市值 TopN 设 0 可关闭市值过滤（历史回测用 已收盘价×流通供应量 在永续全集内排名）。">
+            <el-icon class="label-info"><InfoFilled /></el-icon>
+          </el-tooltip>
+        </div>
         <div class="fields">
           <div class="field">
             <span class="field-label">24h成交量 TopN</span>
@@ -19,15 +24,14 @@
             />
           </div>
         </div>
-        <div class="filter-hint">市值 TopN 设为 0 可关闭市值过滤；历史回测使用「已收盘价 × 流通供应量」在永续全集内排名。</div>
       </div>
 
       <div class="control-block">
-        <div class="block-title">候选池过滤（进入候选池的硬过滤）</div>
-        <div class="filter-hint">
-          成交量/市值 TopN 与 ATR/Hurst/ADX 门槛用于决定哪些币进入候选池；<br/>
-          ATR 低于阈值、Hurst 高于上限（0=禁用）、ADX 高于上限（0=禁用）都会剔除。<br/>
-          默认保持现行：ATR 3.0%、Hurst 0.65、ADX 禁用。
+        <div class="block-title">
+          候选池过滤
+          <el-tooltip placement="top" effect="dark" content="进入候选池的硬过滤：ATR 低于下限、Hurst 高于上限、ADX 高于上限（0=禁用）的币会被剔除；默认 ATR 3.0%、Hurst 0.65、ADX 禁用。">
+            <el-icon class="label-info"><InfoFilled /></el-icon>
+          </el-tooltip>
         </div>
         <div class="accumulate-row">
           <span class="field-label">ATR 下限%</span>
@@ -49,28 +53,48 @@
       </div>
 
       <div class="control-block">
-        <div class="block-title">候选池 / 开仓资格（白名单 ≠ 必然开仓）</div>
-        <div class="filter-hint">
-          <b>候选池</b>：按准入分与硬过滤进入白名单（容量 = 最大持仓数 × 3），是「有资格开仓」的备选集合；<br/>
-          <b>开仓资格</b>：候选池成员还需同时满足 评分达标 + 新鲜开仓信号 + 位置过滤 + 未被冷却 + 有空余持仓槽位 才会真正开仓。<br/>
-          因此白名单里有币未开仓属于正常状态（槽位满 / 无信号 / 分数回落 / 位置过高 / 冷却中）。<br/>
-          默认保持现行：准入分 55、入场位置 0.85/0.15。
+        <div class="block-title">
+          候选池 / 开仓资格
+          <el-tooltip placement="top" effect="dark">
+            <template #content>
+              候选池：按准入分与硬过滤进入白名单（容量=最大持仓数×3），是有资格开仓的备选集合。<br/>
+              开仓资格：还需 评分达标 + 新鲜信号 + 位置过滤 + 未冷却 + 有空余槽位 才真正开仓。<br/>
+              所以白名单有币未开仓属正常（槽位满 / 无信号 / 分数回落 / 位置过高 / 冷却中）。<br/>
+              每轮新增/替换、未持仓淘汰轮数、滞回容差为高级内部参数，按默认内置，可通过配置文件覆盖。
+            </template>
+            <el-icon class="label-info"><InfoFilled /></el-icon>
+          </el-tooltip>
         </div>
         <div class="accumulate-row">
-          <span class="field-label">准入最低分</span>
+          <span class="field-label">
+            准入最低分
+            <el-tooltip placement="top" effect="dark" content="入选白名单与开仓准入的最低评分（默认 55）。">
+              <el-icon class="label-info"><InfoFilled /></el-icon>
+            </el-tooltip>
+          </span>
           <el-input-number
             v-model="optimalMinScore" :min="0" :max="100"
             size="small" controls-position="right" class="num-input short"
           />
           <template v-if="showLong">
-            <span class="field-label">做多位置上限</span>
+            <span class="field-label">
+              做多位置上限
+              <el-tooltip placement="top" effect="dark" content="首仓位置过滤：做多拒绝区间位置高于该上限（默认 0.85）。">
+                <el-icon class="label-info"><InfoFilled /></el-icon>
+              </el-tooltip>
+            </span>
             <el-input-number
               v-model="entryMaxRangePosLong" :min="0" :max="1" :step="0.05"
               size="small" controls-position="right" class="num-input short"
             />
           </template>
           <template v-if="showShort">
-            <span class="field-label">做空位置下限</span>
+            <span class="field-label">
+              做空位置下限
+              <el-tooltip placement="top" effect="dark" content="首仓位置过滤：做空拒绝区间位置低于该下限（默认 0.15）。">
+                <el-icon class="label-info"><InfoFilled /></el-icon>
+              </el-tooltip>
+            </span>
             <el-input-number
               v-model="entryMinRangePosShort" :min="0" :max="1" :step="0.05"
               size="small" controls-position="right" class="num-input short"
@@ -78,23 +102,26 @@
           </template>
         </div>
         <div class="accumulate-row">
-          <span class="field-label">定时刷新间隔(h)</span>
+          <span class="field-label">
+            定时刷新间隔(h)
+            <el-tooltip placement="top" effect="dark" content="候选池定时兜底刷新间隔（小时）；兜底刷新（信号驱动为主）、0=仅平仓/信号触发、满仓自动降频（间隔×3）。">
+              <el-icon class="label-info"><InfoFilled /></el-icon>
+            </el-tooltip>
+          </span>
           <el-input-number
             v-model="dynamicWhitelistIntervalHours" :min="0" :max="24" :step="1" :precision="0"
             size="small" controls-position="right" class="num-input short"
           />
-          <span class="field-label">换币评分增益（0 关闭）</span>
+          <span class="field-label">
+            换币评分增益（0 关闭）
+            <el-tooltip placement="top" effect="dark" content="替换未持仓成员时新候选须高出被替换者至少该分值，避免抖动换手；0=关闭。">
+              <el-icon class="label-info"><InfoFilled /></el-icon>
+            </el-tooltip>
+          </span>
           <el-input-number
             v-model="swapMinScoreGain" :min="0" :max="100" :step="1" :precision="1"
             size="small" controls-position="right" class="num-input short"
           />
-        </div>
-        <div class="filter-hint">
-          定时刷新间隔：候选池定时兜底刷新间隔（小时），兜底刷新（信号驱动为主）、0=仅平仓/信号触发、满仓自动降频（间隔×3）；<br/>
-          换币评分增益：替换未持仓成员时新候选须高出被替换者至少该分值，避免抖动换手；<br/>
-          多因子模式内置信号驱动：候选池常驻评分，开仓信号出现即按评分准入，评分过期/缺失时自动定向补扫。<br/>
-          预览列出全部达标候选，实际入选受白名单容量限制（最大持仓数 × 3）。<br/>
-          每轮新增/替换、未持仓淘汰轮数、滞回容差为高级内部参数，已按默认值内置（0=自动/按默认），仍可通过配置文件覆盖。
         </div>
         <el-button type="primary" :loading="loading" @click="startScan" class="scan-btn">
           {{ loading ? '扫描中...' : '立即扫描' }}
@@ -195,6 +222,7 @@
 import { ref, watch, computed } from 'vue'
 import axios from 'axios'
 import { ElMessage } from 'element-plus'
+import { InfoFilled } from '@element-plus/icons-vue'
 
 const API = '/api/scanner'
 const FILTER_STORAGE_KEY = 'grid_scanner_filters_v1'
@@ -494,9 +522,23 @@ const onClose = () => {
   gap: 8px;
 }
 .field-label {
+  display: inline-flex;
+  align-items: center;
+  gap: 3px;
   font-size: 13px;
   color: var(--el-text-color-regular);
   white-space: nowrap;
+}
+.label-info {
+  margin-left: 3px;
+  color: var(--el-color-info);
+  cursor: help;
+  font-size: 13px;
+  vertical-align: middle;
+  transition: color 0.2s;
+}
+.label-info:hover {
+  color: var(--el-color-primary);
 }
 .num-input {
   width: 130px;
