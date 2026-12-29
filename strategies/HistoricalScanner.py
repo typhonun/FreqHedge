@@ -10,8 +10,11 @@ import pandas as pd
 
 
 SCAN_TIMEFRAME_SECONDS = 4 * 60 * 60
+DAILY_TIMEFRAME_SECONDS = 24 * 60 * 60
 # 150 根 4h ≈ 25 天：保证 EMA100 有足够预热（与实盘 grid_scanner.limit=150 一致）
 SCAN_CANDLES = 150
+# 日线过滤需 EMA200 预热：至少 300 根已收盘日 K
+DAILY_SCAN_CANDLES = 300
 VOLUME_CANDLES = 6
 OPTIMAL_MIN_SCORE = 55.0
 
@@ -401,7 +404,12 @@ def append_snapshot(path: Path, timestamp: str, payload) -> None:
         )
 
 
-def _closed_history(frame: pd.DataFrame, as_of) -> pd.DataFrame:
+def _closed_history(
+    frame: pd.DataFrame,
+    as_of,
+    timeframe_seconds: int = SCAN_TIMEFRAME_SECONDS,
+    tail_candles: int = SCAN_CANDLES,
+) -> pd.DataFrame:
     if frame is None or frame.empty or "date" not in frame:
         return pd.DataFrame()
     dates = frame["date"]
@@ -409,13 +417,13 @@ def _closed_history(frame: pd.DataFrame, as_of) -> pd.DataFrame:
         dates = pd.to_datetime(dates, utc=True, errors="coerce")
     cutoff = pd.Timestamp(as_of)
     cutoff = cutoff.tz_localize("UTC") if cutoff.tzinfo is None else cutoff.tz_convert("UTC")
-    closed_at = dates + pd.to_timedelta(SCAN_TIMEFRAME_SECONDS, unit="s")
+    closed_at = dates + pd.to_timedelta(timeframe_seconds, unit="s")
     completed = frame.loc[(closed_at <= cutoff) & dates.notna()]
     if completed.empty or closed_at.loc[completed.index].iloc[-1] < cutoff - pd.Timedelta(
-        seconds=2 * SCAN_TIMEFRAME_SECONDS
+        seconds=2 * timeframe_seconds
     ):
         return pd.DataFrame()
-    return completed.tail(SCAN_CANDLES)
+    return completed.tail(tail_candles)
 
 
 def historical_volume_ranks(frames: dict[str, pd.DataFrame], as_of) -> list[str]:
@@ -576,12 +584,17 @@ def _ts_last_index(view: dict, cutoff64, timeframe_seconds: int):
     return i
 
 
-def _ts_history_slice(view: dict, cutoff64, timeframe_seconds: int):
-    """返回 (start, end) iloc 区间，对应 _closed_history(frame, as_of).tail(SCAN_CANDLES)。"""
+def _ts_history_slice(
+    view: dict,
+    cutoff64,
+    timeframe_seconds: int,
+    tail_candles: int = SCAN_CANDLES,
+):
+    """返回 (start, end) iloc 区间，对应 _closed_history(frame, as_of).tail(tail_candles)。"""
     i = _ts_last_index(view, cutoff64, timeframe_seconds)
     if i is None:
         return None
-    start = max(0, i + 1 - SCAN_CANDLES)
+    start = max(0, i + 1 - tail_candles)
     return start, i + 1
 
 
@@ -655,10 +668,15 @@ def historical_funding_rates_prepared(
     return rates
 
 
-def prepared_history(view: dict, as_of) -> pd.DataFrame:
-    """视图版本的 _closed_history(frame, as_of)：返回等价的 150 根窗口 DataFrame。"""
+def prepared_history(
+    view: dict,
+    as_of,
+    timeframe_seconds: int = SCAN_TIMEFRAME_SECONDS,
+    tail_candles: int = SCAN_CANDLES,
+) -> pd.DataFrame:
+    """视图版本的 _closed_history(frame, as_of)：返回等价的已收盘窗口 DataFrame。"""
     cutoff64 = _cutoff_datetime64(as_of)
-    rng = _ts_history_slice(view, cutoff64, SCAN_TIMEFRAME_SECONDS)
+    rng = _ts_history_slice(view, cutoff64, timeframe_seconds, tail_candles)
     if rng is None:
         return pd.DataFrame()
     return view["sub"].iloc[rng[0]:rng[1]]
@@ -1013,9 +1031,15 @@ def _build_candidate_pool(
             if daily_frames and symbol in daily_frames:
                 try:
                     if daily_prepared is not None and symbol in daily_prepared:
-                        daily_hist = prepared_history(daily_prepared[symbol], as_of)
+                        daily_hist = prepared_history(
+                            daily_prepared[symbol], as_of,
+                            DAILY_TIMEFRAME_SECONDS, DAILY_SCAN_CANDLES,
+                        )
                     else:
-                        daily_hist = _closed_history(daily_frames[symbol], as_of)
+                        daily_hist = _closed_history(
+                            daily_frames[symbol], as_of,
+                            DAILY_TIMEFRAME_SECONDS, DAILY_SCAN_CANDLES,
+                        )
                 except Exception:
                     daily_hist = None
             if daily_hist is None or "close" not in daily_hist:

@@ -538,7 +538,11 @@ def _scanner_worker_init(
         _SCANNER_WORKER_DAILY_FRAMES = _load_scanner_daily_data(
             pairs, Path(data_dir), candle_type
         )
-        _SCANNER_WORKER_DAILY_VIEWS = prepare_scan_views(_SCANNER_WORKER_DAILY_FRAMES)
+        _SCANNER_WORKER_DAILY_VIEWS = prepare_scan_views(
+            _SCANNER_WORKER_DAILY_FRAMES,
+            timeframe_seconds=_tf_to_seconds("1d"),
+            need_volume=False,
+        )
     else:
         _SCANNER_WORKER_DAILY_FRAMES = {}
         _SCANNER_WORKER_DAILY_VIEWS = {}
@@ -850,7 +854,14 @@ def _precompute_historical_scanner(
         _load_scanner_daily_data(pairs, data_dir, candle_type)
         if daily_trend_enable else {}
     )
-    daily_views = prepare_scan_views(daily_frames) if daily_frames else {}
+    daily_views = (
+        prepare_scan_views(
+            daily_frames,
+            timeframe_seconds=_tf_to_seconds("1d"),
+            need_volume=False,
+        )
+        if daily_frames else {}
+    )
     # 每轮新增/替换数量：0=自动（普通 min(3,cap)、最优 1、对冲 1）
     try:
         per_round_batch = int(scanner.get("scanner_per_round_batch", 0) or 0)
