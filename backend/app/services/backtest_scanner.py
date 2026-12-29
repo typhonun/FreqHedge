@@ -73,11 +73,11 @@ def _scanner_selection_identity(scanner) -> dict:
         except (TypeError, ValueError):
             return 0
 
-    def _float(key):
+    def _float(key, default=0.0):
         try:
-            return float(scanner.get(key, 0) or 0)
+            return float(scanner.get(key, default) or default)
         except (TypeError, ValueError):
-            return 0.0
+            return default
 
     return {
         "hedge_mode": bool(scanner.get("hedge_mode", False)),
@@ -88,6 +88,11 @@ def _scanner_selection_identity(scanner) -> dict:
         "scanner_optimal_min_score": _float("scanner_optimal_min_score"),
         "scanner_target_long": _int("scanner_target_long"),
         "scanner_target_short": _int("scanner_target_short"),
+        # 候选池硬过滤与每轮新增/替换数量（影响选币与白名单演化，需进身份）
+        "scanner_min_atr_pct": _float("scanner_min_atr_pct", 3.0),
+        "scanner_max_hurst": _float("scanner_max_hurst", 0.65),
+        "scanner_max_adx": _float("scanner_max_adx", 0.0),
+        "scanner_per_round_batch": _int("scanner_per_round_batch"),
         "smart_range_mode": str(scanner.get("smart_range_mode", "") or "").lower(),
     }
 
@@ -628,6 +633,9 @@ def _scanner_worker_select(task: tuple[str, str]) -> tuple[str, object]:
             mcap_supplies=params["mcap_supplies"],
             prepared=_SCANNER_WORKER_VIEWS,
             keep=params.get("score_keep"),
+            min_atr_pct=params.get("min_atr_pct"),
+            max_hurst=params.get("max_hurst"),
+            max_adx=params.get("max_adx"),
         )
     selected = _SCANNER_WORKER_SELECT(
         _SCANNER_WORKER_FRAMES,
@@ -640,6 +648,9 @@ def _scanner_worker_select(task: tuple[str, str]) -> tuple[str, object]:
         mcap_top_n=params["mcap_top_n"],
         mcap_supplies=params["mcap_supplies"],
         prepared=_SCANNER_WORKER_VIEWS,
+        min_atr_pct=params.get("min_atr_pct"),
+        max_hurst=params.get("max_hurst"),
+        max_adx=params.get("max_adx"),
     )
     return cutoff, selected
 
@@ -753,16 +764,33 @@ def _precompute_historical_scanner(
         optimal_min_score = float(scanner.get("scanner_optimal_min_score", 55.0))
     except (TypeError, ValueError):
         optimal_min_score = 55.0
-    # 多因子目标数量已改为系统内部派生：旧配置字段不再影响回测选择身份。
-    # 普通模式每轮最多新增 min(3, cap) 个；最优筛选模式每轮新增 1 个；对冲仍为 1。
-    if hedge:
-        target_count = 1
-    elif accumulate:
-        target_count = 1
+    # 候选池硬过滤默认值与现行一致：ATR>0 低于阈值丢弃，Hurst>上限丢弃，ADX>上限丢弃（0=禁用）
+    try:
+        min_atr_pct = float(scanner.get("scanner_min_atr_pct", 3.0))
+    except (TypeError, ValueError):
+        min_atr_pct = 3.0
+    try:
+        max_hurst = float(scanner.get("scanner_max_hurst", 0.65))
+    except (TypeError, ValueError):
+        max_hurst = 0.65
+    try:
+        max_adx = float(scanner.get("scanner_max_adx", 0.0))
+    except (TypeError, ValueError):
+        max_adx = 0.0
+    # 每轮新增/替换数量：0=自动（普通 min(3,cap)、最优 1、对冲 1）
+    try:
+        per_round_batch = int(scanner.get("scanner_per_round_batch", 0) or 0)
+    except (TypeError, ValueError):
+        per_round_batch = 0
+    if per_round_batch <= 0:
+        if hedge:
+            target_count = 1
+        elif accumulate:
+            target_count = 1
+        else:
+            target_count = min(3, whitelist_cap)
     else:
-        target_count = min(3, whitelist_cap)
-    if target_count <= 0:
-        target_count = 1
+        target_count = max(1, min(per_round_batch, whitelist_cap))
 
     mcap_top_n = int(settings.get("mcap_top_n", 0) or 0)
     mcap_supplies = None
@@ -851,6 +879,9 @@ def _precompute_historical_scanner(
                 mcap_supplies=mcap_supplies,
                 prepared=scan_views,
                 keep=score_keep,
+                min_atr_pct=min_atr_pct,
+                max_hurst=max_hurst,
+                max_adx=max_adx,
             )
         return select_historical_candidates(
             frames,
@@ -863,6 +894,9 @@ def _precompute_historical_scanner(
             mcap_top_n=mcap_top_n,
             mcap_supplies=mcap_supplies,
             prepared=scan_views,
+            min_atr_pct=min_atr_pct,
+            max_hurst=max_hurst,
+            max_adx=max_adx,
         )
 
     if pending:
@@ -875,6 +909,9 @@ def _precompute_historical_scanner(
             "mcap_supplies": mcap_supplies,
             "accumulate": accumulate,
             "score_keep": score_keep,
+            "min_atr_pct": min_atr_pct,
+            "max_hurst": max_hurst,
+            "max_adx": max_adx,
         }
         workers = min(
             int(os.getenv("DCATP_SCANNER_PRECOMPUTE_WORKERS", "4") or 4),

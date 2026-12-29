@@ -40,6 +40,14 @@ export const GRID_DEFAULTS = Object.freeze({
   // ★ 最优筛选：每轮全池取最高且达标的 1 个逐步累积，白名单上限=最大持仓数
   scanner_accumulate: false,
   scanner_optimal_min_score: 55, // 最优筛选每轮新增币的最低评分门槛
+  // 候选池硬过滤（0/禁用时按含义生效）
+  scanner_min_atr_pct: 3,
+  scanner_max_hurst: 0.65,
+  scanner_max_adx: 0,
+  // 白名单/开仓门禁与每轮新增/替换数量（0=自动）
+  entry_max_range_pos_long: 0.85,
+  entry_min_range_pos_short: 0.15,
+  scanner_per_round_batch: 0,
 
   // ★ 单币止盈默认值兜底
   pair_tp_enabled: false,

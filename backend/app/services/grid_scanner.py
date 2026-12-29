@@ -159,6 +159,13 @@ def evolve_whitelist(
 
 
 class GridScanner:
+    # 候选池硬过滤默认值（与现行行为一致；0/禁用时不过滤）
+    MIN_ATR_PCT = 3.0
+    MAX_HURST = 0.65
+    MAX_ADX = 0.0
+    # 每轮新增/替换数量：0 表示自动（普通 min(3, cap)，最优 1，对冲 1）
+    DEFAULT_PER_ROUND_BATCH = 0
+
     # 入选门槛：24h 成交额排名 与 市值排名 都必须 <= 该值
     VOLUME_TOP_N = 200
     MARKET_CAP_TOP_N = 200
@@ -690,8 +697,23 @@ class GridScanner:
         scored.sort(key=lambda x: x['score'], reverse=True)
         return scored
 
-    def _analyze_symbol(self, symbol, funding_map):
-        """单币种多因子分析，返回候选池条目；不满足基础条件返回 None"""
+    def _analyze_symbol(self, symbol, funding_map, min_atr_pct=None, max_hurst=None, max_adx=None):
+        """单币种多因子分析，返回候选池条目；不满足基础条件返回 None。
+        min_atr_pct/max_hurst/max_adx 来自机器人配置；None 回退类常量（现行 3.0/0.65/0）。"""
+        if min_atr_pct is None:
+            min_atr_pct = self.MIN_ATR_PCT
+        if max_hurst is None:
+            max_hurst = self.MAX_HURST
+        if max_adx is None:
+            max_adx = self.MAX_ADX
+        try:
+            min_atr_pct = float(min_atr_pct)
+            max_hurst = float(max_hurst)
+            max_adx = float(max_adx)
+        except (TypeError, ValueError):
+            min_atr_pct = self.MIN_ATR_PCT
+            max_hurst = self.MAX_HURST
+            max_adx = self.MAX_ADX
         try:
             ohlcv = self.exchange.fetch_ohlcv(symbol, self.timeframe, limit=self.limit)
             if len(ohlcv) < 50:
@@ -709,9 +731,12 @@ class GridScanner:
             adx = self._calculate_adx(df)
 
             # 基础过滤：波动太小或持续性过强（单边极端）的币直接丢弃。
-            # ★ 不再硬性排除 ADX>25：大趋势档位（上行/下行）现在允许顺势单边交易，
-            #   ADX 只作为趋势强度因子进入打分，不再一刀切。
-            if atr_pct < 3.0 or hurst > 0.65:
+            # ADX 门槛默认 0（禁用），与现行一致；开启后 ADX > max_adx 丢弃。
+            if min_atr_pct > 0 and atr_pct < min_atr_pct:
+                return None
+            if max_hurst > 0 and hurst > max_hurst:
+                return None
+            if max_adx > 0 and adx > max_adx:
                 return None
 
             z_score = (price - np.mean(closes)) / np.std(closes) if np.std(closes) > 0 else 0
@@ -788,13 +813,18 @@ class GridScanner:
             return None
 
     def scan(self, target_long=3, target_short=0, top_n=None, mcap_max_rank=None,
-             min_score=None):
+             min_score=None, min_atr_pct=None, max_hurst=None, max_adx=None,
+             per_round_batch=None):
         """
         多因子扫描。
         过滤参数（None = 使用默认值；传 0 表示关闭该维度）：
         - top_n:         24h 成交额排名上限（默认 VOLUME_TOP_N；0 = 不限）
         - mcap_max_rank: 市值排名上限（默认 MARKET_CAP_TOP_N；0 = 不限市值）
         - min_score:     选币门槛（默认 OPTIMAL_MIN_SCORE，与开仓准入门槛同口径）
+        - min_atr_pct:   候选池 ATR 门槛（0 = 禁用；默认 3.0）
+        - max_hurst:     候选池 Hurst 上限（0 = 禁用；默认 0.65）
+        - max_adx:       候选池 ADX 上限（0 = 禁用；默认 0）
+        - per_round_batch: 每轮新增/替换数量（0 = 自动）
         """
         if top_n is None:
             top_n = self.VOLUME_TOP_N
@@ -802,6 +832,13 @@ class GridScanner:
             mcap_max_rank = self.MARKET_CAP_TOP_N
         if min_score is None:
             min_score = OPTIMAL_MIN_SCORE
+        # 候选池硬过滤：None 回退类常量（现行 ATR=3.0 / Hurst=0.65 / ADX=0 禁用）
+        if min_atr_pct is None:
+            min_atr_pct = self.MIN_ATR_PCT
+        if max_hurst is None:
+            max_hurst = self.MAX_HURST
+        if max_adx is None:
+            max_adx = self.MAX_ADX
 
         symbols = self._candidate_symbols(top_n, mcap_max_rank)
 
@@ -811,7 +848,9 @@ class GridScanner:
         # 并发抓取 OHLCV 并做单币种分析（缩短白名单切换等待窗口）
         valid_pool = []
         with ThreadPoolExecutor(max_workers=self.SCAN_WORKERS) as ex:
-            for result in ex.map(lambda sym: self._analyze_symbol(sym, funding_map), symbols):
+            for result in ex.map(lambda sym: self._analyze_symbol(
+                sym, funding_map, min_atr_pct, max_hurst, max_adx
+            ), symbols):
                 if result is not None:
                     valid_pool.append(result)
 
@@ -953,19 +992,28 @@ class GridScanner:
 
         return score
 
-    def _hedge_ranked_pool(self, top_n=None, mcap_max_rank=None):
+    def _hedge_ranked_pool(self, top_n=None, mcap_max_rank=None, min_atr_pct=None,
+                           max_hurst=None, max_adx=None):
         """对冲适配度全池评分（按分数降序），多空共用方向中性榜单。"""
         if top_n is None:
             top_n = self.VOLUME_TOP_N
         if mcap_max_rank is None:
             mcap_max_rank = self.MARKET_CAP_TOP_N
+        if min_atr_pct is None:
+            min_atr_pct = self.MIN_ATR_PCT
+        if max_hurst is None:
+            max_hurst = self.MAX_HURST
+        if max_adx is None:
+            max_adx = self.MAX_ADX
 
         symbols = self._candidate_symbols(top_n, mcap_max_rank)
         funding_map = self._fetch_funding_rates()
 
         pool = []
         with ThreadPoolExecutor(max_workers=self.SCAN_WORKERS) as ex:
-            for c in ex.map(lambda sym: self._analyze_symbol(sym, funding_map), symbols):
+            for c in ex.map(lambda sym: self._analyze_symbol(
+                sym, funding_map, min_atr_pct, max_hurst, max_adx
+            ), symbols):
                 if c is None:
                     continue
                 score = self._hedge_score(c)
@@ -978,7 +1026,8 @@ class GridScanner:
         return pool
 
     def scan_hedge(self, target_count=10, top_n=None, mcap_max_rank=None,
-                   exclude_pairs=None, min_score=None):
+                   exclude_pairs=None, min_score=None, min_atr_pct=None,
+                   max_hurst=None, max_adx=None):
         """
         对冲模式扫描：返回按对冲适配度降序的候选列表。
         方向中性（direction='HEDGE'），多空两侧共用同一榜单，
@@ -990,19 +1039,20 @@ class GridScanner:
             return []
         exclude = set(exclude_pairs or [])
         pool = [
-            c for c in self._hedge_ranked_pool(top_n, mcap_max_rank)
+            c for c in self._hedge_ranked_pool(top_n, mcap_max_rank, min_atr_pct, max_hurst, max_adx)
             if c.get('symbol') not in exclude
             and (min_score is None or float(c.get('score', 0) or 0) >= float(min_score))
         ]
         return pool[:target_count]
 
-    def scan_hedge_scores(self, top_n=None, mcap_max_rank=None):
+    def scan_hedge_scores(self, top_n=None, mcap_max_rank=None, min_atr_pct=None,
+                          max_hurst=None, max_adx=None):
         """返回 {symbol: score} 全池对冲评分表（供 evolve_whitelist 多对轮换）。"""
-        pool = self._hedge_ranked_pool(top_n, mcap_max_rank)
+        pool = self._hedge_ranked_pool(top_n, mcap_max_rank, min_atr_pct, max_hurst, max_adx)
         return {
-            str(c.get('symbol')): float(c.get('score'))
+            str(c.get("symbol")): float(c.get("score"))
             for c in pool
-            if c.get('symbol')
+            if c.get("symbol")
         }
 
     def select_hedge_pairs(self, count=1, exclude_pairs=None, **kwargs):

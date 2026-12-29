@@ -440,7 +440,15 @@ const createDefaultStrategyConfig = (side = "long") => ({
         scanner_volume_top_n: 200,
         scanner_mcap_top_n: 200,
         scanner_accumulate: false,
-        scanner_optimal_min_score: 55
+        scanner_optimal_min_score: 55,
+        // 候选池硬过滤（0/禁用时按含义生效）
+        scanner_min_atr_pct: 3,
+        scanner_max_hurst: 0.65,
+        scanner_max_adx: 0,
+        // 白名单/开仓门禁与每轮新增/替换数量（0=自动）
+        entry_max_range_pos_long: 0.85,
+        entry_min_range_pos_short: 0.15,
+        scanner_per_round_batch: 0
     },
     grid: {
         enable: false,
@@ -685,6 +693,24 @@ const normalizeAmountMode = (config) => {
     }
     if (config.pair_switch.scanner_optimal_min_score == null) {
         config.pair_switch.scanner_optimal_min_score = 55
+    }
+    if (config.pair_switch.scanner_min_atr_pct == null) {
+        config.pair_switch.scanner_min_atr_pct = 3
+    }
+    if (config.pair_switch.scanner_max_hurst == null) {
+        config.pair_switch.scanner_max_hurst = 0.65
+    }
+    if (config.pair_switch.scanner_max_adx == null) {
+        config.pair_switch.scanner_max_adx = 0
+    }
+    if (config.pair_switch.entry_max_range_pos_long == null) {
+        config.pair_switch.entry_max_range_pos_long = 0.85
+    }
+    if (config.pair_switch.entry_min_range_pos_short == null) {
+        config.pair_switch.entry_min_range_pos_short = 0.15
+    }
+    if (config.pair_switch.scanner_per_round_batch == null) {
+        config.pair_switch.scanner_per_round_batch = 0
     }
 
     // timeframe 兜底

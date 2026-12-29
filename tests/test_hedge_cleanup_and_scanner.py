@@ -107,7 +107,7 @@ def test_scanner_filters_by_min_score_and_keeps_full_scores(monkeypatch):
     scanner = grid_scanner.GridScanner()
     monkeypatch.setattr(scanner, "_candidate_symbols", lambda *a, **k: ["A", "B", "C", "D"])
     monkeypatch.setattr(scanner, "_fetch_funding_rates", lambda: {})
-    monkeypatch.setattr(scanner, "_analyze_symbol", lambda sym, fm: {"symbol": sym})
+    monkeypatch.setattr(scanner, "_analyze_symbol", lambda sym, fm, *a, **k: {"symbol": sym})
     scored = [
         {"symbol": "A/USDT:USDT", "score": 28.0, "price": 1.0, "z_score": 0.0, "rsi": 50.0},
         {"symbol": "B/USDT:USDT", "score": 12.0, "price": 1.0, "z_score": 0.0, "rsi": 50.0},

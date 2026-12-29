@@ -634,19 +634,19 @@ class DcaTpBotBase(IStrategy):
 
     def _historical_target_count(self) -> int:
         config = self._historical_scanner_config()
-        # 对冲模式：交易对上限 = max_open_trades（两腿共享同一组交易对），每轮只处理 1 个。
+        # 对冲/最优筛选模式：每轮只处理 1 个（hedge 两腿共享单 active_pair）
         try:
-            if bool(config.get("hedge_mode")):
+            if bool(config.get("hedge_mode")) or bool(config.get("scanner_accumulate")):
                 return 1
         except Exception:
             pass
+        # 每轮新增/替换数量：0 表示自动（普通 min(3, max_open_trades)）
         try:
-            if bool(config.get("scanner_accumulate")):
-                # 最优筛选模式：每轮只新增 1 个达到最优门槛的最高分候选。
-                return 1
-        except Exception:
-            pass
-        # 普通模式：每轮最多新增 min(3, cap) 个达标候选，最终白名单上限仍由 maxOpenTrades 控制。
+            per_round = int(config.get("scanner_per_round_batch", 0) or 0)
+        except (TypeError, ValueError):
+            per_round = 0
+        if per_round > 0:
+            return per_round
         try:
             max_open = max(1, int((self.config or {}).get("max_open_trades", 1) or 1))
         except (TypeError, ValueError):
@@ -918,6 +918,19 @@ class DcaTpBotBase(IStrategy):
 
     def _update_historical_universe(self, current_time: datetime) -> None:
         volume_top_n, mcap_top_n, hedge = self._historical_universe_settings()
+        scanner_cfg = self._historical_scanner_config()
+        try:
+            min_atr_pct = float(scanner_cfg.get("scanner_min_atr_pct", 3.0))
+        except (TypeError, ValueError):
+            min_atr_pct = 3.0
+        try:
+            max_hurst = float(scanner_cfg.get("scanner_max_hurst", 0.65))
+        except (TypeError, ValueError):
+            max_hurst = 0.65
+        try:
+            max_adx = float(scanner_cfg.get("scanner_max_adx", 0.0))
+        except (TypeError, ValueError):
+            max_adx = 0.0
         mcap_supplies = (
             self._historical_mcap_supplies() if mcap_top_n > 0 else {}
         )
@@ -1031,6 +1044,9 @@ class DcaTpBotBase(IStrategy):
                     mcap_top_n=mcap_top_n,
                     mcap_supplies=mcap_supplies or None,
                     keep=keep,
+                    min_atr_pct=min_atr_pct,
+                    max_hurst=max_hurst,
+                    max_adx=max_adx,
                 )
             else:
                 scores = historical_direction_scores(
@@ -1042,6 +1058,9 @@ class DcaTpBotBase(IStrategy):
                     mcap_top_n=mcap_top_n,
                     mcap_supplies=mcap_supplies or None,
                     keep=keep,
+                    min_atr_pct=min_atr_pct,
+                    max_hurst=max_hurst,
+                    max_adx=max_adx,
                 )
             self._historical_universe_scores = scores
             closed_pairs = set(self._historical_universe_pending_closed or set())

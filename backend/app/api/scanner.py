@@ -39,6 +39,9 @@ async def scan_grid_pairs(
     volume_top_n: int = Query(200, ge=0, le=2000),
     mcap_max_rank: int = Query(200, ge=0, le=2000),
     optimal_min_score: float = Query(55.0, ge=0, le=100),
+    min_atr_pct: float = Query(3.0, ge=0, le=100),
+    max_hurst: float = Query(0.65, ge=0, le=1),
+    max_adx: float = Query(0.0, ge=0, le=100),
 ):
     # 放到线程池执行，防止阻塞 FastAPI 主事件循环
     try:
@@ -49,6 +52,9 @@ async def scan_grid_pairs(
             top_n=volume_top_n,
             mcap_max_rank=mcap_max_rank,
             min_score=optimal_min_score,
+            min_atr_pct=min_atr_pct,
+            max_hurst=max_hurst,
+            max_adx=max_adx,
         )
     except ccxt.BaseError as exc:
         raise _scanner_http_error(exc) from exc

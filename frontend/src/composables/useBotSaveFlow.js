@@ -746,6 +746,12 @@ export function useBotSaveFlow(deps) {
         strategyConfig.grid.scanner_mcap_top_n = mcapTopN
         strategyConfig.grid.scanner_accumulate = Boolean(targets.accumulate)
         strategyConfig.grid.scanner_optimal_min_score = optimalMinScore
+        strategyConfig.grid.scanner_min_atr_pct = Math.max(0, Number(filters.minAtrPct ?? 3) || 0)
+        strategyConfig.grid.scanner_max_hurst = Number(filters.maxHurst ?? 0.65) || 0
+        strategyConfig.grid.scanner_max_adx = Math.max(0, Number(filters.maxAdx ?? 0) || 0)
+        strategyConfig.grid.entry_max_range_pos_long = Math.min(1, Math.max(0, Number(filters.entryMaxRangePosLong ?? 0.85) || 0))
+        strategyConfig.grid.entry_min_range_pos_short = Math.min(1, Math.max(0, Number(filters.entryMinRangePosShort ?? 0.15) || 0))
+        strategyConfig.grid.scanner_per_round_batch = Math.max(0, Number(filters.perRoundBatch ?? 0) || 0)
       }
     } else {
       if (!strategyConfig.pair_switch || typeof strategyConfig.pair_switch !== 'object') {
@@ -755,6 +761,12 @@ export function useBotSaveFlow(deps) {
       strategyConfig.pair_switch.scanner_mcap_top_n = mcapTopN
       strategyConfig.pair_switch.scanner_accumulate = Boolean(targets.accumulate)
       strategyConfig.pair_switch.scanner_optimal_min_score = optimalMinScore
+      strategyConfig.pair_switch.scanner_min_atr_pct = Math.max(0, Number(filters.minAtrPct ?? 3) || 0)
+      strategyConfig.pair_switch.scanner_max_hurst = Number(filters.maxHurst ?? 0.65) || 0
+      strategyConfig.pair_switch.scanner_max_adx = Math.max(0, Number(filters.maxAdx ?? 0) || 0)
+      strategyConfig.pair_switch.entry_max_range_pos_long = Math.min(1, Math.max(0, Number(filters.entryMaxRangePosLong ?? 0.85) || 0))
+      strategyConfig.pair_switch.entry_min_range_pos_short = Math.min(1, Math.max(0, Number(filters.entryMinRangePosShort ?? 0.15) || 0))
+      strategyConfig.pair_switch.scanner_per_round_batch = Math.max(0, Number(filters.perRoundBatch ?? 0) || 0)
     }
     if (pairSelectMode.value !== 'scanner') {
       if (Array.isArray(botBaseInfo.value.pair)) {

@@ -609,7 +609,8 @@ def _regime(frame: pd.DataFrame, adx: float) -> tuple[str, float]:
     return "range", float(slope)
 
 
-def _analyze(frame: pd.DataFrame) -> dict | None:
+def _analyze(frame: pd.DataFrame, min_atr_pct: float | None = None,
+             max_hurst: float | None = None, max_adx: float | None = None) -> dict | None:
     if len(frame) < 50:
         return None
     data = frame.tail(SCAN_CANDLES)
@@ -624,7 +625,18 @@ def _analyze(frame: pd.DataFrame) -> dict | None:
     atr_pct = float(atr / price * 100)
     hurst = _hurst(close.to_numpy())
     adx = _adx(data)
-    if atr_pct < 3 or hurst > 0.65:
+    # 候选池硬过滤：None 回退现行常量（ATR=3 / Hurst=0.65 / ADX 禁用）
+    if min_atr_pct is None:
+        min_atr_pct = 3
+    if max_hurst is None:
+        max_hurst = 0.65
+    if max_adx is None:
+        max_adx = 0
+    if min_atr_pct > 0 and atr_pct < min_atr_pct:
+        return None
+    if max_hurst > 0 and hurst > max_hurst:
+        return None
+    if max_adx > 0 and adx > max_adx:
         return None
 
     std = float(close.std(ddof=0))
@@ -832,10 +844,13 @@ def _build_candidate_pool(
     frames: dict[str, pd.DataFrame],
     as_of,
     volume_top_n: int,
-    funding_rates: dict[str, float] | None,
-    mcap_top_n: int,
-    mcap_supplies: dict[str, float] | None,
-    prepared: dict[str, dict] | None,
+    funding_rates: dict[str, float] | None = None,
+    mcap_top_n: int = 0,
+    mcap_supplies: dict[str, float] | None = None,
+    prepared: dict[str, dict] | None = None,
+    min_atr_pct: float | None = None,
+    max_hurst: float | None = None,
+    max_adx: float | None = None,
 ) -> list[dict]:
     """成交量/市值过滤 + 逐币因子分析，返回候选池（与 select_historical_candidates 同口径）。"""
     if prepared is not None:
@@ -861,7 +876,12 @@ def _build_candidate_pool(
             history = prepared_history(prepared[symbol], as_of)
         else:
             history = _closed_history(frames[symbol], as_of)
-        candidate = _analyze(history)
+        candidate = _analyze(
+            history,
+            min_atr_pct=min_atr_pct,
+            max_hurst=max_hurst,
+            max_adx=max_adx,
+        )
         if candidate is None:
             continue
         candidate["symbol"] = symbol
@@ -881,6 +901,9 @@ def select_historical_candidates(
     mcap_top_n: int = 0,
     mcap_supplies: dict[str, float] | None = None,
     prepared: dict[str, dict] | None = None,
+    min_atr_pct: float | None = None,
+    max_hurst: float | None = None,
+    max_adx: float | None = None,
 ) -> list[str]:
     """Apply historical volume TopN then scanner factor scoring using closed 4h bars.
 
@@ -895,6 +918,9 @@ def select_historical_candidates(
     pool = _build_candidate_pool(
         frames, as_of, volume_top_n, funding_rates,
         mcap_top_n, mcap_supplies, prepared,
+        min_atr_pct=min_atr_pct,
+        max_hurst=max_hurst,
+        max_adx=max_adx,
     )
 
     if hedge:
@@ -919,6 +945,9 @@ def historical_direction_scores(
     prepared: dict[str, dict] | None = None,
     min_score: float | None = None,
     keep: int | None = None,
+    min_atr_pct: float | None = None,
+    max_hurst: float | None = None,
+    max_adx: float | None = None,
 ) -> dict[str, float]:
     """「累积最优」模式用：返回 {symbol: score} 分数表（默认不设分数下限，
     按分数降序；keep>0 时截断前 keep 名）。与实盘 GridScanner.scan 的
@@ -926,6 +955,9 @@ def historical_direction_scores(
     pool = _build_candidate_pool(
         frames, as_of, volume_top_n, funding_rates,
         mcap_top_n, mcap_supplies, prepared,
+        min_atr_pct=min_atr_pct,
+        max_hurst=max_hurst,
+        max_adx=max_adx,
     )
     ranked = _factor_ranked(pool, direction.upper())
     scores = {
@@ -947,6 +979,9 @@ def historical_hedge_scores(
     mcap_supplies: dict[str, float] | None = None,
     prepared: dict[str, dict] | None = None,
     keep: int | None = None,
+    min_atr_pct: float | None = None,
+    max_hurst: float | None = None,
+    max_adx: float | None = None,
 ) -> dict[str, float]:
     """对冲模式用：返回 {symbol: score} 全池方向中性评分表。
 
@@ -956,6 +991,9 @@ def historical_hedge_scores(
     pool = _build_candidate_pool(
         frames, as_of, volume_top_n, funding_rates,
         mcap_top_n, mcap_supplies, prepared,
+        min_atr_pct=min_atr_pct,
+        max_hurst=max_hurst,
+        max_adx=max_adx,
     )
     ranked = []
     for candidate in pool:

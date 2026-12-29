@@ -23,30 +23,67 @@
       </div>
 
       <div class="control-block">
-        <div class="block-title">白名单容量说明</div>
+        <div class="block-title">候选池过滤（进入候选池的硬过滤）</div>
         <div class="filter-hint">
-          系统按评分筛选达到准入最低分的交易对进入候选白名单；<br/>
-          预览列出全部达标候选，实际入选受白名单容量限制（最大持仓数 × 3）；<br/>
-          已持仓币钉住，未持仓币可被更优候选替换，多次扫描逐步累积。
+          成交量/市值 TopN 与 ATR/Hurst/ADX 门槛用于决定哪些币进入候选池；<br/>
+          ATR 低于阈值、Hurst 高于上限（0=禁用）、ADX 高于上限（0=禁用）都会剔除。<br/>
+          默认保持现行：ATR 3.0%、Hurst 0.65、ADX 禁用。
+        </div>
+        <div class="accumulate-row">
+          <span class="field-label">ATR 下限%</span>
+          <el-input-number
+            v-model="minAtrPct" :min="0" :max="100" :step="0.1"
+            size="small" controls-position="right" class="num-input short"
+          />
+          <span class="field-label">Hurst 上限</span>
+          <el-input-number
+            v-model="maxHurst" :min="0" :max="1" :step="0.05"
+            size="small" controls-position="right" class="num-input short"
+          />
+          <span class="field-label">ADX 上限（0 禁用）</span>
+          <el-input-number
+            v-model="maxAdx" :min="0" :max="100" :step="1"
+            size="small" controls-position="right" class="num-input short"
+          />
+        </div>
+      </div>
+
+      <div class="control-block">
+        <div class="block-title">白名单/开仓门禁</div>
+        <div class="filter-hint">
+          准入分与入场位置过滤决定是否进入白名单/开仓；<br/>
+          每轮新增/替换数量控制换仓速度（0=自动：普通 min(3,cap)、最优 1、对冲 1）。<br/>
+          默认保持现行：准入分 55、入场位置 0.85/0.15、每轮 0（自动）。
+        </div>
+        <div class="accumulate-row">
+          <span class="field-label">准入最低分</span>
+          <el-input-number
+            v-model="optimalMinScore" :min="0" :max="100"
+            size="small" controls-position="right" class="num-input short"
+          />
+          <span class="field-label">做多位置上限</span>
+          <el-input-number
+            v-model="entryMaxRangePosLong" :min="0" :max="1" :step="0.05"
+            size="small" controls-position="right" class="num-input short"
+          />
+          <span class="field-label">做空位置下限</span>
+          <el-input-number
+            v-model="entryMinRangePosShort" :min="0" :max="1" :step="0.05"
+            size="small" controls-position="right" class="num-input short"
+          />
+          <span class="field-label">每轮新增/替换（0 自动）</span>
+          <el-input-number
+            v-model="perRoundBatch" :min="0" :max="10"
+            size="small" controls-position="right" class="num-input short"
+          />
+        </div>
+        <div class="filter-hint">
+          多因子模式内置信号驱动：候选池常驻评分，开仓信号出现即按评分准入，不再有固定刷新间隔；评分过期/缺失时自动定向补扫。<br/>
+          预览列出全部达标候选，实际入选受白名单容量限制（最大持仓数 × 3）。
         </div>
         <el-button type="primary" :loading="loading" @click="startScan" class="scan-btn">
           {{ loading ? '扫描中...' : '立即扫描' }}
         </el-button>
-      </div>
-      <div class="accumulate-row">
-        <span class="field-label">准入最低分</span>
-        <el-input-number
-          v-model="optimalMinScore" :min="0" :max="100"
-          size="small" controls-position="right" class="num-input short"
-        />
-        <span class="accumulate-hint">
-          选币门槛 = 开仓门槛：预览只列出评分 ≥ 该值的候选，开仓信号出现时也要求评分 ≥ 该值；<br/>
-          未持仓且不再达标的存量白名单成员会被移出，没有达标的就不补位
-        </span>
-      </div>
-      <div class="filter-hint">
-        多因子模式内置信号驱动：候选池常驻评分，开仓信号出现即按评分准入，不再有固定刷新间隔；评分过期/缺失时自动定向补扫。<br/>
-        预览列出全部达标候选，实际入选受白名单容量限制（最大持仓数 × 3）。
       </div>
       <div
         v-if="belowOptimalThreshold"
@@ -179,6 +216,12 @@ const props = defineProps({
   initialMcapTopN: { type: Number, default: 200 },
   initialAccumulate: { type: Boolean, default: false },
   initialOptimalMinScore: { type: Number, default: 55 },
+  initialMinAtrPct: { type: Number, default: 3 },
+  initialMaxHurst: { type: Number, default: 0.65 },
+  initialMaxAdx: { type: Number, default: 0 },
+  initialEntryMaxRangePosLong: { type: Number, default: 0.85 },
+  initialEntryMinRangePosShort: { type: Number, default: 0.15 },
+  initialPerRoundBatch: { type: Number, default: 0 },
   // 当前机器人交易方向：'long' 只筛做多、'short' 只筛做空、'both' 双向都筛
   direction: { type: String, default: 'both' },
   // 已被其他机器人同方向占用的交易对 {pair: ['long'|'short']}
@@ -205,6 +248,18 @@ const optimalMinScore = ref(
     ? Number(props.initialOptimalMinScore)
     : 55
 )
+const minAtrPct = ref(Number.isFinite(Number(props.initialMinAtrPct)) ? Number(props.initialMinAtrPct) : 3)
+const maxHurst = ref(Number.isFinite(Number(props.initialMaxHurst)) ? Number(props.initialMaxHurst) : 0.65)
+const maxAdx = ref(Number.isFinite(Number(props.initialMaxAdx)) ? Number(props.initialMaxAdx) : 0)
+const entryMaxRangePosLong = ref(
+  Number.isFinite(Number(props.initialEntryMaxRangePosLong)) ? Number(props.initialEntryMaxRangePosLong) : 0.85
+)
+const entryMinRangePosShort = ref(
+  Number.isFinite(Number(props.initialEntryMinRangePosShort)) ? Number(props.initialEntryMinRangePosShort) : 0.15
+)
+const perRoundBatch = ref(
+  Number.isFinite(Number(props.initialPerRoundBatch)) ? Number(props.initialPerRoundBatch) : 0
+)
 
 watch(
   () => props.initialAccumulate,
@@ -216,6 +271,42 @@ watch(
   () => props.initialOptimalMinScore,
   (v) => {
     optimalMinScore.value = Number.isFinite(Number(v)) ? Number(v) : 55
+  }
+)
+watch(
+  () => props.initialMinAtrPct,
+  (v) => {
+    minAtrPct.value = Number.isFinite(Number(v)) ? Number(v) : 3
+  }
+)
+watch(
+  () => props.initialMaxHurst,
+  (v) => {
+    maxHurst.value = Number.isFinite(Number(v)) ? Number(v) : 0.65
+  }
+)
+watch(
+  () => props.initialMaxAdx,
+  (v) => {
+    maxAdx.value = Number.isFinite(Number(v)) ? Number(v) : 0
+  }
+)
+watch(
+  () => props.initialEntryMaxRangePosLong,
+  (v) => {
+    entryMaxRangePosLong.value = Number.isFinite(Number(v)) ? Number(v) : 0.85
+  }
+)
+watch(
+  () => props.initialEntryMinRangePosShort,
+  (v) => {
+    entryMinRangePosShort.value = Number.isFinite(Number(v)) ? Number(v) : 0.15
+  }
+)
+watch(
+  () => props.initialPerRoundBatch,
+  (v) => {
+    perRoundBatch.value = Number.isFinite(Number(v)) ? Number(v) : 0
   }
 )
 watch(
@@ -252,6 +343,9 @@ const startScan = async () => {
       volume_top_n: f.volumeTopN,
       mcap_max_rank: f.mcapTopN,
       optimal_min_score: Math.min(100, Math.max(0, Number(optimalMinScore.value) || 55)),
+      min_atr_pct: Math.max(0, Number(minAtrPct.value) || 0),
+      max_hurst: Number(maxHurst.value) || 0,
+      max_adx: Math.max(0, Number(maxAdx.value) || 0),
     }
 
     const { data } = await axios.get(`${API}/grid`, { params })
@@ -287,6 +381,12 @@ const confirm = () => {
     {
       ...filters.value,
       optimalMinScore: Math.min(100, Math.max(0, Number(optimalMinScore.value) || 55)),
+      minAtrPct: Math.max(0, Number(minAtrPct.value) || 0),
+      maxHurst: Number(maxHurst.value) || 0,
+      maxAdx: Math.max(0, Number(maxAdx.value) || 0),
+      entryMaxRangePosLong: Math.min(1, Math.max(0, Number(entryMaxRangePosLong.value) || 0)),
+      entryMinRangePosShort: Math.min(1, Math.max(0, Number(entryMinRangePosShort.value) || 0)),
+      perRoundBatch: Math.max(0, Number(perRoundBatch.value) || 0),
     }
   )
   onClose()

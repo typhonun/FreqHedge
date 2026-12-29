@@ -747,9 +747,18 @@ async def dynamic_whitelist_scan(bot_id: int, payload: DynamicWhitelistRequest):
                 whitelist_cap = whitelist_cap * _pool_mult
         except (TypeError, ValueError):
             pass
-        # 每轮新增/替换数量已内部化：普通模式每轮最多新增 min(3, cap) 个达标候选；
-        # 最优筛选模式每轮只新增 1 个达到最优门槛的最高分候选；对冲普通模式按 cap 轮换。
-        target_count = whitelist_cap if is_hedge_grid else min(3, whitelist_cap)
+        # 每轮新增/替换数量已内部化：0 表示自动（普通 min(3, cap)）；
+        # 显式值 >0 时取 min(显式值, cap)；最优筛选模式每轮 1；对冲普通按 cap 轮换。
+        try:
+            _per_round = int(filter_config.get("scanner_per_round_batch", 0) or 0)
+        except (TypeError, ValueError):
+            _per_round = 0
+        if is_hedge_grid:
+            target_count = whitelist_cap if not accumulate else 1
+        elif accumulate:
+            target_count = 1
+        else:
+            target_count = min(_per_round if _per_round > 0 else 3, whitelist_cap)
 
         try:
             volume_top_n = int(filter_config.get("scanner_volume_top_n", 200))
@@ -762,6 +771,19 @@ async def dynamic_whitelist_scan(bot_id: int, payload: DynamicWhitelistRequest):
             ConfigManager.set_bot_kv(lock_key, {"scanning": False, "updated_at": _time.time()})
             _clear_hedge_pending(hedge_group, "scanner_top_n_out_of_range", pair=closed_pair or None)
             raise HTTPException(400, "扫描器 TopN 配置范围为 0 至 2000")
+        # 候选池硬过滤默认值：ATR=3 / Hurst=0.65 / ADX=0（禁用），与现行一致
+        try:
+            min_atr_pct = float(filter_config.get("scanner_min_atr_pct", 3.0) or 3.0)
+        except (TypeError, ValueError):
+            min_atr_pct = 3.0
+        try:
+            max_hurst = float(filter_config.get("scanner_max_hurst", 0.65) or 0.65)
+        except (TypeError, ValueError):
+            max_hurst = 0.65
+        try:
+            max_adx = float(filter_config.get("scanner_max_adx", 0.0) or 0.0)
+        except (TypeError, ValueError):
+            max_adx = 0.0
 
         added_pairs = []
         hedge_blocked_reason = ""
@@ -771,6 +793,9 @@ async def dynamic_whitelist_scan(bot_id: int, payload: DynamicWhitelistRequest):
                 scanner.scan_hedge_scores,
                 top_n=volume_top_n,
                 mcap_max_rank=mcap_max_rank,
+                min_atr_pct=min_atr_pct,
+                max_hurst=max_hurst,
+                max_adx=max_adx,
             )
             open_pairs = {str(p) for p in (payload.exclude_pairs or []) if p}
             open_pairs |= peer_open_pairs
@@ -846,6 +871,9 @@ async def dynamic_whitelist_scan(bot_id: int, payload: DynamicWhitelistRequest):
                 1, 1,
                 top_n=volume_top_n,
                 mcap_max_rank=mcap_max_rank,
+                min_atr_pct=min_atr_pct,
+                max_hurst=max_hurst,
+                max_adx=max_adx,
             )
             score_map = (
                 (scan_result.get("scores") or {}).get(payload.direction.upper()) or {}
@@ -861,7 +889,7 @@ async def dynamic_whitelist_scan(bot_id: int, payload: DynamicWhitelistRequest):
                 target_count=target_count,
                 closed_pairs=closed_pairs,
                 optimal_min_score=optimal_min_score,
-                accumulate_batch=max(1, min(3, int(target_count or 1))),
+                accumulate_batch=1 if accumulate else max(1, min(3, int(target_count or 1))),
             )
             if not new_whitelist:
                 err_code, err_msg = _empty_whitelist_scan_reason(
