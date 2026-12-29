@@ -4545,8 +4545,10 @@ class GridBotBase(DcaTpBotBase):
         peer_side = self._hedge_peer_side()
         record = None
         try:
-            from core.config_manager import ConfigManager
-            record = ConfigManager.get_bot_kv(
+            _cm = globals().get("ConfigManager")
+            if _cm is None:
+                from core.config_manager import ConfigManager as _cm
+            record = _cm.get_bot_kv(
                 self._hedge_entry_ready_kv_key(pair, side=peer_side)
             )
         except Exception:

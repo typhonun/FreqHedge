@@ -30,7 +30,7 @@ def test_scan_hedge_scores_returns_full_score_map(monkeypatch):
     monkeypatch.setattr(scanner, "_fetch_funding_rates", lambda: {})
     monkeypatch.setattr(
         scanner, "_analyze_symbol",
-        lambda sym, fm: {"symbol": sym},
+        lambda sym, fm, *a, **k: {"symbol": sym},
     )
     monkeypatch.setattr(
         scanner, "_hedge_score",
