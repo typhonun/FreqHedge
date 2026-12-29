@@ -448,6 +448,10 @@ const createDefaultStrategyConfig = (side = "long") => ({
         scanner_min_atr_pct: 3,
         scanner_max_hurst: 0.65,
         scanner_max_adx: 0,
+        scanner_daily_trend_enable: false,
+        scanner_daily_ema_fast: 20,
+        scanner_daily_ema_mid: 50,
+        scanner_daily_ema_slow: 200,
         // 白名单/开仓门禁与每轮新增/替换数量（0=自动）
         entry_max_range_pos_long: 0.85,
         entry_min_range_pos_short: 0.15,
@@ -714,6 +718,18 @@ const normalizeAmountMode = (config) => {
     }
     if (config.pair_switch.scanner_max_adx == null) {
         config.pair_switch.scanner_max_adx = 0
+    }
+    if (config.pair_switch.scanner_daily_trend_enable == null) {
+        config.pair_switch.scanner_daily_trend_enable = false
+    }
+    if (config.pair_switch.scanner_daily_ema_fast == null) {
+        config.pair_switch.scanner_daily_ema_fast = 20
+    }
+    if (config.pair_switch.scanner_daily_ema_mid == null) {
+        config.pair_switch.scanner_daily_ema_mid = 50
+    }
+    if (config.pair_switch.scanner_daily_ema_slow == null) {
+        config.pair_switch.scanner_daily_ema_slow = 200
     }
     if (config.pair_switch.entry_max_range_pos_long == null) {
         config.pair_switch.entry_max_range_pos_long = 0.85

@@ -150,6 +150,11 @@ GRID_DEFAULTS = {
     "scanner_mcap_top_n": 200,
     "scanner_accumulate": False,   # ★ 最优筛选：每轮全池取最高且达标 1 个逐步累积，cap=maxOpenTrades
     "scanner_optimal_min_score": 55.0,  # ★ 最优筛选每轮新增币的最低评分门槛
+    # 选币层日线长期趋势过滤（1D EMA20/50/200；默认关闭保持旧行为）
+    "scanner_daily_trend_enable": False,
+    "scanner_daily_ema_fast": 20,
+    "scanner_daily_ema_mid": 50,
+    "scanner_daily_ema_slow": 200,
     # ★ 换币最小增益门（非对冲多因子）：替换未持仓成员时新候选须高出被替换者至少该增益，防抖动换手
     "scanner_swap_min_score_gain": 5.0,
     # ★ 未持仓成员滞回淘汰：连续 N 轮掉出全池/低于(门槛-滞回带)则移出白名单（0=关闭）

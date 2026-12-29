@@ -96,6 +96,10 @@ def _scanner_selection_identity(scanner) -> dict:
         "scanner_min_atr_pct": _float("scanner_min_atr_pct", 3.0),
         "scanner_max_hurst": _float("scanner_max_hurst", 0.65),
         "scanner_max_adx": _float("scanner_max_adx", 0.0),
+        "scanner_daily_trend_enable": bool(scanner.get("scanner_daily_trend_enable", False)),
+        "scanner_daily_ema_fast": _int("scanner_daily_ema_fast") or 20,
+        "scanner_daily_ema_mid": _int("scanner_daily_ema_mid") or 50,
+        "scanner_daily_ema_slow": _int("scanner_daily_ema_slow") or 200,
         "scanner_per_round_batch": _int("scanner_per_round_batch"),
         "smart_range_mode": str(scanner.get("smart_range_mode", "") or "").lower(),
     }
@@ -452,6 +456,21 @@ def _load_scanner_market_data(
     return frames, funding_frames_1h, funding_frames_8h
 
 
+def _load_scanner_daily_data(pairs: list[str], data_dir: Path, candle_type: str) -> dict:
+    """加载全市场 1d K 线（选币日线趋势过滤用）；缺失币不加入，由调用方 fail-closed。"""
+    daily_frames = {}
+    for pair in pairs:
+        stem = _pair_to_filename(pair)
+        daily_path = data_dir / f"{stem}-1d-{candle_type}.feather"
+        try:
+            frame = pd.read_feather(daily_path)
+        except (OSError, ValueError):
+            continue
+        if not frame.empty:
+            daily_frames[pair] = frame
+    return daily_frames
+
+
 # ── 预计算并行 worker（spawn 进程，各自独立加载数据，纯本地计算无 API 调用）──
 # 阶段4：fork 继承用父进程已加载数据（模块全局，fork 后子进程直接可见）
 _SCANNER_PARENT_FRAMES = None
@@ -460,6 +479,8 @@ _SCANNER_PARENT_FUNDING_8H = None
 _SCANNER_PARENT_VIEWS = None
 _SCANNER_PARENT_FV1H = None
 _SCANNER_PARENT_FV8H = None
+_SCANNER_PARENT_DAILY_FRAMES = None
+_SCANNER_PARENT_DAILY_VIEWS = None
 _SCANNER_WORKER_FRAMES = None
 _SCANNER_WORKER_FUNDING_1H = None
 _SCANNER_WORKER_FUNDING_8H = None
@@ -470,6 +491,8 @@ _SCANNER_WORKER_DIRECTION_SCORES = None
 _SCANNER_WORKER_VIEWS = None
 _SCANNER_WORKER_FV1H = None
 _SCANNER_WORKER_FV8H = None
+_SCANNER_WORKER_DAILY_FRAMES = None
+_SCANNER_WORKER_DAILY_VIEWS = None
 
 
 def _scanner_worker_init(
@@ -484,6 +507,7 @@ def _scanner_worker_init(
     global _SCANNER_WORKER_SELECT, _SCANNER_WORKER_DIRECTION_SCORES
     global _SCANNER_WORKER_HFR_PREPARED
     global _SCANNER_WORKER_VIEWS, _SCANNER_WORKER_FV1H, _SCANNER_WORKER_FV8H
+    global _SCANNER_WORKER_DAILY_FRAMES, _SCANNER_WORKER_DAILY_VIEWS
     if str(FREQTRADE_DIR) not in sys.path:
         sys.path.insert(0, str(FREQTRADE_DIR))
     # 确保 user_data.strategies 为最新同步版本（根目录 strategies/ 为事实来源）
@@ -510,6 +534,14 @@ def _scanner_worker_init(
         )
     )
     _SCANNER_WORKER_VIEWS = prepare_scan_views(_SCANNER_WORKER_FRAMES)
+    if params.get("daily_trend_enable"):
+        _SCANNER_WORKER_DAILY_FRAMES = _load_scanner_daily_data(
+            pairs, Path(data_dir), candle_type
+        )
+        _SCANNER_WORKER_DAILY_VIEWS = prepare_scan_views(_SCANNER_WORKER_DAILY_FRAMES)
+    else:
+        _SCANNER_WORKER_DAILY_FRAMES = {}
+        _SCANNER_WORKER_DAILY_VIEWS = {}
     _SCANNER_WORKER_FV1H = (
         prepare_scan_views(
             _SCANNER_WORKER_FUNDING_1H,
@@ -540,6 +572,8 @@ def _scanner_worker_init_fork(
     funding_views_8h: dict,
     params: dict,
     include_funding: bool,
+    daily_frames: dict | None = None,
+    daily_views: dict | None = None,
 ) -> None:
     """fork 上下文初始化：直接继承父进程已加载的 frames/views（零重读）。
 
@@ -551,6 +585,7 @@ def _scanner_worker_init_fork(
     global _SCANNER_WORKER_SELECT, _SCANNER_WORKER_DIRECTION_SCORES
     global _SCANNER_WORKER_HFR_PREPARED
     global _SCANNER_WORKER_VIEWS, _SCANNER_WORKER_FV1H, _SCANNER_WORKER_FV8H
+    global _SCANNER_WORKER_DAILY_FRAMES, _SCANNER_WORKER_DAILY_VIEWS
     if str(FREQTRADE_DIR) not in sys.path:
         sys.path.insert(0, str(FREQTRADE_DIR))
     from user_data.strategies.HistoricalScanner import (
@@ -569,6 +604,8 @@ def _scanner_worker_init_fork(
     _SCANNER_WORKER_VIEWS = scan_views
     _SCANNER_WORKER_FV1H = funding_views_1h
     _SCANNER_WORKER_FV8H = funding_views_8h
+    _SCANNER_WORKER_DAILY_FRAMES = daily_frames or {}
+    _SCANNER_WORKER_DAILY_VIEWS = daily_views or {}
     _SCANNER_WORKER_PARAMS = params
 
 
@@ -588,6 +625,8 @@ def _prefetched_scanner_globals() -> dict | None:
         "views": globals().get("_SCANNER_PARENT_VIEWS", {}),
         "fv1h": globals().get("_SCANNER_PARENT_FV1H", {}),
         "fv8h": globals().get("_SCANNER_PARENT_FV8H", {}),
+        "daily_frames": globals().get("_SCANNER_PARENT_DAILY_FRAMES", {}),
+        "daily_views": globals().get("_SCANNER_PARENT_DAILY_VIEWS", {}),
     }
 
 
@@ -600,6 +639,7 @@ def _scanner_worker_init_inherited(params: dict, include_funding: bool) -> None:
         packed["frames"], packed["funding_1h"], packed["funding_8h"],
         packed["views"], packed["fv1h"], packed["fv8h"],
         params, include_funding,
+        packed.get("daily_frames", {}), packed.get("daily_views", {}),
     )
 
 
@@ -640,6 +680,12 @@ def _scanner_worker_select(task: tuple[str, str]) -> tuple[str, object]:
             min_atr_pct=params.get("min_atr_pct"),
             max_hurst=params.get("max_hurst"),
             max_adx=params.get("max_adx"),
+            daily_frames=_SCANNER_WORKER_DAILY_FRAMES,
+            daily_prepared=_SCANNER_WORKER_DAILY_VIEWS,
+            daily_trend_enable=params.get("daily_trend_enable", False),
+            daily_ema_fast=params.get("daily_ema_fast", 20),
+            daily_ema_mid=params.get("daily_ema_mid", 50),
+            daily_ema_slow=params.get("daily_ema_slow", 200),
         )
     selected = _SCANNER_WORKER_SELECT(
         _SCANNER_WORKER_FRAMES,
@@ -655,6 +701,12 @@ def _scanner_worker_select(task: tuple[str, str]) -> tuple[str, object]:
         min_atr_pct=params.get("min_atr_pct"),
         max_hurst=params.get("max_hurst"),
         max_adx=params.get("max_adx"),
+        daily_frames=_SCANNER_WORKER_DAILY_FRAMES,
+        daily_prepared=_SCANNER_WORKER_DAILY_VIEWS,
+        daily_trend_enable=params.get("daily_trend_enable", False),
+        daily_ema_fast=params.get("daily_ema_fast", 20),
+        daily_ema_mid=params.get("daily_ema_mid", 50),
+        daily_ema_slow=params.get("daily_ema_slow", 200),
     )
     return cutoff, selected
 
@@ -781,6 +833,24 @@ def _precompute_historical_scanner(
         max_adx = float(scanner.get("scanner_max_adx", 0.0))
     except (TypeError, ValueError):
         max_adx = 0.0
+    daily_trend_enable = bool(scanner.get("scanner_daily_trend_enable", False)) and not hedge
+    try:
+        daily_ema_fast = max(2, int(scanner.get("scanner_daily_ema_fast", 20) or 20))
+    except (TypeError, ValueError):
+        daily_ema_fast = 20
+    try:
+        daily_ema_mid = max(daily_ema_fast + 1, int(scanner.get("scanner_daily_ema_mid", 50) or 50))
+    except (TypeError, ValueError):
+        daily_ema_mid = max(daily_ema_fast + 1, 50)
+    try:
+        daily_ema_slow = max(daily_ema_mid + 1, int(scanner.get("scanner_daily_ema_slow", 200) or 200))
+    except (TypeError, ValueError):
+        daily_ema_slow = max(daily_ema_mid + 1, 200)
+    daily_frames = (
+        _load_scanner_daily_data(pairs, data_dir, candle_type)
+        if daily_trend_enable else {}
+    )
+    daily_views = prepare_scan_views(daily_frames) if daily_frames else {}
     # 每轮新增/替换数量：0=自动（普通 min(3,cap)、最优 1、对冲 1）
     try:
         per_round_batch = int(scanner.get("scanner_per_round_batch", 0) or 0)
@@ -886,6 +956,12 @@ def _precompute_historical_scanner(
                 min_atr_pct=min_atr_pct,
                 max_hurst=max_hurst,
                 max_adx=max_adx,
+                daily_frames=daily_frames,
+                daily_prepared=daily_views,
+                daily_trend_enable=daily_trend_enable,
+                daily_ema_fast=daily_ema_fast,
+                daily_ema_mid=daily_ema_mid,
+                daily_ema_slow=daily_ema_slow,
             )
         return select_historical_candidates(
             frames,
@@ -901,6 +977,12 @@ def _precompute_historical_scanner(
             min_atr_pct=min_atr_pct,
             max_hurst=max_hurst,
             max_adx=max_adx,
+            daily_frames=daily_frames,
+            daily_prepared=daily_views,
+            daily_trend_enable=daily_trend_enable,
+            daily_ema_fast=daily_ema_fast,
+            daily_ema_mid=daily_ema_mid,
+            daily_ema_slow=daily_ema_slow,
         )
 
     if pending:
@@ -916,6 +998,10 @@ def _precompute_historical_scanner(
             "min_atr_pct": min_atr_pct,
             "max_hurst": max_hurst,
             "max_adx": max_adx,
+            "daily_trend_enable": daily_trend_enable,
+            "daily_ema_fast": daily_ema_fast,
+            "daily_ema_mid": daily_ema_mid,
+            "daily_ema_slow": daily_ema_slow,
         }
         workers = min(
             int(os.getenv("DCATP_SCANNER_PRECOMPUTE_WORKERS", "4") or 4),
@@ -957,12 +1043,15 @@ def _precompute_historical_scanner(
                     global _SCANNER_PARENT_FRAMES, _SCANNER_PARENT_FUNDING_1H
                     global _SCANNER_PARENT_FUNDING_8H, _SCANNER_PARENT_VIEWS
                     global _SCANNER_PARENT_FV1H, _SCANNER_PARENT_FV8H
+                    global _SCANNER_PARENT_DAILY_FRAMES, _SCANNER_PARENT_DAILY_VIEWS
                     _SCANNER_PARENT_FRAMES = frames
                     _SCANNER_PARENT_FUNDING_1H = funding_frames_1h
                     _SCANNER_PARENT_FUNDING_8H = funding_frames_8h
                     _SCANNER_PARENT_VIEWS = scan_views
                     _SCANNER_PARENT_FV1H = funding_views_1h
                     _SCANNER_PARENT_FV8H = funding_views_8h
+                    _SCANNER_PARENT_DAILY_FRAMES = daily_frames
+                    _SCANNER_PARENT_DAILY_VIEWS = daily_views
                     context = multiprocessing.get_context("fork")
                     with context.Pool(
                         processes=workers,

@@ -15,6 +15,72 @@ SCAN_CANDLES = 150
 VOLUME_CANDLES = 6
 OPTIMAL_MIN_SCORE = 55.0
 
+# 选币层日线长期趋势过滤默认参数（1D EMA20/50/200）
+DAILY_EMA_FAST = 20
+DAILY_EMA_MID = 50
+DAILY_EMA_SLOW = 200
+
+
+def daily_trend_flags(
+    closes,
+    fast: int = DAILY_EMA_FAST,
+    mid: int = DAILY_EMA_MID,
+    slow: int = DAILY_EMA_SLOW,
+) -> dict:
+    """基于已收盘 1D 收盘价计算长期趋势否决标志（实盘/回测/策略共用）。
+
+    做多 veto：close < EMA200 或 (EMA20 < EMA50 且 close < EMA50)
+    做空 veto：close > EMA200 或 (EMA20 > EMA50 且 close > EMA50)
+    数据不足时返回 ok=False 且双向 veto（开启过滤时 fail-closed）。
+    """
+    try:
+        fast = max(2, int(fast))
+        mid = max(fast + 1, int(mid))
+        slow = max(mid + 1, int(slow))
+    except (TypeError, ValueError):
+        fast, mid, slow = DAILY_EMA_FAST, DAILY_EMA_MID, DAILY_EMA_SLOW
+    try:
+        values = np.asarray(list(closes), dtype=float)
+        values = values[np.isfinite(values)]
+    except Exception:
+        values = np.asarray([], dtype=float)
+    if len(values) < max(fast, mid, slow):
+        return {
+            "ok": False,
+            "close": None,
+            "ema_fast": None,
+            "ema_mid": None,
+            "ema_slow": None,
+            "below_ema_slow": True,
+            "above_ema_slow": True,
+            "bear_align": True,
+            "bull_align": True,
+            "veto_long": True,
+            "veto_short": True,
+        }
+    series = pd.Series(values)
+    close = float(series.iloc[-1])
+    ema_fast = float(series.ewm(span=fast, adjust=False).mean().iloc[-1])
+    ema_mid = float(series.ewm(span=mid, adjust=False).mean().iloc[-1])
+    ema_slow = float(series.ewm(span=slow, adjust=False).mean().iloc[-1])
+    below_slow = close < ema_slow
+    above_slow = close > ema_slow
+    bear_align = ema_fast < ema_mid
+    bull_align = ema_fast > ema_mid
+    return {
+        "ok": True,
+        "close": close,
+        "ema_fast": ema_fast,
+        "ema_mid": ema_mid,
+        "ema_slow": ema_slow,
+        "below_ema_slow": bool(below_slow),
+        "above_ema_slow": bool(above_slow),
+        "bear_align": bool(bear_align),
+        "bull_align": bool(bull_align),
+        "veto_long": bool(below_slow or (bear_align and close < ema_mid)),
+        "veto_short": bool(above_slow or (bull_align and close > ema_mid)),
+    }
+
 
 def evolve_whitelist(
     baseline,
@@ -854,6 +920,12 @@ def _factor_ranked(pool: list[dict], direction: str) -> list[tuple[str, float]]:
             if (ret_6b <= -20.0 or ret_12b <= -35.0 or ema_dev <= -12.0
                     or ema_atr_dev <= LONG_MIN_EMA20_ATR_DEV):
                 continue
+        daily = item.get("daily_trend")
+        if daily is not None:
+            if direction == "LONG" and daily.get("veto_long"):
+                continue
+            if direction == "SHORT" and daily.get("veto_short"):
+                continue
         score = _factor_score(item, direction)
         if score is not None:
             ranked.append((item["symbol"], score))
@@ -897,6 +969,12 @@ def _build_candidate_pool(
     min_atr_pct: float | None = None,
     max_hurst: float | None = None,
     max_adx: float | None = None,
+    daily_frames: dict[str, pd.DataFrame] | None = None,
+    daily_prepared: dict[str, dict] | None = None,
+    daily_trend_enable: bool = False,
+    daily_ema_fast: int = DAILY_EMA_FAST,
+    daily_ema_mid: int = DAILY_EMA_MID,
+    daily_ema_slow: int = DAILY_EMA_SLOW,
 ) -> list[dict]:
     """成交量/市值过滤 + 逐币因子分析，返回候选池（与 select_historical_candidates 同口径）。"""
     if prepared is not None:
@@ -930,6 +1008,27 @@ def _build_candidate_pool(
         )
         if candidate is None:
             continue
+        if daily_trend_enable:
+            daily_hist = None
+            if daily_frames and symbol in daily_frames:
+                try:
+                    if daily_prepared is not None and symbol in daily_prepared:
+                        daily_hist = prepared_history(daily_prepared[symbol], as_of)
+                    else:
+                        daily_hist = _closed_history(daily_frames[symbol], as_of)
+                except Exception:
+                    daily_hist = None
+            if daily_hist is None or "close" not in daily_hist:
+                candidate["daily_trend"] = daily_trend_flags(
+                    [], daily_ema_fast, daily_ema_mid, daily_ema_slow
+                )
+            else:
+                candidate["daily_trend"] = daily_trend_flags(
+                    daily_hist["close"].to_numpy(),
+                    daily_ema_fast,
+                    daily_ema_mid,
+                    daily_ema_slow,
+                )
         candidate["symbol"] = symbol
         candidate["funding_rate"] = (funding_rates or {}).get(symbol)
         pool.append(candidate)
@@ -950,6 +1049,12 @@ def select_historical_candidates(
     min_atr_pct: float | None = None,
     max_hurst: float | None = None,
     max_adx: float | None = None,
+    daily_frames: dict[str, pd.DataFrame] | None = None,
+    daily_prepared: dict[str, dict] | None = None,
+    daily_trend_enable: bool = False,
+    daily_ema_fast: int = DAILY_EMA_FAST,
+    daily_ema_mid: int = DAILY_EMA_MID,
+    daily_ema_slow: int = DAILY_EMA_SLOW,
 ) -> list[str]:
     """Apply historical volume TopN then scanner factor scoring using closed 4h bars.
 
@@ -967,6 +1072,12 @@ def select_historical_candidates(
         min_atr_pct=min_atr_pct,
         max_hurst=max_hurst,
         max_adx=max_adx,
+        daily_frames=daily_frames,
+        daily_prepared=daily_prepared,
+        daily_trend_enable=daily_trend_enable,
+        daily_ema_fast=daily_ema_fast,
+        daily_ema_mid=daily_ema_mid,
+        daily_ema_slow=daily_ema_slow,
     )
 
     if hedge:
@@ -994,6 +1105,12 @@ def historical_direction_scores(
     min_atr_pct: float | None = None,
     max_hurst: float | None = None,
     max_adx: float | None = None,
+    daily_frames: dict[str, pd.DataFrame] | None = None,
+    daily_prepared: dict[str, dict] | None = None,
+    daily_trend_enable: bool = False,
+    daily_ema_fast: int = DAILY_EMA_FAST,
+    daily_ema_mid: int = DAILY_EMA_MID,
+    daily_ema_slow: int = DAILY_EMA_SLOW,
 ) -> dict[str, float]:
     """「累积最优」模式用：返回 {symbol: score} 分数表（默认不设分数下限，
     按分数降序；keep>0 时截断前 keep 名）。与实盘 GridScanner.scan 的
@@ -1004,6 +1121,12 @@ def historical_direction_scores(
         min_atr_pct=min_atr_pct,
         max_hurst=max_hurst,
         max_adx=max_adx,
+        daily_frames=daily_frames,
+        daily_prepared=daily_prepared,
+        daily_trend_enable=daily_trend_enable,
+        daily_ema_fast=daily_ema_fast,
+        daily_ema_mid=daily_ema_mid,
+        daily_ema_slow=daily_ema_slow,
     )
     ranked = _factor_ranked(pool, direction.upper())
     scores = {
@@ -1028,6 +1151,12 @@ def historical_hedge_scores(
     min_atr_pct: float | None = None,
     max_hurst: float | None = None,
     max_adx: float | None = None,
+    daily_frames: dict[str, pd.DataFrame] | None = None,
+    daily_prepared: dict[str, dict] | None = None,
+    daily_trend_enable: bool = False,
+    daily_ema_fast: int = DAILY_EMA_FAST,
+    daily_ema_mid: int = DAILY_EMA_MID,
+    daily_ema_slow: int = DAILY_EMA_SLOW,
 ) -> dict[str, float]:
     """对冲模式用：返回 {symbol: score} 全池方向中性评分表。
 
@@ -1040,6 +1169,12 @@ def historical_hedge_scores(
         min_atr_pct=min_atr_pct,
         max_hurst=max_hurst,
         max_adx=max_adx,
+        daily_frames=daily_frames,
+        daily_prepared=daily_prepared,
+        daily_trend_enable=daily_trend_enable,
+        daily_ema_fast=daily_ema_fast,
+        daily_ema_mid=daily_ema_mid,
+        daily_ema_slow=daily_ema_slow,
     )
     ranked = []
     for candidate in pool:

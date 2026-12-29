@@ -895,6 +895,21 @@ class DcaTpBotBase(IStrategy):
             self._initialize_historical_snapshot_cache(frames)
         return self._historical_universe_frames
 
+    def _historical_daily_frames(self) -> dict:
+        cached = getattr(self, "_historical_universe_daily_frames", None)
+        if cached is not None:
+            return cached
+        frames = {}
+        for pair in list(self._historical_frames().keys()):
+            try:
+                frame = self.dp.historic_ohlcv(pair=pair, timeframe="1d")
+                if frame is not None and not frame.empty:
+                    frames[pair] = frame
+            except Exception as exc:
+                logger.debug(f"[HistoricalScanner] 1d history unavailable for {pair}: {exc}")
+        self._historical_universe_daily_frames = frames
+        return frames
+
     def _initialize_historical_snapshot_cache(self, frames: dict) -> None:
         if self._historical_snapshot_cache:
             return
@@ -922,7 +937,7 @@ class DcaTpBotBase(IStrategy):
         data_signature = []
         for pair in sorted(frames):
             stem = pair_to_filename(pair)
-            for timeframe, candle_type in (("4h", trading_mode), ("1h", "funding_rate")):
+            for timeframe, candle_type in (("4h", trading_mode), ("1d", trading_mode), ("1h", "funding_rate")):
                 pattern = f"{stem}-{timeframe}-{candle_type}.*"
                 files = sorted(data_dir.glob(pattern))
                 if not files:
@@ -1012,6 +1027,20 @@ class DcaTpBotBase(IStrategy):
             max_adx = float(scanner_cfg.get("scanner_max_adx", 0.0))
         except (TypeError, ValueError):
             max_adx = 0.0
+        daily_trend_enable = bool(scanner_cfg.get("scanner_daily_trend_enable", False)) and not hedge
+        try:
+            daily_ema_fast = max(2, int(scanner_cfg.get("scanner_daily_ema_fast", 20) or 20))
+        except (TypeError, ValueError):
+            daily_ema_fast = 20
+        try:
+            daily_ema_mid = max(daily_ema_fast + 1, int(scanner_cfg.get("scanner_daily_ema_mid", 50) or 50))
+        except (TypeError, ValueError):
+            daily_ema_mid = max(daily_ema_fast + 1, 50)
+        try:
+            daily_ema_slow = max(daily_ema_mid + 1, int(scanner_cfg.get("scanner_daily_ema_slow", 200) or 200))
+        except (TypeError, ValueError):
+            daily_ema_slow = max(daily_ema_mid + 1, 200)
+        daily_frames = self._historical_daily_frames() if daily_trend_enable else {}
         mcap_supplies = (
             self._historical_mcap_supplies() if mcap_top_n > 0 else {}
         )
@@ -1129,6 +1158,11 @@ class DcaTpBotBase(IStrategy):
                     min_atr_pct=min_atr_pct,
                     max_hurst=max_hurst,
                     max_adx=max_adx,
+                    daily_frames=daily_frames,
+                    daily_trend_enable=daily_trend_enable,
+                    daily_ema_fast=daily_ema_fast,
+                    daily_ema_mid=daily_ema_mid,
+                    daily_ema_slow=daily_ema_slow,
                 )
             else:
                 scores = historical_direction_scores(
@@ -1143,6 +1177,11 @@ class DcaTpBotBase(IStrategy):
                     min_atr_pct=min_atr_pct,
                     max_hurst=max_hurst,
                     max_adx=max_adx,
+                    daily_frames=daily_frames,
+                    daily_trend_enable=daily_trend_enable,
+                    daily_ema_fast=daily_ema_fast,
+                    daily_ema_mid=daily_ema_mid,
+                    daily_ema_slow=daily_ema_slow,
                 )
             self._historical_universe_scores = scores
             closed_pairs = set(self._historical_universe_pending_closed or set())

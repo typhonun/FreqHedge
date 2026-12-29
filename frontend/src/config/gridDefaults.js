@@ -49,6 +49,10 @@ export const GRID_DEFAULTS = Object.freeze({
   scanner_min_atr_pct: 3,
   scanner_max_hurst: 0.65,
   scanner_max_adx: 0,
+  scanner_daily_trend_enable: false,
+  scanner_daily_ema_fast: 20,
+  scanner_daily_ema_mid: 50,
+  scanner_daily_ema_slow: 200,
   // 白名单/开仓门禁与每轮新增/替换数量（0=自动）
   entry_max_range_pos_long: 0.85,
   entry_min_range_pos_short: 0.15,

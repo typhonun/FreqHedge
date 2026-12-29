@@ -754,6 +754,10 @@ export function useBotSaveFlow(deps) {
         strategyConfig.grid.scanner_min_atr_pct = Math.max(0, Number(filters.minAtrPct ?? 3) || 0)
         strategyConfig.grid.scanner_max_hurst = Number(filters.maxHurst ?? 0.65) || 0
         strategyConfig.grid.scanner_max_adx = Math.max(0, Number(filters.maxAdx ?? 0) || 0)
+        strategyConfig.grid.scanner_daily_trend_enable = Boolean(filters.dailyTrendEnable)
+        strategyConfig.grid.scanner_daily_ema_fast = 20
+        strategyConfig.grid.scanner_daily_ema_mid = 50
+        strategyConfig.grid.scanner_daily_ema_slow = 200
         if (writeLongPos) {
           strategyConfig.grid.entry_max_range_pos_long = Math.min(1, Math.max(0, Number(filters.entryMaxRangePosLong ?? 0.85) || 0))
         }
@@ -778,6 +782,10 @@ export function useBotSaveFlow(deps) {
       strategyConfig.pair_switch.scanner_min_atr_pct = Math.max(0, Number(filters.minAtrPct ?? 3) || 0)
       strategyConfig.pair_switch.scanner_max_hurst = Number(filters.maxHurst ?? 0.65) || 0
       strategyConfig.pair_switch.scanner_max_adx = Math.max(0, Number(filters.maxAdx ?? 0) || 0)
+      strategyConfig.pair_switch.scanner_daily_trend_enable = Boolean(filters.dailyTrendEnable)
+      strategyConfig.pair_switch.scanner_daily_ema_fast = 20
+      strategyConfig.pair_switch.scanner_daily_ema_mid = 50
+      strategyConfig.pair_switch.scanner_daily_ema_slow = 200
       if (writeLongPos) {
         strategyConfig.pair_switch.entry_max_range_pos_long = Math.min(1, Math.max(0, Number(filters.entryMaxRangePosLong ?? 0.85) || 0))
       }

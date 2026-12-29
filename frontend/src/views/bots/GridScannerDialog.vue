@@ -50,6 +50,15 @@
             size="small" controls-position="right" class="num-input short"
           />
         </div>
+        <div class="accumulate-row">
+          <span class="field-label">
+            日线趋势过滤（1D EMA200/50）
+            <el-tooltip placement="top" effect="dark" content="开启后做多剔除 1D 收盘<EMA200 或 EMA20<EMA50 且收盘<EMA50 的币；做空镜像；1D 数据不足按不通过处理。">
+              <el-icon class="label-info"><InfoFilled /></el-icon>
+            </el-tooltip>
+          </span>
+          <el-switch v-model="dailyTrendEnable" />
+        </div>
       </div>
 
       <div class="control-block">
@@ -262,6 +271,7 @@ const props = defineProps({
   initialMinAtrPct: { type: Number, default: 3 },
   initialMaxHurst: { type: Number, default: 0.65 },
   initialMaxAdx: { type: Number, default: 0 },
+  initialDailyTrendEnable: { type: Boolean, default: false },
   initialEntryMaxRangePosLong: { type: Number, default: 0.85 },
   initialEntryMinRangePosShort: { type: Number, default: 0.15 },
   initialPerRoundBatch: { type: Number, default: 0 },
@@ -297,6 +307,7 @@ const optimalMinScore = ref(
 const minAtrPct = ref(Number.isFinite(Number(props.initialMinAtrPct)) ? Number(props.initialMinAtrPct) : 3)
 const maxHurst = ref(Number.isFinite(Number(props.initialMaxHurst)) ? Number(props.initialMaxHurst) : 0.65)
 const maxAdx = ref(Number.isFinite(Number(props.initialMaxAdx)) ? Number(props.initialMaxAdx) : 0)
+const dailyTrendEnable = ref(Boolean(props.initialDailyTrendEnable))
 const entryMaxRangePosLong = ref(
   Number.isFinite(Number(props.initialEntryMaxRangePosLong)) ? Number(props.initialEntryMaxRangePosLong) : 0.85
 )
@@ -343,6 +354,12 @@ watch(
   () => props.initialMaxAdx,
   (v) => {
     maxAdx.value = Number.isFinite(Number(v)) ? Number(v) : 0
+  }
+)
+watch(
+  () => props.initialDailyTrendEnable,
+  (v) => {
+    dailyTrendEnable.value = Boolean(v)
   }
 )
 watch(
@@ -423,6 +440,10 @@ const startScan = async () => {
       min_atr_pct: Math.max(0, Number(minAtrPct.value) || 0),
       max_hurst: Number(maxHurst.value) || 0,
       max_adx: Math.max(0, Number(maxAdx.value) || 0),
+      daily_trend_enable: Boolean(dailyTrendEnable.value),
+      daily_ema_fast: 20,
+      daily_ema_mid: 50,
+      daily_ema_slow: 200,
     }
 
     const { data } = await axios.get(`${API}/grid`, { params })
@@ -461,6 +482,7 @@ const confirm = () => {
       minAtrPct: Math.max(0, Number(minAtrPct.value) || 0),
       maxHurst: Number(maxHurst.value) || 0,
       maxAdx: Math.max(0, Number(maxAdx.value) || 0),
+      dailyTrendEnable: Boolean(dailyTrendEnable.value),
       entryMaxRangePosLong: Math.min(1, Math.max(0, Number(entryMaxRangePosLong.value) || 0)),
       entryMinRangePosShort: Math.min(1, Math.max(0, Number(entryMinRangePosShort.value) || 0)),
       perRoundBatch: Math.max(0, Number(perRoundBatch.value) || 0),

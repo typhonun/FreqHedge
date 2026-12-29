@@ -42,6 +42,10 @@ async def scan_grid_pairs(
     min_atr_pct: float = Query(3.0, ge=0, le=100),
     max_hurst: float = Query(0.65, ge=0, le=1),
     max_adx: float = Query(0.0, ge=0, le=100),
+    daily_trend_enable: bool = Query(False),
+    daily_ema_fast: int = Query(20, ge=2, le=200),
+    daily_ema_mid: int = Query(50, ge=3, le=300),
+    daily_ema_slow: int = Query(200, ge=4, le=500),
 ):
     # 放到线程池执行，防止阻塞 FastAPI 主事件循环
     try:
@@ -55,6 +59,10 @@ async def scan_grid_pairs(
             min_atr_pct=min_atr_pct,
             max_hurst=max_hurst,
             max_adx=max_adx,
+            daily_trend_enable=daily_trend_enable,
+            daily_ema_fast=daily_ema_fast,
+            daily_ema_mid=daily_ema_mid,
+            daily_ema_slow=daily_ema_slow,
         )
     except ccxt.BaseError as exc:
         raise _scanner_http_error(exc) from exc

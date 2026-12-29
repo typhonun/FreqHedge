@@ -877,6 +877,19 @@ async def dynamic_whitelist_scan(bot_id: int, payload: DynamicWhitelistRequest):
             max_adx = float(filter_config.get("scanner_max_adx", 0.0) or 0.0)
         except (TypeError, ValueError):
             max_adx = 0.0
+        daily_trend_enable = bool(filter_config.get("scanner_daily_trend_enable", False))
+        try:
+            daily_ema_fast = max(2, int(filter_config.get("scanner_daily_ema_fast", 20) or 20))
+        except (TypeError, ValueError):
+            daily_ema_fast = 20
+        try:
+            daily_ema_mid = max(daily_ema_fast + 1, int(filter_config.get("scanner_daily_ema_mid", 50) or 50))
+        except (TypeError, ValueError):
+            daily_ema_mid = max(daily_ema_fast + 1, 50)
+        try:
+            daily_ema_slow = max(daily_ema_mid + 1, int(filter_config.get("scanner_daily_ema_slow", 200) or 200))
+        except (TypeError, ValueError):
+            daily_ema_slow = max(daily_ema_mid + 1, 200)
 
         added_pairs = []
         hedge_blocked_reason = ""
@@ -971,6 +984,10 @@ async def dynamic_whitelist_scan(bot_id: int, payload: DynamicWhitelistRequest):
                 min_atr_pct=min_atr_pct,
                 max_hurst=max_hurst,
                 max_adx=max_adx,
+                daily_trend_enable=daily_trend_enable,
+                daily_ema_fast=daily_ema_fast,
+                daily_ema_mid=daily_ema_mid,
+                daily_ema_slow=daily_ema_slow,
             )
             score_map = (
                 (scan_result.get("scores") or {}).get(payload.direction.upper()) or {}

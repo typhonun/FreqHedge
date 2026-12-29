@@ -135,6 +135,7 @@
       :initial-min-atr-pct="scannerFilters.minAtrPct"
       :initial-max-hurst="scannerFilters.maxHurst"
       :initial-max-adx="scannerFilters.maxAdx"
+      :initial-daily-trend-enable="scannerFilters.dailyTrendEnable"
       :initial-entry-max-range-pos-long="scannerFilters.entryMaxRangePosLong"
       :initial-entry-min-range-pos-short="scannerFilters.entryMinRangePosShort"
       :initial-per-round-batch="scannerFilters.perRoundBatch"
@@ -249,6 +250,7 @@ const scannerFilters = computed(() => {
     minAtrPct: Math.max(0, Number(config.scanner_min_atr_pct ?? 3) || 0),
     maxHurst: Number(config.scanner_max_hurst ?? 0.65) || 0,
     maxAdx: Math.max(0, Number(config.scanner_max_adx ?? 0) || 0),
+    dailyTrendEnable: Boolean(config.scanner_daily_trend_enable),
     entryMaxRangePosLong: Math.min(1, Math.max(0, Number(config.entry_max_range_pos_long ?? 0.85) || 0)),
     entryMinRangePosShort: Math.min(1, Math.max(0, Number(config.entry_min_range_pos_short ?? 0.15) || 0)),
     perRoundBatch: Math.max(0, Number(config.scanner_per_round_batch ?? 0) || 0),

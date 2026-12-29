@@ -16,6 +16,55 @@ logger = logging.getLogger(__name__)
 
 OPTIMAL_MIN_SCORE = 55.0
 
+try:
+    from strategies.HistoricalScanner import daily_trend_flags as _daily_trend_flags
+except Exception:
+    try:
+        from user_data.strategies.HistoricalScanner import daily_trend_flags as _daily_trend_flags
+    except Exception:
+        _daily_trend_flags = None
+
+
+def daily_trend_flags(closes, fast=20, mid=50, slow=200):
+    """共享日线趋势判定；导入失败时的本地兜底（与 HistoricalScanner 同口径）。"""
+    if _daily_trend_flags is not None:
+        return _daily_trend_flags(closes, fast, mid, slow)
+    try:
+        fast = max(2, int(fast))
+        mid = max(fast + 1, int(mid))
+        slow = max(mid + 1, int(slow))
+    except (TypeError, ValueError):
+        fast, mid, slow = 20, 50, 200
+    try:
+        values = np.asarray(list(closes), dtype=float)
+        values = values[np.isfinite(values)]
+    except Exception:
+        values = np.asarray([], dtype=float)
+    if len(values) < max(fast, mid, slow):
+        return {
+            "ok": False, "close": None, "ema_fast": None, "ema_mid": None,
+            "ema_slow": None, "below_ema_slow": True, "above_ema_slow": True,
+            "bear_align": True, "bull_align": True,
+            "veto_long": True, "veto_short": True,
+        }
+    series = pd.Series(values)
+    close = float(series.iloc[-1])
+    ema_fast = float(series.ewm(span=fast, adjust=False).mean().iloc[-1])
+    ema_mid = float(series.ewm(span=mid, adjust=False).mean().iloc[-1])
+    ema_slow = float(series.ewm(span=slow, adjust=False).mean().iloc[-1])
+    below_slow = close < ema_slow
+    above_slow = close > ema_slow
+    bear_align = ema_fast < ema_mid
+    bull_align = ema_fast > ema_mid
+    return {
+        "ok": True, "close": close, "ema_fast": ema_fast, "ema_mid": ema_mid,
+        "ema_slow": ema_slow,
+        "below_ema_slow": bool(below_slow), "above_ema_slow": bool(above_slow),
+        "bear_align": bool(bear_align), "bull_align": bool(bull_align),
+        "veto_long": bool(below_slow or (bear_align and close < ema_mid)),
+        "veto_short": bool(above_slow or (bull_align and close > ema_mid)),
+    }
+
 
 def evolve_whitelist(
     baseline,
@@ -209,6 +258,11 @@ class GridScanner:
     MIN_ATR_PCT = 3.0
     MAX_HURST = 0.65
     MAX_ADX = 0.0
+    DAILY_EMA_FAST = 20
+    DAILY_EMA_MID = 50
+    DAILY_EMA_SLOW = 200
+    DAILY_LIMIT = 300
+    DAILY_CACHE_TTL = 3600.0
     # 每轮新增/替换数量：0 表示自动（普通 min(3, cap)，最优 1，对冲 1）
     DEFAULT_PER_ROUND_BATCH = 0
 
@@ -270,6 +324,7 @@ class GridScanner:
         self._cache_lock = threading.Lock()
         self._range_cache = {}
         self._mcap_cache = {'ts': 0.0, 'data': None}
+        self._daily_cache = {}
 
     def _calculate_hurst(self, price_series):
         try:
@@ -732,6 +787,13 @@ class GridScanner:
                 if ema_atr_dev <= self._LONG_MIN_EMA20_ATR_DEV:
                     continue
 
+            daily = c.get('daily_trend')
+            if daily is not None:
+                if direction == 'LONG' and daily.get('veto_long'):
+                    continue
+                if direction == 'SHORT' and daily.get('veto_short'):
+                    continue
+
             score = self._candidate_score(c, direction)
             if score is None:
                 continue
@@ -858,9 +920,35 @@ class GridScanner:
         except Exception:
             return None
 
+    def _daily_trend_for_symbol(self, symbol, fast=None, mid=None, slow=None):
+        """拉取/缓存已收盘 1D K 线并计算长期趋势否决标志。"""
+        fast = self.DAILY_EMA_FAST if fast is None else int(fast)
+        mid = self.DAILY_EMA_MID if mid is None else int(mid)
+        slow = self.DAILY_EMA_SLOW if slow is None else int(slow)
+        now = time.time()
+        cache_key = (symbol, fast, mid, slow)
+        with self._cache_lock:
+            cached = self._daily_cache.get(cache_key)
+            if cached and now - float(cached.get("ts") or 0.0) < self.DAILY_CACHE_TTL:
+                return cached.get("flags")
+        try:
+            ohlcv = self.exchange.fetch_ohlcv(symbol, "1d", limit=self.DAILY_LIMIT)
+            # 丢弃最后一根未收盘日 K，与策略 _get_1d_frame 实盘口径一致
+            if len(ohlcv) > 1:
+                ohlcv = ohlcv[:-1]
+            closes = [float(row[4]) for row in ohlcv if row and row[4] is not None]
+            flags = daily_trend_flags(closes, fast, mid, slow)
+        except Exception as exc:
+            logger.warning(f"[GridScanner] {symbol} 1d 数据获取失败，日线过滤按不通过处理: {exc}")
+            flags = daily_trend_flags([], fast, mid, slow)
+        with self._cache_lock:
+            self._daily_cache[cache_key] = {"ts": now, "flags": flags}
+        return flags
+
     def scan(self, target_long=3, target_short=0, top_n=None, mcap_max_rank=None,
              min_score=None, min_atr_pct=None, max_hurst=None, max_adx=None,
-             per_round_batch=None):
+             per_round_batch=None, daily_trend_enable=None, daily_ema_fast=None,
+             daily_ema_mid=None, daily_ema_slow=None):
         """
         多因子扫描。
         过滤参数（None = 使用默认值；传 0 表示关闭该维度）：
@@ -899,6 +987,29 @@ class GridScanner:
             ), symbols):
                 if result is not None:
                     valid_pool.append(result)
+
+        if daily_trend_enable:
+            try:
+                d_fast = int(daily_ema_fast if daily_ema_fast is not None else self.DAILY_EMA_FAST)
+                d_mid = int(daily_ema_mid if daily_ema_mid is not None else self.DAILY_EMA_MID)
+                d_slow = int(daily_ema_slow if daily_ema_slow is not None else self.DAILY_EMA_SLOW)
+            except (TypeError, ValueError):
+                d_fast, d_mid, d_slow = self.DAILY_EMA_FAST, self.DAILY_EMA_MID, self.DAILY_EMA_SLOW
+            d_fast = max(2, d_fast)
+            d_mid = max(d_fast + 1, d_mid)
+            d_slow = max(d_mid + 1, d_slow)
+            filtered_pool = []
+            with ThreadPoolExecutor(max_workers=self.SCAN_WORKERS) as ex:
+                def _enrich(c):
+                    flags = self._daily_trend_for_symbol(c["symbol"], d_fast, d_mid, d_slow)
+                    c["daily_trend"] = flags
+                    return c
+                for c in ex.map(_enrich, valid_pool):
+                    if c.get("daily_trend") and not (
+                        c["daily_trend"].get("veto_long") and c["daily_trend"].get("veto_short")
+                    ):
+                        filtered_pool.append(c)
+            valid_pool = filtered_pool
 
         long_scored = self._score_direction(valid_pool, 'LONG')
         short_scored = self._score_direction(valid_pool, 'SHORT')
