@@ -490,6 +490,7 @@ _SCANNER_PARENT_DAILY_FRAMES = None
 _SCANNER_PARENT_DAILY_VIEWS = None
 _SCANNER_PARENT_INDICATOR_VIEWS = None
 _SCANNER_PARENT_DAILY_TREND_VIEWS = None
+_SCANNER_IV_VIEWS = None
 _SCANNER_WORKER_FRAMES = None
 _SCANNER_WORKER_FUNDING_1H = None
 _SCANNER_WORKER_FUNDING_8H = None
@@ -504,6 +505,7 @@ _SCANNER_WORKER_DAILY_FRAMES = None
 _SCANNER_WORKER_DAILY_VIEWS = None
 _SCANNER_WORKER_INDICATOR_VIEWS = None
 _SCANNER_WORKER_DAILY_TREND_VIEWS = None
+_SCANNER_WORKER_INIT_ERROR = None
 
 
 def _scanner_worker_init(
@@ -520,68 +522,75 @@ def _scanner_worker_init(
     global _SCANNER_WORKER_VIEWS, _SCANNER_WORKER_FV1H, _SCANNER_WORKER_FV8H
     global _SCANNER_WORKER_DAILY_FRAMES, _SCANNER_WORKER_DAILY_VIEWS
     global _SCANNER_WORKER_INDICATOR_VIEWS, _SCANNER_WORKER_DAILY_TREND_VIEWS
-    if str(FREQTRADE_DIR) not in sys.path:
-        sys.path.insert(0, str(FREQTRADE_DIR))
-    # 策略同步由主进程在创建进程池前完成，worker 内不再重复 sync_strategies()
-    from user_data.strategies.HistoricalScanner import (
-        historical_direction_scores,
-        historical_funding_rates_prepared,
-        prepare_daily_trend_views,
-        prepare_indicator_views,
-        prepare_scan_views,
-        select_historical_candidates,
-    )
+    global _SCANNER_WORKER_INIT_ERROR
+    _SCANNER_WORKER_INIT_ERROR = None
+    try:
+        if str(FREQTRADE_DIR) not in sys.path:
+            sys.path.insert(0, str(FREQTRADE_DIR))
+        # 策略同步由主进程在创建进程池前完成，worker 内不再重复 sync_strategies()
+        from user_data.strategies.HistoricalScanner import (
+            historical_direction_scores,
+            historical_funding_rates_prepared,
+            prepare_daily_trend_views,
+            prepare_indicator_views,
+            prepare_scan_views,
+            select_historical_candidates,
+        )
 
-    _SCANNER_WORKER_HFR_PREPARED = (
-        historical_funding_rates_prepared if include_funding else None
-    )
-    _SCANNER_WORKER_SELECT = select_historical_candidates
-    _SCANNER_WORKER_DIRECTION_SCORES = historical_direction_scores
-    _SCANNER_WORKER_FRAMES, _SCANNER_WORKER_FUNDING_1H, _SCANNER_WORKER_FUNDING_8H = (
-        _load_scanner_market_data(
-            pairs, Path(data_dir), candle_type, include_funding
+        _SCANNER_WORKER_HFR_PREPARED = (
+            historical_funding_rates_prepared if include_funding else None
         )
-    )
-    _SCANNER_WORKER_VIEWS = prepare_scan_views(_SCANNER_WORKER_FRAMES)
-    _SCANNER_WORKER_INDICATOR_VIEWS = prepare_indicator_views(_SCANNER_WORKER_VIEWS)
-    if params.get("daily_trend_enable"):
-        _SCANNER_WORKER_DAILY_FRAMES = _load_scanner_daily_data(
-            pairs, Path(data_dir), candle_type
+        _SCANNER_WORKER_SELECT = select_historical_candidates
+        _SCANNER_WORKER_DIRECTION_SCORES = historical_direction_scores
+        _SCANNER_WORKER_FRAMES, _SCANNER_WORKER_FUNDING_1H, _SCANNER_WORKER_FUNDING_8H = (
+            _load_scanner_market_data(
+                pairs, Path(data_dir), candle_type, include_funding
+            )
         )
-        _SCANNER_WORKER_DAILY_VIEWS = prepare_scan_views(
-            _SCANNER_WORKER_DAILY_FRAMES,
-            timeframe_seconds=_tf_to_seconds("1d"),
-            need_volume=False,
+        _SCANNER_WORKER_VIEWS = prepare_scan_views(_SCANNER_WORKER_FRAMES)
+        _SCANNER_WORKER_INDICATOR_VIEWS = prepare_indicator_views(_SCANNER_WORKER_VIEWS)
+        if params.get("daily_trend_enable"):
+            _SCANNER_WORKER_DAILY_FRAMES = _load_scanner_daily_data(
+                pairs, Path(data_dir), candle_type
+            )
+            _SCANNER_WORKER_DAILY_VIEWS = prepare_scan_views(
+                _SCANNER_WORKER_DAILY_FRAMES,
+                timeframe_seconds=_tf_to_seconds("1d"),
+                need_volume=False,
+            )
+            _SCANNER_WORKER_DAILY_TREND_VIEWS = prepare_daily_trend_views(
+                _SCANNER_WORKER_DAILY_VIEWS,
+                params.get("daily_ema_fast", 20),
+                params.get("daily_ema_mid", 50),
+                params.get("daily_ema_slow", 200),
+            )
+        else:
+            _SCANNER_WORKER_DAILY_FRAMES = {}
+            _SCANNER_WORKER_DAILY_VIEWS = {}
+            _SCANNER_WORKER_DAILY_TREND_VIEWS = {}
+        _SCANNER_WORKER_FV1H = (
+            prepare_scan_views(
+                _SCANNER_WORKER_FUNDING_1H,
+                timeframe_seconds=_tf_to_seconds(FUNDING_RATE_TIMEFRAME),
+                need_volume=False,
+            )
+            if include_funding
+            else {}
         )
-        _SCANNER_WORKER_DAILY_TREND_VIEWS = prepare_daily_trend_views(
-            _SCANNER_WORKER_DAILY_VIEWS,
-            params.get("daily_ema_fast", 20),
-            params.get("daily_ema_mid", 50),
-            params.get("daily_ema_slow", 200),
+        _SCANNER_WORKER_FV8H = (
+            prepare_scan_views(
+                _SCANNER_WORKER_FUNDING_8H,
+                timeframe_seconds=_tf_to_seconds(LEGACY_FUNDING_RATE_TIMEFRAME),
+                need_volume=False,
+            )
+            if include_funding
+            else {}
         )
-    else:
-        _SCANNER_WORKER_DAILY_FRAMES = {}
-        _SCANNER_WORKER_DAILY_VIEWS = {}
-        _SCANNER_WORKER_DAILY_TREND_VIEWS = {}
-    _SCANNER_WORKER_FV1H = (
-        prepare_scan_views(
-            _SCANNER_WORKER_FUNDING_1H,
-            timeframe_seconds=_tf_to_seconds(FUNDING_RATE_TIMEFRAME),
-            need_volume=False,
-        )
-        if include_funding
-        else {}
-    )
-    _SCANNER_WORKER_FV8H = (
-        prepare_scan_views(
-            _SCANNER_WORKER_FUNDING_8H,
-            timeframe_seconds=_tf_to_seconds(LEGACY_FUNDING_RATE_TIMEFRAME),
-            need_volume=False,
-        )
-        if include_funding
-        else {}
-    )
-    _SCANNER_WORKER_PARAMS = params
+        _SCANNER_WORKER_PARAMS = params
+    except Exception as exc:
+        # initializer 抛异常会让 Pool 静默重建 worker 并永久无结果；
+        # 记录错误交给任务函数抛出，使父进程能捕获并回退顺序计算。
+        _SCANNER_WORKER_INIT_ERROR = f"{type(exc).__name__}: {exc}"
 
 
 def _scanner_worker_init_fork(
@@ -610,6 +619,8 @@ def _scanner_worker_init_fork(
     global _SCANNER_WORKER_VIEWS, _SCANNER_WORKER_FV1H, _SCANNER_WORKER_FV8H
     global _SCANNER_WORKER_DAILY_FRAMES, _SCANNER_WORKER_DAILY_VIEWS
     global _SCANNER_WORKER_INDICATOR_VIEWS, _SCANNER_WORKER_DAILY_TREND_VIEWS
+    global _SCANNER_WORKER_INIT_ERROR
+    _SCANNER_WORKER_INIT_ERROR = None
     if str(FREQTRADE_DIR) not in sys.path:
         sys.path.insert(0, str(FREQTRADE_DIR))
     from user_data.strategies.HistoricalScanner import (
@@ -672,8 +683,23 @@ def _scanner_worker_init_inherited(params: dict, include_funding: bool) -> None:
     )
 
 
+def _scanner_iv_chunk_worker(symbols: list) -> dict:
+    """fork worker：对父进程 scan_views 的一片 symbol 子集跑 prepare_indicator_views。
+
+    结果与串行 prepare_indicator_views(全量 views) 逐 symbol 完全一致；
+    输入经 fork 继承的模块全局 _SCANNER_IV_VIEWS 读取，零 pickle 开销。
+    """
+    from user_data.strategies.HistoricalScanner import prepare_indicator_views
+
+    parent_views = _SCANNER_IV_VIEWS or {}
+    views = {s: parent_views[s] for s in symbols if s in parent_views}
+    return prepare_indicator_views(views) if views else {}
+
+
 def _scanner_worker_select(task: tuple[str, str]) -> tuple[str, object]:
     """计算单个 cutoff 的选币结果；与主进程顺序路径逐字同口径。"""
+    if _SCANNER_WORKER_INIT_ERROR:
+        raise RuntimeError(f"scanner worker 初始化失败: {_SCANNER_WORKER_INIT_ERROR}")
     cutoff, as_of_iso = task
     as_of = pd.Timestamp(as_of_iso)
     params = _SCANNER_WORKER_PARAMS
@@ -752,7 +778,16 @@ def _precompute_historical_scanner(
     timeframe: str,
     prepared_timerange: str | None = None,
     progress_callback=None,
+    init_progress_callback=None,
 ) -> dict:
+    def _report_init(current, total, label):
+        if init_progress_callback is None:
+            return
+        try:
+            init_progress_callback(current, total, label)
+        except Exception:
+            pass
+
     _require_historic_market_cap_support(bot, side)
     pairs, identity, manifest_path, snapshots_path = _scanner_manifest_context(
         bot, bot_id, side, timerange, timeframe
@@ -802,6 +837,7 @@ def _precompute_historical_scanner(
         "binance", str(bot.get("tradingMode") or "futures").lower()
     )
     candle_type = data_dir.name
+    _report_init(0, 1, "加载全市场 4h/资金费率数据")
     frames, funding_frames_1h, funding_frames_8h = _load_scanner_market_data(
         pairs, data_dir, candle_type, historical_funding_rates is not None
     )
@@ -830,6 +866,7 @@ def _precompute_historical_scanner(
         if historical_funding_rates is not None
         else {}
     )
+    _report_init(1, 1, "加载全市场 4h/资金费率数据")
 
     scanner = _scanner_config(bot, side) or {}
     settings = _scanner_filter_settings(bot, side) or {}
@@ -883,6 +920,8 @@ def _precompute_historical_scanner(
         daily_ema_slow = max(daily_ema_mid + 1, int(scanner.get("scanner_daily_ema_slow", 200) or 200))
     except (TypeError, ValueError):
         daily_ema_slow = max(daily_ema_mid + 1, 200)
+    if daily_trend_enable:
+        _report_init(0, 1, "加载全市场 1d 数据")
     daily_frames = (
         _load_scanner_daily_data(pairs, data_dir, candle_type)
         if daily_trend_enable else {}
@@ -895,6 +934,8 @@ def _precompute_historical_scanner(
         )
         if daily_frames else {}
     )
+    if daily_trend_enable:
+        _report_init(1, 1, "加载全市场 1d 数据")
     # indicator_views / daily_trend_views 延迟到 pending 与并行模式确定后再构建：
     # spawn 并行时每个 worker 会自行构建，父进程避免重复计算一份无用视图。
     # 每轮新增/替换数量：0=自动（普通 min(3,cap)、最优 1、对冲 1）
@@ -996,27 +1037,73 @@ def _precompute_historical_scanner(
         chunksize = max(1, int(os.getenv("DCATP_SCANNER_PRECOMPUTE_CHUNKSIZE", "16") or 16))
     except (TypeError, ValueError):
         chunksize = 16
-    _mode = str(os.getenv("DCATP_SCANNER_PRECOMPUTE_MODE", "process") or "process").strip().lower()
-    _use_threads = _mode in ("thread", "threads", "threadpool")
-    _use_fork = (
-        not _use_threads
-        and _platform.system() != "Windows"
+    _env_mode = str(os.getenv("DCATP_SCANNER_PRECOMPUTE_MODE", "") or "").strip().lower()
+    _fork_available = (
+        _platform.system() != "Windows"
         and "fork" in multiprocessing.get_all_start_methods()
     )
+    if not _env_mode or _env_mode == "auto":
+        # 无 fork 平台（Windows）默认线程模式：父进程只加载/预计算一次全市场数据与
+        # indicator_views，线程共享同一份只读视图。旧的 spawn 路径会让每个 worker
+        # 重复全量读盘并重算 Hurst 循环（内存/耗时按 worker 数放大，且首个 cutoff
+        # 完成前无任何进度输出，表现为卡在“按历史时点预计算多因子名单”）。
+        _mode = "process" if _fork_available else "thread"
+    else:
+        _mode = _env_mode
+    _use_threads = _mode in ("thread", "threads", "threadpool")
+    _use_fork = not _use_threads and _fork_available
     _spawn_parallel = (
         not _use_threads and not _use_fork and workers > 1 and len(pending) > 1
     )
+
+    def _prepare_indicator_views_with_progress(views: dict) -> dict:
+        if not views:
+            return {}
+        symbols = list(views)
+        total = len(symbols)
+        label = "预计算技术指标（Hurst/ADX/EMA）"
+        _report_init(0, total, label)
+        out = {}
+        batch_size = 16
+        for start_idx in range(0, total, batch_size):
+            batch = {
+                symbol: views[symbol]
+                for symbol in symbols[start_idx:start_idx + batch_size]
+            }
+            # 与一次性 prepare_indicator_views 逐 symbol 完全等价
+            out.update(prepare_indicator_views(batch))
+            _report_init(min(start_idx + batch_size, total), total, label)
+        return out
+
     # spawn 并行时每个 worker 自行加载数据并构建视图，父进程不重复构建
-    indicator_views = (
-        {} if (_spawn_parallel or not pending) else prepare_indicator_views(scan_views)
-    )
-    daily_trend_views = (
-        {}
-        if (_spawn_parallel or not pending or not (daily_trend_enable and daily_views))
-        else prepare_daily_trend_views(
+    if _spawn_parallel or not pending:
+        indicator_views = {}
+    elif _use_fork and workers > 1 and len(scan_views) > 1:
+        # prepare_indicator_views 是全市场串行热点（每 symbol 数千次 _hurst
+        # 纯 Python 循环），fork 按 symbol 分片并行；结果与串行逐字一致。
+        global _SCANNER_IV_VIEWS
+        _SCANNER_IV_VIEWS = scan_views
+        try:
+            _iv_symbols = sorted(scan_views)
+            _iv_chunks = [_iv_symbols[i::workers] for i in range(workers)]
+            _iv_context = multiprocessing.get_context("fork")
+            with _iv_context.Pool(processes=workers) as _iv_pool:
+                _iv_parts = _iv_pool.map(_scanner_iv_chunk_worker, _iv_chunks)
+            indicator_views = {}
+            for _iv_part in _iv_parts:
+                indicator_views.update(_iv_part)
+        finally:
+            _SCANNER_IV_VIEWS = None
+    else:
+        indicator_views = _prepare_indicator_views_with_progress(scan_views)
+    if _spawn_parallel or not pending or not (daily_trend_enable and daily_views):
+        daily_trend_views = {}
+    else:
+        _report_init(0, 1, "预计算日线趋势过滤")
+        daily_trend_views = prepare_daily_trend_views(
             daily_views, daily_ema_fast, daily_ema_mid, daily_ema_slow
         )
-    )
+        _report_init(1, 1, "预计算日线趋势过滤")
 
     def _compute_selection(as_of: pd.Timestamp) -> list[str]:
         rates = {}
@@ -1169,6 +1256,7 @@ def _precompute_historical_scanner(
                         ):
                             _track(cutoff_val, selected_val)
                 else:
+                    _report_init(0, 1, "并行 worker 加载数据并预计算（spawn）")
                     context = multiprocessing.get_context("spawn")
                     with context.Pool(
                         processes=workers,

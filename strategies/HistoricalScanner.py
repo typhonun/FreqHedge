@@ -676,7 +676,7 @@ def _rolling_ema_last(values, span: int, window: int = SCAN_CANDLES) -> np.ndarr
         return arr
     alpha = 2.0 / (float(span) + 1.0)
     beta = 1.0 - alpha
-    out = pd.Series(arr).ewm(span=span, adjust=False).mean().to_numpy(dtype=float)
+    out = pd.Series(arr).ewm(span=span, adjust=False).mean().to_numpy(dtype=float, copy=True)
     if n >= window:
         w = np.empty(window, dtype=float)
         w[:window - 1] = alpha * (beta ** np.arange(window - 1))

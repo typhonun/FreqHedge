@@ -839,12 +839,21 @@ async def download_data_start(bot_id: int, req: DownloadDataRequest):
                 lambda: (0, 1, "按历史时点预计算多因子名单"),
             )
 
+            def _update_precompute_init_progress(current, total, label):
+                job.set_progress(
+                    label,
+                    current,
+                    total,
+                    (45, 47),
+                    lambda: (current, total, label),
+                )
+
             def _update_precompute_progress(current, total):
                 job.set_progress(
                     "预计算历史白名单快照",
                     current,
                     total,
-                    (45, 50),
+                    (47, 50),
                     lambda: (
                         current,
                         total,
@@ -860,6 +869,7 @@ async def download_data_start(bot_id: int, req: DownloadDataRequest):
                 req.timeframe,
                 prepared_timerange=download_timerange,
                 progress_callback=_update_precompute_progress,
+                init_progress_callback=_update_precompute_init_progress,
             )
             job.append_log(
                 "[HistoricalScanner] "
