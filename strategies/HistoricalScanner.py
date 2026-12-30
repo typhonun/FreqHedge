@@ -668,6 +668,295 @@ def historical_funding_rates_prepared(
     return rates
 
 
+def _rolling_ema_last(values, span: int, window: int = SCAN_CANDLES) -> np.ndarray:
+    """与 _analyze 窗口口径一致：每个位置 i 只用尾部 window 根计算 EMA(adjust=False)。"""
+    arr = np.asarray(values, dtype=float)
+    n = len(arr)
+    if n == 0:
+        return arr
+    alpha = 2.0 / (float(span) + 1.0)
+    beta = 1.0 - alpha
+    out = pd.Series(arr).ewm(span=span, adjust=False).mean().to_numpy(dtype=float)
+    if n >= window:
+        w = np.empty(window, dtype=float)
+        w[:window - 1] = alpha * (beta ** np.arange(window - 1))
+        w[window - 1] = beta ** (window - 1)
+        conv = np.convolve(arr, w, mode="full")[:n]
+        out[window - 1:] = conv[window - 1:]
+    return out
+
+
+def _adx_series(high: np.ndarray, low: np.ndarray, close: np.ndarray,
+                period: int = 14) -> np.ndarray:
+    """全序列 ADX（与 _adx 公式一致；窗口截断差异在 150 根外权重 <1e-5）。"""
+    if len(close) == 0:
+        return np.asarray([], dtype=float)
+    high_s = pd.Series(high)
+    low_s = pd.Series(low)
+    close_s = pd.Series(close)
+    plus_dm = high_s.diff().clip(lower=0)
+    minus_dm = -low_s.diff().clip(upper=0)
+    tr = pd.concat(
+        [high_s - low_s, (high_s - close_s.shift()).abs(), (low_s - close_s.shift()).abs()],
+        axis=1,
+    ).max(axis=1)
+    atr = tr.rolling(period).mean()
+    plus_di = 100 * plus_dm.ewm(alpha=1 / period).mean() / atr
+    minus_di = 100 * minus_dm.ewm(alpha=1 / period).mean() / atr
+    denom = plus_di + minus_di
+    dx = (100 * (plus_di - minus_di).abs() / denom.replace(0, np.nan)).fillna(0)
+    return dx.rolling(period).mean().to_numpy(dtype=float)
+
+
+def prepare_indicator_views(views: dict[str, dict]) -> dict[str, dict]:
+    """对每个 symbol 一次性预计算全 4h 序列指标，cutoff 阶段只做索引取值。"""
+    out = {}
+    for symbol, view in views.items():
+        sub = view.get("sub")
+        if sub is None or len(sub) < 50:
+            continue
+        if not {"close", "high", "low"}.issubset(sub.columns):
+            continue
+        close = pd.to_numeric(sub["close"], errors="coerce").to_numpy(dtype=float, na_value=np.nan)
+        high = pd.to_numeric(sub["high"], errors="coerce").to_numpy(dtype=float, na_value=np.nan)
+        low = pd.to_numeric(sub["low"], errors="coerce").to_numpy(dtype=float, na_value=np.nan)
+        n = len(close)
+        if n == 0:
+            continue
+        close_s = pd.Series(close)
+        high_s = pd.Series(high)
+        low_s = pd.Series(low)
+        tr = pd.concat(
+            [high_s - low_s, (high_s - close_s.shift()).abs(), (low_s - close_s.shift()).abs()],
+            axis=1,
+        ).max(axis=1)
+        atr = tr.rolling(14).mean().to_numpy(dtype=float)
+        atr_pct = atr / close * 100.0
+
+        # Hurst 依赖 150 根窗口，无法简单滚动：逐行一次性预计算并缓存
+        hurst = np.full(n, 0.5, dtype=float)
+        for i in range(49, n):
+            start = max(0, i + 1 - SCAN_CANDLES)
+            hurst[i] = _hurst(close[start:i + 1])
+
+        adx = _adx_series(high, low, close, period=14)
+        ema20 = _rolling_ema_last(close, 20, SCAN_CANDLES)
+        ema50 = _rolling_ema_last(close, 50, SCAN_CANDLES)
+        ema100 = _rolling_ema_last(close, 100, SCAN_CANDLES)
+
+        # EMA 排列（与 _ema_stack 同定义；ema50_dev 保留 3 位）
+        stack = np.full(n, "mixed", dtype=object)
+        ema50_dev = np.zeros(n, dtype=float)
+        valid_ema = (
+            np.isfinite(ema20) & np.isfinite(ema50) & np.isfinite(ema100)
+            & np.isfinite(close) & (ema50 > 0)
+        )
+        with np.errstate(divide="ignore", invalid="ignore"):
+            dev = np.where(valid_ema, (close / ema50 - 1.0) * 100.0, 0.0)
+        ema50_dev = np.round(dev, 3)
+        bull = valid_ema & (ema20 > ema50) & (ema50 > ema100) & (close > ema20)
+        bear = valid_ema & (ema20 < ema50) & (ema50 < ema100) & (close < ema20)
+        stack[bull] = "bull"
+        stack[bear] = "bear"
+
+        ema20_dev = np.where(ema20 > 0, (close / ema20 - 1.0) * 100.0, 0.0)
+        ema20_atr_dev = np.where(
+            np.isfinite(atr) & (atr > 0), (close - ema20) / atr, 0.0
+        )
+        ret_6b = np.zeros(n, dtype=float)
+        ret_12b = np.zeros(n, dtype=float)
+        if n > 6:
+            with np.errstate(divide="ignore", invalid="ignore"):
+                r6 = np.where(close[:-6] > 0, (close[6:] / close[:-6] - 1.0) * 100.0, 0.0)
+            ret_6b[6:] = r6
+        if n > 12:
+            with np.errstate(divide="ignore", invalid="ignore"):
+                r12 = np.where(close[:-12] > 0, (close[12:] / close[:-12] - 1.0) * 100.0, 0.0)
+            ret_12b[12:] = r12
+        else:
+            ret_12b = ret_6b.copy()
+
+        # rolling 150 z-score（ddof=0，与 _analyze 的 close.std(ddof=0) 一致）
+        mean150 = close_s.rolling(SCAN_CANDLES, min_periods=1).mean().to_numpy(dtype=float)
+        std150 = close_s.rolling(SCAN_CANDLES, min_periods=1).std(ddof=0).to_numpy(dtype=float)
+        z_score = np.zeros(n, dtype=float)
+        valid_std = np.isfinite(std150) & (std150 > 0) & np.isfinite(mean150) & np.isfinite(close)
+        z_score[valid_std] = (close[valid_std] - mean150[valid_std]) / std150[valid_std]
+
+        delta = close_s.diff()
+        gain = delta.clip(lower=0).rolling(14).mean().to_numpy(dtype=float)
+        loss = (-delta.clip(upper=0)).rolling(14).mean().to_numpy(dtype=float)
+        rsi = np.full(n, 50.0, dtype=float)
+        valid_rsi = np.isfinite(loss) & (loss > 0)
+        rsi[valid_rsi] = 100.0 - 100.0 / (1.0 + gain[valid_rsi] / loss[valid_rsi])
+
+        high24 = high_s.rolling(24, min_periods=1).max().to_numpy(dtype=float)
+        low24 = low_s.rolling(24, min_periods=1).min().to_numpy(dtype=float)
+        with np.errstate(divide="ignore", invalid="ignore"):
+            range_pos = np.where(high24 > low24, (close - low24) / (high24 - low24), 0.5)
+        range_pos = np.clip(range_pos, 0.0, 1.0)
+
+        high30 = high_s.rolling(30, min_periods=1).max().to_numpy(dtype=float)
+        low30 = low_s.rolling(30, min_periods=1).min().to_numpy(dtype=float)
+        abs_diff = close_s.diff().abs()
+        path30 = abs_diff.rolling(30, min_periods=1).sum().to_numpy(dtype=float)
+        # tail(31) 的路径长度 = 最近 30 个差分绝对值和
+        eff = np.zeros(n, dtype=float)
+        if n > 30:
+            path = path30[30:]
+            with np.errstate(divide="ignore", invalid="ignore"):
+                eff[30:] = np.where(path > 0, np.abs(close[30:] - close[:-30]) / path, 0.0)
+
+        base_score = (
+            np.minimum(30.0, atr_pct * 3.0)
+            + np.maximum(0.0, 0.5 - hurst) * 80.0
+            + np.maximum(0.0, 25.0 - adx) * 1.5
+        )
+        out[symbol] = {
+            "close": close, "high": high, "low": low,
+            "atr": atr, "atr_pct": atr_pct, "hurst": hurst, "adx": adx,
+            "ema20": ema20, "ema50": ema50, "ema100": ema100,
+            "ema_stack": stack, "ema50_dev": ema50_dev,
+            "ema20_dev": ema20_dev, "ema20_atr_dev": ema20_atr_dev,
+            "ret_6b": ret_6b, "ret_12b": ret_12b,
+            "z_score": z_score, "rsi": rsi,
+            "range_pos": range_pos, "high30": high30, "low30": low30,
+            "eff": eff, "base_score": base_score,
+        }
+    return out
+
+
+def prepare_daily_trend_views(
+    daily_views: dict[str, dict],
+    fast: int = DAILY_EMA_FAST,
+    mid: int = DAILY_EMA_MID,
+    slow: int = DAILY_EMA_SLOW,
+) -> dict[str, dict]:
+    """对每个 symbol 一次性预计算全 1D 序列趋势否决标志。"""
+    out = {}
+    fast = max(2, int(fast))
+    mid = max(fast + 1, int(mid))
+    slow = max(mid + 1, int(slow))
+    need = max(fast, mid, slow)
+    for symbol, view in daily_views.items():
+        if "close" not in view:
+            continue
+        close = np.asarray(view["close"], dtype=float)
+        n = len(close)
+        if n == 0:
+            continue
+        ema_f = _rolling_ema_last(close, fast, DAILY_SCAN_CANDLES)
+        ema_m = _rolling_ema_last(close, mid, DAILY_SCAN_CANDLES)
+        ema_s = _rolling_ema_last(close, slow, DAILY_SCAN_CANDLES)
+        ok = np.arange(1, n + 1) >= need
+        below_slow = close < ema_s
+        above_slow = close > ema_s
+        bear_align = ema_f < ema_m
+        bull_align = ema_f > ema_m
+        veto_long = below_slow | (bear_align & (close < ema_m))
+        veto_short = above_slow | (bull_align & (close > ema_m))
+        # 数据不足 fail-closed
+        veto_long = np.where(ok, veto_long, True)
+        veto_short = np.where(ok, veto_short, True)
+        out[symbol] = {
+            "veto_long": veto_long,
+            "veto_short": veto_short,
+            "below_ema_slow": np.where(ok, below_slow, True),
+            "bear_align": np.where(ok, bear_align, True),
+        }
+    return out
+
+
+def analyze_from_view(view: dict, idx: int, min_atr_pct=None, max_hurst=None, max_adx=None):
+    """用预计算指标视图在 cutoff 索引 idx 处还原 _analyze 结果。"""
+    if idx is None or idx < 49 or idx >= len(view.get("close", [])):
+        return None
+    start = max(0, idx + 1 - SCAN_CANDLES)
+    close = view["close"]
+    price = float(close[idx])
+    atr = float(view["atr"][idx])
+    if price <= 0 or not np.isfinite(atr):
+        return None
+    atr_pct = float(view["atr_pct"][idx])
+    hurst = float(view["hurst"][idx])
+    adx = float(view["adx"][idx])
+    if min_atr_pct is None:
+        min_atr_pct = 3
+    if max_hurst is None:
+        max_hurst = 0.65
+    if max_adx is None:
+        max_adx = 0
+    if min_atr_pct > 0 and atr_pct < min_atr_pct:
+        return None
+    if max_hurst > 0 and hurst > max_hurst:
+        return None
+    if max_adx > 0 and adx > max_adx:
+        return None
+
+    ema20 = float(view["ema20"][idx])
+    ema50 = float(view["ema50"][idx])
+    ema100 = float(view["ema100"][idx])
+    # regime：与 _regime 同条件；EMA 斜率用预计算窗口 EMA
+    L = idx - start + 1
+    lookback = min(10, L - 1)
+    slope = 0.0
+    if lookback > 0 and ema50 > 0:
+        prev = float(view["ema50"][idx - lookback])
+        if prev > 0:
+            slope = (ema50 / prev - 1.0) * 100.0
+    price_vs_slow = (price / ema50 - 1.0) * 100.0 if ema50 > 0 else 0.0
+    price_vs_fast = (price / ema20 - 1.0) * 100.0 if ema20 > 0 else 0.0
+    high30 = float(view["high30"][idx])
+    low30 = float(view["low30"][idx])
+    drawdown = (high30 - price) / high30 * 100.0 if high30 > 0 else 100.0
+    rebound = (price - low30) / low30 * 100.0 if low30 > 0 else 100.0
+    efficiency = float(view["eff"][idx])
+    if efficiency < 0.25 or not ((adx >= 22) or (abs(slope) >= 0.8)):
+        regime = "range"
+    elif ema20 > ema50 and slope >= 0.6 and price_vs_slow > 0 and drawdown <= 6 and price_vs_fast > -2:
+        regime = "up"
+    elif ema20 < ema50 and slope <= -0.6 and price_vs_slow < 0 and rebound <= 6 and price_vs_fast < 2:
+        regime = "down"
+    else:
+        regime = "range"
+
+    high = view["high"]
+    low = view["low"]
+    recent_slice = slice(max(0, idx + 1 - 24), idx + 1)
+    high_range = float(np.nanmax(high[recent_slice]))
+    low_range = float(np.nanmin(low[recent_slice]))
+    range_pos = (price - low_range) / (high_range - low_range) if high_range > low_range else 0.5
+    ext_slice = slice(max(0, idx + 1 - 6), idx + 1)
+    ext_close = close[ext_slice]
+    ext_high = high[ext_slice]
+    ext_low = low[ext_slice]
+    with np.errstate(divide="ignore", invalid="ignore"):
+        bar_range = float(np.nanmax((ext_high - ext_low) / ext_close * 100.0))
+        pct = np.diff(ext_close) / ext_close[:-1] * 100.0 if len(ext_close) > 1 else np.asarray([])
+        bar_return = float(np.nanmax(np.abs(pct))) if len(pct) else 0.0
+        cumulative = abs(float(ext_close[-1]) / float(ext_close[0]) - 1.0) * 100.0 if ext_close[0] else 0.0
+    return {
+        "atr_pct": atr_pct,
+        "hurst": hurst,
+        "adx": adx,
+        "z_score": float(view["z_score"][idx]),
+        "rsi": float(view["rsi"][idx]),
+        "regime": regime,
+        "ema_slope_pct": float(slope),
+        "range_pos": float(np.clip(range_pos, 0, 1)),
+        "bar_range_pct": float(bar_range or 0),
+        "bar_ret_pct": float(bar_return or 0),
+        "cum_ret_pct": float(cumulative or 0),
+        "ret_6b_pct": float(view["ret_6b"][idx]),
+        "ret_12b_pct": float(view["ret_12b"][idx]),
+        "ema20_dev_pct": float(view["ema20_dev"][idx]),
+        "ema20_atr_dev": float(view["ema20_atr_dev"][idx]),
+        "ema_stack": str(view["ema_stack"][idx]),
+        "ema50_dev_pct": float(view["ema50_dev"][idx]),
+        "base_score": float(view["base_score"][idx]),
+    }
+
+
 def prepared_history(
     view: dict,
     as_of,
@@ -993,6 +1282,8 @@ def _build_candidate_pool(
     daily_ema_fast: int = DAILY_EMA_FAST,
     daily_ema_mid: int = DAILY_EMA_MID,
     daily_ema_slow: int = DAILY_EMA_SLOW,
+    indicator_views: dict[str, dict] | None = None,
+    daily_trend_views: dict[str, dict] | None = None,
 ) -> list[dict]:
     """成交量/市值过滤 + 逐币因子分析，返回候选池（与 select_historical_candidates 同口径）。"""
     if prepared is not None:
@@ -1012,47 +1303,71 @@ def _build_candidate_pool(
             if (mcap_ranks.get(symbol) or 10 ** 9) <= mcap_top_n
         ]
 
+    cutoff64 = _cutoff_datetime64(as_of)
     pool = []
     for symbol in ranked_symbols:
-        if prepared is not None and symbol in prepared:
-            history = prepared_history(prepared[symbol], as_of)
-        else:
-            history = _closed_history(frames[symbol], as_of)
-        candidate = _analyze(
-            history,
-            min_atr_pct=min_atr_pct,
-            max_hurst=max_hurst,
-            max_adx=max_adx,
-        )
+        candidate = None
+        if indicator_views is not None and symbol in indicator_views and prepared is not None and symbol in prepared:
+            idx = _ts_last_index(prepared[symbol], cutoff64, SCAN_TIMEFRAME_SECONDS)
+            if idx is not None:
+                candidate = analyze_from_view(
+                    indicator_views[symbol], idx,
+                    min_atr_pct=min_atr_pct,
+                    max_hurst=max_hurst,
+                    max_adx=max_adx,
+                )
+        if candidate is None and indicator_views is None:
+            if prepared is not None and symbol in prepared:
+                history = prepared_history(prepared[symbol], as_of)
+            else:
+                history = _closed_history(frames[symbol], as_of)
+            candidate = _analyze(
+                history,
+                min_atr_pct=min_atr_pct,
+                max_hurst=max_hurst,
+                max_adx=max_adx,
+            )
         if candidate is None:
             continue
         if daily_trend_enable:
-            daily_hist = None
-            if daily_frames and symbol in daily_frames:
-                try:
-                    if daily_prepared is not None and symbol in daily_prepared:
-                        daily_hist = prepared_history(
-                            daily_prepared[symbol], as_of,
-                            DAILY_TIMEFRAME_SECONDS, DAILY_SCAN_CANDLES,
-                        )
-                    else:
-                        daily_hist = _closed_history(
-                            daily_frames[symbol], as_of,
-                            DAILY_TIMEFRAME_SECONDS, DAILY_SCAN_CANDLES,
-                        )
-                except Exception:
-                    daily_hist = None
-            if daily_hist is None or "close" not in daily_hist:
-                candidate["daily_trend"] = daily_trend_flags(
-                    [], daily_ema_fast, daily_ema_mid, daily_ema_slow
-                )
-            else:
-                candidate["daily_trend"] = daily_trend_flags(
-                    daily_hist["close"].to_numpy(),
-                    daily_ema_fast,
-                    daily_ema_mid,
-                    daily_ema_slow,
-                )
+            flags = None
+            if daily_trend_views is not None and symbol in daily_trend_views and daily_prepared is not None and symbol in daily_prepared:
+                didx = _ts_last_index(daily_prepared[symbol], cutoff64, DAILY_TIMEFRAME_SECONDS)
+                if didx is not None:
+                    dv = daily_trend_views[symbol]
+                    try:
+                        flags = {
+                            "veto_long": bool(dv["veto_long"][didx]),
+                            "veto_short": bool(dv["veto_short"][didx]),
+                            "below_ema_slow": bool(dv["below_ema_slow"][didx]),
+                            "bear_align": bool(dv["bear_align"][didx]),
+                        }
+                    except (KeyError, IndexError, TypeError):
+                        flags = None
+            if flags is None:
+                daily_hist = None
+                if daily_frames and symbol in daily_frames:
+                    try:
+                        if daily_prepared is not None and symbol in daily_prepared:
+                            daily_hist = prepared_history(
+                                daily_prepared[symbol], as_of,
+                                DAILY_TIMEFRAME_SECONDS, DAILY_SCAN_CANDLES,
+                            )
+                        else:
+                            daily_hist = _closed_history(
+                                daily_frames[symbol], as_of,
+                                DAILY_TIMEFRAME_SECONDS, DAILY_SCAN_CANDLES,
+                            )
+                    except Exception:
+                        daily_hist = None
+                if daily_hist is None or "close" not in daily_hist:
+                    flags = daily_trend_flags([], daily_ema_fast, daily_ema_mid, daily_ema_slow)
+                else:
+                    flags = daily_trend_flags(
+                        daily_hist["close"].to_numpy(),
+                        daily_ema_fast, daily_ema_mid, daily_ema_slow,
+                    )
+            candidate["daily_trend"] = flags
         candidate["symbol"] = symbol
         candidate["funding_rate"] = (funding_rates or {}).get(symbol)
         pool.append(candidate)
@@ -1079,6 +1394,8 @@ def select_historical_candidates(
     daily_ema_fast: int = DAILY_EMA_FAST,
     daily_ema_mid: int = DAILY_EMA_MID,
     daily_ema_slow: int = DAILY_EMA_SLOW,
+    indicator_views: dict[str, dict] | None = None,
+    daily_trend_views: dict[str, dict] | None = None,
 ) -> list[str]:
     """Apply historical volume TopN then scanner factor scoring using closed 4h bars.
 
@@ -1102,6 +1419,8 @@ def select_historical_candidates(
         daily_ema_fast=daily_ema_fast,
         daily_ema_mid=daily_ema_mid,
         daily_ema_slow=daily_ema_slow,
+        indicator_views=indicator_views,
+        daily_trend_views=daily_trend_views,
     )
 
     if hedge:
@@ -1135,6 +1454,8 @@ def historical_direction_scores(
     daily_ema_fast: int = DAILY_EMA_FAST,
     daily_ema_mid: int = DAILY_EMA_MID,
     daily_ema_slow: int = DAILY_EMA_SLOW,
+    indicator_views: dict[str, dict] | None = None,
+    daily_trend_views: dict[str, dict] | None = None,
 ) -> dict[str, float]:
     """「累积最优」模式用：返回 {symbol: score} 分数表（默认不设分数下限，
     按分数降序；keep>0 时截断前 keep 名）。与实盘 GridScanner.scan 的
@@ -1151,6 +1472,8 @@ def historical_direction_scores(
         daily_ema_fast=daily_ema_fast,
         daily_ema_mid=daily_ema_mid,
         daily_ema_slow=daily_ema_slow,
+        indicator_views=indicator_views,
+        daily_trend_views=daily_trend_views,
     )
     ranked = _factor_ranked(pool, direction.upper())
     scores = {
@@ -1181,6 +1504,8 @@ def historical_hedge_scores(
     daily_ema_fast: int = DAILY_EMA_FAST,
     daily_ema_mid: int = DAILY_EMA_MID,
     daily_ema_slow: int = DAILY_EMA_SLOW,
+    indicator_views: dict[str, dict] | None = None,
+    daily_trend_views: dict[str, dict] | None = None,
 ) -> dict[str, float]:
     """对冲模式用：返回 {symbol: score} 全池方向中性评分表。
 
@@ -1199,6 +1524,8 @@ def historical_hedge_scores(
         daily_ema_fast=daily_ema_fast,
         daily_ema_mid=daily_ema_mid,
         daily_ema_slow=daily_ema_slow,
+        indicator_views=indicator_views,
+        daily_trend_views=daily_trend_views,
     )
     ranked = []
     for candidate in pool:

@@ -71,6 +71,10 @@ from datetime import datetime
 from event_logger import record_event
 from HistoricalScanner import (
     OPTIMAL_MIN_SCORE,
+    DAILY_EMA_FAST,
+    DAILY_EMA_MID,
+    DAILY_EMA_SLOW,
+    DAILY_TIMEFRAME_SECONDS,
     append_snapshot,
     apply_swap_cost_gate,
     evolve_whitelist,
@@ -78,6 +82,8 @@ from HistoricalScanner import (
     historical_hedge_scores,
     historical_funding_rates_prepared,
     load_snapshot_cache,
+    prepare_daily_trend_views,
+    prepare_indicator_views,
     prepare_scan_views,
 )
 import logging
@@ -306,6 +312,8 @@ class DcaTpBotBase(IStrategy):
         self._historical_prepared_views = None
         self._historical_daily_prepared_views = None
         self._historical_funding_prepared = None
+        self._historical_indicator_views = None
+        self._historical_daily_trend_views = None
         self._historical_universe_whitelist = None
         self._historical_universe_ranked = None
         self._historical_universe_scores = None
@@ -1154,8 +1162,28 @@ class DcaTpBotBase(IStrategy):
             self._historical_prepared_views = prepared_views
         daily_prepared = self._historical_daily_prepared_views
         if daily_prepared is None:
-            daily_prepared = prepare_scan_views(daily_frames) if daily_frames else {}
+            daily_prepared = (
+                prepare_scan_views(
+                    daily_frames,
+                    timeframe_seconds=DAILY_TIMEFRAME_SECONDS,
+                    need_volume=False,
+                )
+                if daily_frames else {}
+            )
             self._historical_daily_prepared_views = daily_prepared
+        indicator_views = self._historical_indicator_views
+        if indicator_views is None:
+            indicator_views = prepare_indicator_views(prepared_views)
+            self._historical_indicator_views = indicator_views
+        daily_trend_views = self._historical_daily_trend_views
+        if daily_trend_views is None:
+            daily_trend_views = (
+                prepare_daily_trend_views(
+                    daily_prepared, daily_ema_fast, daily_ema_mid, daily_ema_slow
+                )
+                if daily_trend_enable and daily_prepared else {}
+            )
+            self._historical_daily_trend_views = daily_trend_views
         funding_prepared = self._historical_funding_prepared
         if funding_prepared is None:
             funding_prepared = prepare_scan_views(
@@ -1190,6 +1218,8 @@ class DcaTpBotBase(IStrategy):
                     daily_ema_fast=daily_ema_fast,
                     daily_ema_mid=daily_ema_mid,
                     daily_ema_slow=daily_ema_slow,
+                    indicator_views=indicator_views,
+                    daily_trend_views=daily_trend_views,
                 )
             else:
                 scores = historical_direction_scores(
@@ -1211,6 +1241,8 @@ class DcaTpBotBase(IStrategy):
                     daily_ema_fast=daily_ema_fast,
                     daily_ema_mid=daily_ema_mid,
                     daily_ema_slow=daily_ema_slow,
+                    indicator_views=indicator_views,
+                    daily_trend_views=daily_trend_views,
                 )
             self._historical_universe_scores = scores
             closed_pairs = set(self._historical_universe_pending_closed or set())

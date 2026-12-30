@@ -481,6 +481,8 @@ _SCANNER_PARENT_FV1H = None
 _SCANNER_PARENT_FV8H = None
 _SCANNER_PARENT_DAILY_FRAMES = None
 _SCANNER_PARENT_DAILY_VIEWS = None
+_SCANNER_PARENT_INDICATOR_VIEWS = None
+_SCANNER_PARENT_DAILY_TREND_VIEWS = None
 _SCANNER_WORKER_FRAMES = None
 _SCANNER_WORKER_FUNDING_1H = None
 _SCANNER_WORKER_FUNDING_8H = None
@@ -493,6 +495,8 @@ _SCANNER_WORKER_FV1H = None
 _SCANNER_WORKER_FV8H = None
 _SCANNER_WORKER_DAILY_FRAMES = None
 _SCANNER_WORKER_DAILY_VIEWS = None
+_SCANNER_WORKER_INDICATOR_VIEWS = None
+_SCANNER_WORKER_DAILY_TREND_VIEWS = None
 
 
 def _scanner_worker_init(
@@ -508,6 +512,7 @@ def _scanner_worker_init(
     global _SCANNER_WORKER_HFR_PREPARED
     global _SCANNER_WORKER_VIEWS, _SCANNER_WORKER_FV1H, _SCANNER_WORKER_FV8H
     global _SCANNER_WORKER_DAILY_FRAMES, _SCANNER_WORKER_DAILY_VIEWS
+    global _SCANNER_WORKER_INDICATOR_VIEWS, _SCANNER_WORKER_DAILY_TREND_VIEWS
     if str(FREQTRADE_DIR) not in sys.path:
         sys.path.insert(0, str(FREQTRADE_DIR))
     # 确保 user_data.strategies 为最新同步版本（根目录 strategies/ 为事实来源）
@@ -519,6 +524,8 @@ def _scanner_worker_init(
     from user_data.strategies.HistoricalScanner import (
         historical_direction_scores,
         historical_funding_rates_prepared,
+        prepare_daily_trend_views,
+        prepare_indicator_views,
         prepare_scan_views,
         select_historical_candidates,
     )
@@ -534,6 +541,7 @@ def _scanner_worker_init(
         )
     )
     _SCANNER_WORKER_VIEWS = prepare_scan_views(_SCANNER_WORKER_FRAMES)
+    _SCANNER_WORKER_INDICATOR_VIEWS = prepare_indicator_views(_SCANNER_WORKER_VIEWS)
     if params.get("daily_trend_enable"):
         _SCANNER_WORKER_DAILY_FRAMES = _load_scanner_daily_data(
             pairs, Path(data_dir), candle_type
@@ -543,9 +551,16 @@ def _scanner_worker_init(
             timeframe_seconds=_tf_to_seconds("1d"),
             need_volume=False,
         )
+        _SCANNER_WORKER_DAILY_TREND_VIEWS = prepare_daily_trend_views(
+            _SCANNER_WORKER_DAILY_VIEWS,
+            params.get("daily_ema_fast", 20),
+            params.get("daily_ema_mid", 50),
+            params.get("daily_ema_slow", 200),
+        )
     else:
         _SCANNER_WORKER_DAILY_FRAMES = {}
         _SCANNER_WORKER_DAILY_VIEWS = {}
+        _SCANNER_WORKER_DAILY_TREND_VIEWS = {}
     _SCANNER_WORKER_FV1H = (
         prepare_scan_views(
             _SCANNER_WORKER_FUNDING_1H,
@@ -578,6 +593,8 @@ def _scanner_worker_init_fork(
     include_funding: bool,
     daily_frames: dict | None = None,
     daily_views: dict | None = None,
+    indicator_views: dict | None = None,
+    daily_trend_views: dict | None = None,
 ) -> None:
     """fork 上下文初始化：直接继承父进程已加载的 frames/views（零重读）。
 
@@ -590,6 +607,7 @@ def _scanner_worker_init_fork(
     global _SCANNER_WORKER_HFR_PREPARED
     global _SCANNER_WORKER_VIEWS, _SCANNER_WORKER_FV1H, _SCANNER_WORKER_FV8H
     global _SCANNER_WORKER_DAILY_FRAMES, _SCANNER_WORKER_DAILY_VIEWS
+    global _SCANNER_WORKER_INDICATOR_VIEWS, _SCANNER_WORKER_DAILY_TREND_VIEWS
     if str(FREQTRADE_DIR) not in sys.path:
         sys.path.insert(0, str(FREQTRADE_DIR))
     from user_data.strategies.HistoricalScanner import (
@@ -610,6 +628,8 @@ def _scanner_worker_init_fork(
     _SCANNER_WORKER_FV8H = funding_views_8h
     _SCANNER_WORKER_DAILY_FRAMES = daily_frames or {}
     _SCANNER_WORKER_DAILY_VIEWS = daily_views or {}
+    _SCANNER_WORKER_INDICATOR_VIEWS = indicator_views or {}
+    _SCANNER_WORKER_DAILY_TREND_VIEWS = daily_trend_views or {}
     _SCANNER_WORKER_PARAMS = params
 
 
@@ -631,6 +651,8 @@ def _prefetched_scanner_globals() -> dict | None:
         "fv8h": globals().get("_SCANNER_PARENT_FV8H", {}),
         "daily_frames": globals().get("_SCANNER_PARENT_DAILY_FRAMES", {}),
         "daily_views": globals().get("_SCANNER_PARENT_DAILY_VIEWS", {}),
+        "indicator_views": globals().get("_SCANNER_PARENT_INDICATOR_VIEWS", {}),
+        "daily_trend_views": globals().get("_SCANNER_PARENT_DAILY_TREND_VIEWS", {}),
     }
 
 
@@ -644,6 +666,7 @@ def _scanner_worker_init_inherited(params: dict, include_funding: bool) -> None:
         packed["views"], packed["fv1h"], packed["fv8h"],
         params, include_funding,
         packed.get("daily_frames", {}), packed.get("daily_views", {}),
+        packed.get("indicator_views", {}), packed.get("daily_trend_views", {}),
     )
 
 
@@ -680,7 +703,7 @@ def _scanner_worker_select(task: tuple[str, str]) -> tuple[str, object]:
             mcap_top_n=params["mcap_top_n"],
             mcap_supplies=params["mcap_supplies"],
             prepared=_SCANNER_WORKER_VIEWS,
-            keep=params.get("score_keep"),
+            keep=None if not hedge else params.get("score_keep"),
             min_atr_pct=params.get("min_atr_pct"),
             max_hurst=params.get("max_hurst"),
             max_adx=params.get("max_adx"),
@@ -690,6 +713,8 @@ def _scanner_worker_select(task: tuple[str, str]) -> tuple[str, object]:
             daily_ema_fast=params.get("daily_ema_fast", 20),
             daily_ema_mid=params.get("daily_ema_mid", 50),
             daily_ema_slow=params.get("daily_ema_slow", 200),
+            indicator_views=_SCANNER_WORKER_INDICATOR_VIEWS,
+            daily_trend_views=_SCANNER_WORKER_DAILY_TREND_VIEWS,
         )
     selected = _SCANNER_WORKER_SELECT(
         _SCANNER_WORKER_FRAMES,
@@ -711,6 +736,8 @@ def _scanner_worker_select(task: tuple[str, str]) -> tuple[str, object]:
         daily_ema_fast=params.get("daily_ema_fast", 20),
         daily_ema_mid=params.get("daily_ema_mid", 50),
         daily_ema_slow=params.get("daily_ema_slow", 200),
+        indicator_views=_SCANNER_WORKER_INDICATOR_VIEWS,
+        daily_trend_views=_SCANNER_WORKER_DAILY_TREND_VIEWS,
     )
     return cutoff, selected
 
@@ -752,12 +779,16 @@ def _precompute_historical_scanner(
             historical_direction_scores,
             historical_funding_rates,
             historical_funding_rates_prepared,
+            prepare_daily_trend_views,
+            prepare_indicator_views,
             prepare_scan_views,
             select_historical_candidates,
         )
     else:
         from user_data.strategies.HistoricalScanner import (
             historical_direction_scores,
+            prepare_daily_trend_views,
+            prepare_indicator_views,
             prepare_scan_views,
             select_historical_candidates,
         )
@@ -779,6 +810,7 @@ def _precompute_historical_scanner(
         )
     # 向量化预计算视图：每币一次性构建，逐 cutoff 走 searchsorted（结果与 pandas 路径一致）
     scan_views = prepare_scan_views(frames)
+    indicator_views = prepare_indicator_views(scan_views)
     funding_views_1h = (
         prepare_scan_views(
             funding_frames_1h,
@@ -862,6 +894,12 @@ def _precompute_historical_scanner(
         )
         if daily_frames else {}
     )
+    daily_trend_views = (
+        prepare_daily_trend_views(
+            daily_views, daily_ema_fast, daily_ema_mid, daily_ema_slow
+        )
+        if daily_trend_enable and daily_views else {}
+    )
     # 每轮新增/替换数量：0=自动（普通 min(3,cap)、最优 1、对冲 1）
     try:
         per_round_batch = int(scanner.get("scanner_per_round_batch", 0) or 0)
@@ -910,8 +948,18 @@ def _precompute_historical_scanner(
         "volume_top_n": settings.get("volume_top_n", 200),
         "mcap_top_n": mcap_top_n,
     }
-    selection_store_path = _selection_store_path(selection_identity)
-    stored_cutoffs = _load_selection_store(selection_store_path, selection_identity)
+    # 评分表身份与策略演化参数分离：非对冲缓存完整分数表，只改持仓/准入分/每轮数量时不重算选币
+    score_identity = {
+        k: v for k, v in selection_identity.items()
+        if k not in (
+            "version", "target_count", "whitelist_cap",
+            "optimal_min_score", "score_keep", "accumulate",
+        )
+    }
+    score_identity["version"] = 8
+    store_identity = selection_identity if hedge else score_identity
+    selection_store_path = _selection_store_path(store_identity)
+    stored_cutoffs = _load_selection_store(selection_store_path, store_identity)
 
     start_text, end_text = _parse_timerange(prepared_timerange or timerange)
     start = datetime.strptime(start_text, "%Y%m%d").replace(tzinfo=timezone.utc)
@@ -963,7 +1011,7 @@ def _precompute_historical_scanner(
                 mcap_top_n=mcap_top_n,
                 mcap_supplies=mcap_supplies,
                 prepared=scan_views,
-                keep=score_keep,
+                keep=None,
                 min_atr_pct=min_atr_pct,
                 max_hurst=max_hurst,
                 max_adx=max_adx,
@@ -973,6 +1021,8 @@ def _precompute_historical_scanner(
                 daily_ema_fast=daily_ema_fast,
                 daily_ema_mid=daily_ema_mid,
                 daily_ema_slow=daily_ema_slow,
+                indicator_views=indicator_views,
+                daily_trend_views=daily_trend_views,
             )
         return select_historical_candidates(
             frames,
@@ -994,6 +1044,8 @@ def _precompute_historical_scanner(
             daily_ema_fast=daily_ema_fast,
             daily_ema_mid=daily_ema_mid,
             daily_ema_slow=daily_ema_slow,
+            indicator_views=indicator_views,
+            daily_trend_views=daily_trend_views,
         )
 
     if pending:
@@ -1027,7 +1079,7 @@ def _precompute_historical_scanner(
             # 重跑只补 pending（口径与最终一次性落盘完全一致）。
             def _maybe_flush(force: bool = False):
                 if force or _flush_counter[0] >= _FLUSH_EVERY:
-                    _save_selection_store(selection_store_path, selection_identity, stored_cutoffs)
+                    _save_selection_store(selection_store_path, store_identity, stored_cutoffs)
                     _flush_counter[0] = 0
 
             _FLUSH_EVERY = 50
@@ -1055,6 +1107,7 @@ def _precompute_historical_scanner(
                     global _SCANNER_PARENT_FUNDING_8H, _SCANNER_PARENT_VIEWS
                     global _SCANNER_PARENT_FV1H, _SCANNER_PARENT_FV8H
                     global _SCANNER_PARENT_DAILY_FRAMES, _SCANNER_PARENT_DAILY_VIEWS
+                    global _SCANNER_PARENT_INDICATOR_VIEWS, _SCANNER_PARENT_DAILY_TREND_VIEWS
                     _SCANNER_PARENT_FRAMES = frames
                     _SCANNER_PARENT_FUNDING_1H = funding_frames_1h
                     _SCANNER_PARENT_FUNDING_8H = funding_frames_8h
@@ -1063,6 +1116,8 @@ def _precompute_historical_scanner(
                     _SCANNER_PARENT_FV8H = funding_views_8h
                     _SCANNER_PARENT_DAILY_FRAMES = daily_frames
                     _SCANNER_PARENT_DAILY_VIEWS = daily_views
+                    _SCANNER_PARENT_INDICATOR_VIEWS = indicator_views
+                    _SCANNER_PARENT_DAILY_TREND_VIEWS = daily_trend_views
                     context = multiprocessing.get_context("fork")
                     with context.Pool(
                         processes=workers,
@@ -1114,6 +1169,9 @@ def _precompute_historical_scanner(
     for as_of, cutoff in steps:
         selected = stored_cutoffs.get(cutoff, [] if hedge else {})
         if not hedge:
+            # 缓存保存完整排序分数表；manifest 仍按原 score_keep 截断，保持策略输入口径不变
+            if isinstance(selected, dict) and score_keep and len(selected) > score_keep:
+                selected = dict(list(selected.items())[:score_keep])
             snapshots.append(
                 json.dumps(
                     {"timestamp": as_of.isoformat(), "scores": selected},
@@ -1135,7 +1193,7 @@ def _precompute_historical_scanner(
             "所选回测区间内多因子筛选没有选出可交易对，无法准备交易周期数据。",
         )
 
-    _save_selection_store(selection_store_path, selection_identity, stored_cutoffs)
+    _save_selection_store(selection_store_path, store_identity, stored_cutoffs)
 
     snapshots_path.parent.mkdir(parents=True, exist_ok=True)
     temporary_snapshots = snapshots_path.with_suffix(".jsonl.tmp")
