@@ -47,6 +47,7 @@ from app.services.backtest_config import (
     _require_historic_market_cap_support,
     _resolve_backtest_side,
     _scanner_config,
+    _scanner_daily_trend_enabled,
     _scanner_filter_settings,
 )
 from app.services.backtest_data import (
@@ -222,6 +223,13 @@ def _download_artifact_path(
     return data_dir / f"{_pair_to_filename(pair)}-{timeframe}-{suffix}.feather"
 
 
+def _merge_pending_backup(pair: str, timeframe: str, data_dir: Path) -> None:
+    """仅当 .bak 存在时才执行合并，避免每次回测对已干净文件重复调用。"""
+    fname = f"{_pair_to_filename(pair)}-{timeframe}-{data_dir.name}.feather"
+    if (data_dir / f"{fname}.bak").exists():
+        _merge_feather_files(pair, timeframe, data_dir)
+
+
 def _task_file_signature(task: dict, data_dir: Path) -> tuple | None:
     path = _download_artifact_path(
         task["pair"], task["timeframe"], data_dir, task.get("candle_type")
@@ -315,12 +323,13 @@ def _count_completed_tasks(tasks: list[dict], data_dir: Path) -> int:
 def _build_download_command(
     config_path: Path,
     pairs: list[str],
-    timeframe: str,
+    timeframe: str | list[str],
     timerange: str,
     trading_mode: str,
     prepend: bool = False,
     candle_types: list[str] | None = None,
 ) -> list[str]:
+    timeframes = [timeframe] if isinstance(timeframe, str) else list(timeframe)
     cmd = [
         FREQTRADE_EXE,
         "download-data",
@@ -329,7 +338,7 @@ def _build_download_command(
         "--pairs",
         *pairs,
         "-t",
-        timeframe,
+        *timeframes,
         "--trading-mode",
         trading_mode,
         "--timerange",
@@ -417,6 +426,7 @@ def _run_scanner_download(
         if local is not None and req_start < local[0] - tolerance:
             bucket["prepend"].add(task["pair"])
 
+    requests = []
     for (tf, candle_type), bucket in groups.items():
         pending_pairs = bucket["pending"]
         prepend_pairs = bucket["prepend"]
@@ -439,21 +449,14 @@ def _run_scanner_download(
                 prepend_timerange = f"{gap_start}-{gap_end}"
             else:
                 prepend_timerange = timerange
-            result = run_command(
-                _build_download_command(
-                    config_path,
-                    sorted(prepend_pairs),
-                    tf,
-                    prepend_timerange,
-                    trading_mode,
-                    prepend=True,
-                    candle_types=group_candle_types,
-                ),
-                str(FREQTRADE_DIR),
-                f"{stage}：补齐 {tf}{'/' + candle_type if candle_type else ''} 历史前段",
-            )
-            if not result.get("success"):
-                return False, result.get("error") or result.get("stdout", "")[-3000:]
+            requests.append({
+                "pairs": sorted(prepend_pairs),
+                "timeframes": [tf],
+                "timerange": prepend_timerange,
+                "prepend": True,
+                "candle_types": list(group_candle_types or []),
+                "label": f"{stage}：补齐 {tf}{'/' + candle_type if candle_type else ''} 历史前段",
+            })
             # prepend 成功后本地起点前移到 req_start，保持区间跟踪一致（尾段仍按现有终点判定）
             for pair in prepend_pairs:
                 previous = local_map.get(pair)
@@ -475,26 +478,78 @@ def _run_scanner_download(
                     window_pairs.append(pair)
             if not window_pairs:
                 continue
-            result = run_command(
-                _build_download_command(
-                    config_path,
-                    sorted(window_pairs),
-                    tf,
-                    window,
-                    trading_mode,
-                    candle_types=group_candle_types,
+            requests.append({
+                "pairs": sorted(window_pairs),
+                "timeframes": [tf],
+                "timerange": window,
+                "prepend": False,
+                "candle_types": list(group_candle_types or []),
+                "label": (
+                    f"{stage}：下载 {tf}{'/' + candle_type if candle_type else ''} "
+                    f"{window}（断点续传分片）"
                 ),
-                str(FREQTRADE_DIR),
-                f"{stage}：下载 {tf}{'/' + candle_type if candle_type else ''} "
-                f"{window}（断点续传分片）",
-            )
-            if not result.get("success"):
-                return False, result.get("error") or result.get("stdout", "")[-3000:]
+            })
             for pair in window_pairs:
                 previous = local_map.get(pair)
                 local_start = previous[0] if previous else window_start
                 local_end = max(previous[1] if previous else window_start, window_end)
                 local_map[pair] = (local_start, local_end)
+
+    # 合并相同 (pairs, timerange, prepend, 是否自定义 candle_type) 的请求：
+    # 同一命令可同时传多个 -t 与多个 --candle-types，减少 freqtrade 子进程启动次数。
+    merged: dict[tuple, dict] = {}
+    order = []
+    for req in requests:
+        key = (
+            tuple(req["pairs"]),
+            req["timerange"],
+            bool(req["prepend"]),
+            bool(req["candle_types"]),
+        )
+        if key not in merged:
+            merged[key] = {
+                "pairs": req["pairs"],
+                "timeframes": list(req["timeframes"]),
+                "timerange": req["timerange"],
+                "prepend": req["prepend"],
+                "candle_types": list(req["candle_types"]),
+                "labels": [req["label"]],
+            }
+            order.append(key)
+        else:
+            entry = merged[key]
+            for tf_item in req["timeframes"]:
+                if tf_item not in entry["timeframes"]:
+                    entry["timeframes"].append(tf_item)
+            for ct_item in req["candle_types"]:
+                if ct_item not in entry["candle_types"]:
+                    entry["candle_types"].append(ct_item)
+            entry["labels"].append(req["label"])
+
+    for key in order:
+        req = merged[key]
+        label_tf = "/".join(req["timeframes"])
+        label_ct = "/".join(req["candle_types"])
+        stage_label = (
+            f"{stage}：合并下载 {label_tf}"
+            f"{'/' + label_ct if label_ct else ''} {req['timerange']}"
+            + ("（历史前段）" if req["prepend"] else "（断点续传分片）")
+        )
+        result = run_command(
+            _build_download_command(
+                config_path,
+                req["pairs"],
+                req["timeframes"],
+                req["timerange"],
+                trading_mode,
+                prepend=req["prepend"],
+                candle_types=req["candle_types"] or None,
+            ),
+            str(FREQTRADE_DIR),
+            stage_label,
+        )
+        if not result.get("success"):
+            return False, result.get("error") or result.get("stdout", "")[-3000:]
     return True, ""
 
 
@@ -712,17 +767,16 @@ async def download_data_start(bot_id: int, req: DownloadDataRequest):
     )
     for pair in pairs:
         for timeframe in set(tf_list) | ({"4h"} if scanner_mode else set()):
-            _merge_feather_files(pair, timeframe, data_dir)
+            _merge_pending_backup(pair, timeframe, data_dir)
 
     if scanner_mode:
         # manifest 身份在阶段 1 预计算时对候选池的 4h 与 1d 文件内容签名
-        # （backtest_scanner._scanner_manifest_context）。1d 必须和 4h 一样在
-        # 预计算前下载齐全：若拖到阶段 2 才下载入选对的 1d，签名会在下载
-        # 完成后立即失效，首次回测误报「筛选数据尚未准备好」，二次下载因
-        # 文件已覆盖不再重写才偶然恢复。
+        # （backtest_scanner._scanner_manifest_context）。仅当日线趋势过滤开启时才
+        # 需要 1d 候选数据；关闭时只准备 4h，避免额外下载与签名失效。
+        screen_tfs = ["4h", "1d"] if _scanner_daily_trend_enabled(bot, side) else ["4h"]
         screen_tasks = _make_download_tasks(
             pairs,
-            ["4h", "1d"],
+            screen_tfs,
             data_dir,
             download_timerange,
         )
@@ -1063,24 +1117,19 @@ async def download_data_start(bot_id: int, req: DownloadDataRequest):
     )
 
     def _download_pipeline(run_command):
-        tf_groups: dict[str, list[dict]] = {}
-        for task in download_tasks:
-            tf_groups.setdefault(task["timeframe"], []).append(task)
-        specs = []
-        for timeframe, tasks in tf_groups.items():
-            specs.extend(
-                _build_download_specs(
-                    tasks,
-                    config_path=config_path,
-                    data_dir=data_dir,
-                    timerange=download_timerange,
-                    trading_mode=trading_mode,
-                    stage=f"下载数据（{timeframe}）",
-                    candle_types=(
-                        ["futures"] if trading_mode == "futures" else None
-                    ),
-                )
-            )
+        # 合并所有 timeframe 任务到同一 specs：_run_scanner_download 内部会按
+        # (pairs, timerange, prepend) 合并 -t 与 --candle-types，减少子进程启动。
+        specs = _build_download_specs(
+            download_tasks,
+            config_path=config_path,
+            data_dir=data_dir,
+            timerange=download_timerange,
+            trading_mode=trading_mode,
+            stage="下载数据",
+            candle_types=(
+                ["futures"] if trading_mode == "futures" else None
+            ),
+        )
         ok, error = _run_downloads_parallel(specs, run_command)
         if not ok:
             return {"success": False, "error": error}
@@ -1088,7 +1137,7 @@ async def download_data_start(bot_id: int, req: DownloadDataRequest):
         _check_cache.clear()
         for pair in pairs:
             for timeframe in tf_list:
-                _merge_feather_files(pair, timeframe, data_dir)
+                _merge_pending_backup(pair, timeframe, data_dir)
         completed = _count_completed_tasks(download_tasks, data_dir)
         return {
             "success": True,

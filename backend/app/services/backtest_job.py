@@ -219,6 +219,53 @@ def _release_backtest_slot() -> None:
         pass
 
 
+# 下载与回测共享数据 IO 槽位：避免同时读写同一批 feather/抢占磁盘与网络。
+# 默认容量 1（下载/回测串行错峰）；可用 DCATP_DATA_IO_SLOTS 调高。
+_data_io_semaphore: threading.BoundedSemaphore | None = None
+_data_io_sem_lock = threading.Lock()
+
+
+def _data_io_limit() -> int:
+    try:
+        return max(1, int(os.getenv("DCATP_DATA_IO_SLOTS", "1") or 1))
+    except (TypeError, ValueError):
+        return 1
+
+
+def get_data_io_semaphore() -> threading.BoundedSemaphore:
+    global _data_io_semaphore
+    with _data_io_sem_lock:
+        if _data_io_semaphore is None:
+            _data_io_semaphore = threading.BoundedSemaphore(_data_io_limit())
+        return _data_io_semaphore
+
+
+def _acquire_data_io_slot(job: "BacktestJob") -> bool:
+    sem = get_data_io_semaphore()
+    job.status = "queued"
+    job.stage = "排队等待数据 IO 槽位（下载/回测错峰）"
+    while True:
+        if job.status == "cancelled":
+            return False
+        if sem.acquire(timeout=2.0):
+            return True
+        if job.status == "cancelled":
+            return False
+
+
+def _release_data_io_slot() -> None:
+    try:
+        get_data_io_semaphore().release()
+    except ValueError:
+        pass
+
+
+def reset_data_io_semaphore_for_test() -> None:
+    global _data_io_semaphore
+    with _data_io_sem_lock:
+        _data_io_semaphore = None
+
+
 # 任务结束回调（如下游数据保留清理），由 backtest.py 注册
 JOB_FINISHED_HOOKS: list = []
 
@@ -322,9 +369,14 @@ def run_job_async(job: BacktestJob, cmd: list, cwd: str, parse_result_fn):
 
     def _worker():
         _bt_slot = False
+        _io_slot = False
         if job.kind == "backtest":
             _bt_slot = _acquire_backtest_slot(job)
             if not _bt_slot:
+                return
+            _io_slot = _acquire_data_io_slot(job)
+            if not _io_slot:
+                _release_backtest_slot()
                 return
         job.status = "running"
         job.stage = "启动 freqtrade"
@@ -505,6 +557,8 @@ def run_job_async(job: BacktestJob, cmd: list, cwd: str, parse_result_fn):
             job.finished_at = time.time()
             job.elapsed = job.finished_at - job.started_at
         finally:
+            if _io_slot:
+                _release_data_io_slot()
             if _bt_slot:
                 _release_backtest_slot()
             for path in job.cleanup_paths:
@@ -527,6 +581,7 @@ def run_pipeline_async(job: BacktestJob, pipeline_fn):
         # 阶段5：pipeline 的 backtest 子命令（纯回测命令）同样受并发槽限制；
         # 含下载命令的 pipeline 由阶段2下载信号量治理，二者互不叠加等待。
         _bt_slot = False
+        _io_slot = False
         if job.kind == "backtest":
             _bt_slot = _acquire_backtest_slot(job)
             if not _bt_slot:
@@ -542,7 +597,17 @@ def run_pipeline_async(job: BacktestJob, pipeline_fn):
                 job.error = "等待下载槽位超时，已放弃以保护实盘权重池。"
                 job.finished_at = time.time()
                 _notify_job_finished(job)
+                if _bt_slot:
+                    _release_backtest_slot()
                 return
+        # 下载/回测共享数据 IO 槽位，避免同时抢磁盘/网络
+        _io_slot = _acquire_data_io_slot(job)
+        if not _io_slot:
+            if _dl_slot:
+                release_global_download()
+            if _bt_slot:
+                _release_backtest_slot()
+            return
         job.status = "running"
         job.stage = "准备下载任务"
         job.percent = 0
@@ -704,6 +769,8 @@ def run_pipeline_async(job: BacktestJob, pipeline_fn):
             job.error = str(exc)
             job.append_log(f"\n[error] {exc}\n")
         finally:
+            if _io_slot:
+                _release_data_io_slot()
             if _dl_slot:
                 release_global_download()
             if _bt_slot:

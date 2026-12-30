@@ -61,6 +61,8 @@ __all__ = [
     "_grid_ema_filter_enabled",
     "_grid_daily_filter_enabled",
     "_grid_range_warmup_days",
+    "_scanner_daily_trend_enabled",
+    "_needs_daily_data",
     "_extend_timerange_start",
     "_download_timeframes",
     "_require_config_path",
@@ -1121,11 +1123,32 @@ def _extend_timerange_start(timerange: str, days: int) -> str:
     return f"{extended_start.strftime('%Y%m%d')}-{end}"
 
 
+def _scanner_daily_trend_enabled(bot: dict, side: str | None = None) -> bool:
+    """多因子选币是否开启 1D 长期趋势过滤（对冲模式不启用）。"""
+    cfg = _scanner_config(bot, side) or {}
+    if not isinstance(cfg, dict):
+        return False
+    if bool(cfg.get("hedge_mode")):
+        return False
+    return bool(cfg.get("scanner_daily_trend_enable", False))
+
+
+def _needs_daily_data(bot: dict, side: str | None = None) -> bool:
+    """回测是否需要 1D 数据：策略日线过滤/多因子日线过滤/smart_range 区间。"""
+    if _grid_daily_filter_enabled(bot) or _scanner_daily_trend_enabled(bot, side):
+        return True
+    if (bot.get("strategyType") or "dca") != "grid":
+        return False
+    grid = _grid_grid_config(bot)
+    mode = str((grid or {}).get("smart_range_mode", "") or "").lower()
+    return mode in ("aggressive", "moderate", "conservative")
+
+
 def _download_timeframes(
     bot: dict, side: str, timeframe: str, scanner_active: bool | None = None
 ) -> list[str]:
     timeframes = [timeframe, *_get_htf_timeframes(bot, side=side)]
-    if _grid_range_warmup_days(bot, side):
+    if _needs_daily_data(bot, side):
         timeframes.append("1d")
     if (_scanner_config(bot, side) is not None) if scanner_active is None else scanner_active:
         timeframes.append("4h")

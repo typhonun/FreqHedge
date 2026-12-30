@@ -228,8 +228,15 @@ def _scanner_manifest_context(
     scanner_identity = _scanner_selection_identity(scanner)
     settings = _scanner_filter_settings(bot, side) or {}
     data_signature = []
-    # 4h 参与选币打分、1d 参与 smart_range 区间边界，两者内容变化都须使快照失效
-    candle_specs = [("4h", trading_mode), ("1d", trading_mode)]
+    # 4h 参与选币打分；仅当日线趋势过滤开启（非对冲）时 1d 才参与选币，
+    # 关闭时不应要求/校验候选池 1d 数据，避免额外下载与无谓的签名失效。
+    daily_enabled = (
+        bool(scanner.get("scanner_daily_trend_enable", False))
+        and not bool(scanner.get("hedge_mode"))
+    )
+    candle_specs = [("4h", trading_mode)]
+    if daily_enabled:
+        candle_specs.append(("1d", trading_mode))
     for pair in pairs:
         stem = _pair_to_filename(pair)
         for tf, candle_type in candle_specs:
