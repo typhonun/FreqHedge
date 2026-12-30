@@ -515,12 +515,7 @@ def _scanner_worker_init(
     global _SCANNER_WORKER_INDICATOR_VIEWS, _SCANNER_WORKER_DAILY_TREND_VIEWS
     if str(FREQTRADE_DIR) not in sys.path:
         sys.path.insert(0, str(FREQTRADE_DIR))
-    # 确保 user_data.strategies 为最新同步版本（根目录 strategies/ 为事实来源）
-    try:
-        from app.core.strategy_sync import sync_strategies
-        sync_strategies()
-    except Exception:
-        pass
+    # 策略同步由主进程在创建进程池前完成，worker 内不再重复 sync_strategies()
     from user_data.strategies.HistoricalScanner import (
         historical_direction_scores,
         historical_funding_rates_prepared,
@@ -810,7 +805,6 @@ def _precompute_historical_scanner(
         )
     # 向量化预计算视图：每币一次性构建，逐 cutoff 走 searchsorted（结果与 pandas 路径一致）
     scan_views = prepare_scan_views(frames)
-    indicator_views = prepare_indicator_views(scan_views)
     funding_views_1h = (
         prepare_scan_views(
             funding_frames_1h,
@@ -894,12 +888,8 @@ def _precompute_historical_scanner(
         )
         if daily_frames else {}
     )
-    daily_trend_views = (
-        prepare_daily_trend_views(
-            daily_views, daily_ema_fast, daily_ema_mid, daily_ema_slow
-        )
-        if daily_trend_enable and daily_views else {}
-    )
+    # indicator_views / daily_trend_views 延迟到 pending 与并行模式确定后再构建：
+    # spawn 并行时每个 worker 会自行构建，父进程避免重复计算一份无用视图。
     # 每轮新增/替换数量：0=自动（普通 min(3,cap)、最优 1、对冲 1）
     try:
         per_round_batch = int(scanner.get("scanner_per_round_batch", 0) or 0)
@@ -984,6 +974,43 @@ def _precompute_historical_scanner(
         if cutoff not in stored_cutoffs
     ]
 
+    import multiprocessing
+    import platform as _platform
+    _cpu_count = os.cpu_count() or 1
+    _env_workers = str(os.getenv("DCATP_SCANNER_PRECOMPUTE_WORKERS", "") or "").strip()
+    if not _env_workers or _env_workers.lower() in ("auto", "0"):
+        workers = min(_cpu_count, 8)
+    else:
+        try:
+            workers = max(1, min(int(_env_workers), _cpu_count))
+        except (TypeError, ValueError):
+            workers = min(_cpu_count, 8)
+    try:
+        chunksize = max(1, int(os.getenv("DCATP_SCANNER_PRECOMPUTE_CHUNKSIZE", "16") or 16))
+    except (TypeError, ValueError):
+        chunksize = 16
+    _mode = str(os.getenv("DCATP_SCANNER_PRECOMPUTE_MODE", "process") or "process").strip().lower()
+    _use_threads = _mode in ("thread", "threads", "threadpool")
+    _use_fork = (
+        not _use_threads
+        and _platform.system() != "Windows"
+        and "fork" in multiprocessing.get_all_start_methods()
+    )
+    _spawn_parallel = (
+        not _use_threads and not _use_fork and workers > 1 and len(pending) > 1
+    )
+    # spawn 并行时每个 worker 自行加载数据并构建视图，父进程不重复构建
+    indicator_views = (
+        {} if (_spawn_parallel or not pending) else prepare_indicator_views(scan_views)
+    )
+    daily_trend_views = (
+        {}
+        if (_spawn_parallel or not pending or not (daily_trend_enable and daily_views))
+        else prepare_daily_trend_views(
+            daily_views, daily_ema_fast, daily_ema_mid, daily_ema_slow
+        )
+    )
+
     def _compute_selection(as_of: pd.Timestamp) -> list[str]:
         rates = {}
         if historical_funding_rates_prepared is not None:
@@ -1066,15 +1093,9 @@ def _precompute_historical_scanner(
             "daily_ema_mid": daily_ema_mid,
             "daily_ema_slow": daily_ema_slow,
         }
-        workers = min(
-            int(os.getenv("DCATP_SCANNER_PRECOMPUTE_WORKERS", "4") or 4),
-            os.cpu_count() or 1,
-        )
         computed = {}
         done = 0
         if workers > 1 and len(pending) > 1:
-            import multiprocessing
-
             # 阶段4：每完成 M 个 cutoff 增量落 selection store，中途失败/取消后
             # 重跑只补 pending（口径与最终一次性落盘完全一致）。
             def _maybe_flush(force: bool = False):
@@ -1096,12 +1117,24 @@ def _precompute_historical_scanner(
                     progress_callback(done, len(pending))
 
             try:
-                import platform as _platform
-                _use_fork = (
-                    _platform.system() != "Windows"
-                    and "fork" in multiprocessing.get_all_start_methods()
-                )
-                if _use_fork:
+                if _use_threads:
+                    # 线程模式：共享父进程已加载数据/视图，适合 Windows 无 fork 且避免多进程重复读盘
+                    _scanner_worker_init_fork(
+                        frames, funding_frames_1h, funding_frames_8h,
+                        scan_views, funding_views_1h, funding_views_8h,
+                        worker_params, historical_funding_rates is not None,
+                        daily_frames, daily_views, indicator_views, daily_trend_views,
+                    )
+                    from concurrent.futures import ThreadPoolExecutor, as_completed
+                    with ThreadPoolExecutor(max_workers=workers) as executor:
+                        futures = [
+                            executor.submit(_scanner_worker_select, task)
+                            for task in pending
+                        ]
+                        for fut in as_completed(futures):
+                            cutoff_val, selected_val = fut.result()
+                            _track(cutoff_val, selected_val)
+                elif _use_fork:
                     # fork：先把父进程 frames/views 写入模块全局，子进程零重读零 pickle
                     global _SCANNER_PARENT_FRAMES, _SCANNER_PARENT_FUNDING_1H
                     global _SCANNER_PARENT_FUNDING_8H, _SCANNER_PARENT_VIEWS
@@ -1125,7 +1158,7 @@ def _precompute_historical_scanner(
                         initargs=(worker_params, historical_funding_rates is not None),
                     ) as pool:
                         for cutoff_val, selected_val in pool.imap_unordered(
-                            _scanner_worker_select, pending, chunksize=4
+                            _scanner_worker_select, pending, chunksize=chunksize
                         ):
                             _track(cutoff_val, selected_val)
                 else:
@@ -1142,7 +1175,7 @@ def _precompute_historical_scanner(
                         ),
                     ) as pool:
                         for cutoff_val, selected_val in pool.imap_unordered(
-                            _scanner_worker_select, pending, chunksize=4
+                            _scanner_worker_select, pending, chunksize=chunksize
                         ):
                             _track(cutoff_val, selected_val)
                 _maybe_flush(force=True)

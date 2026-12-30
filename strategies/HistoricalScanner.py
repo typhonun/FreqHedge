@@ -1316,7 +1316,7 @@ def _build_candidate_pool(
                     max_hurst=max_hurst,
                     max_adx=max_adx,
                 )
-        if candidate is None and indicator_views is None:
+        if candidate is None:
             if prepared is not None and symbol in prepared:
                 history = prepared_history(prepared[symbol], as_of)
             else:
