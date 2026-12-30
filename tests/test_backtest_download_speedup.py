@@ -92,3 +92,42 @@ def test_build_download_specs_shards_by_pair_only_with_budget(monkeypatch):
     assert all("分片" in spec["stage"] for spec in split)
     # 空任务不生成 spec
     assert _build_download_specs([], **common) == []
+
+
+def test_run_scanner_download_tightens_incremental_window(tmp_path: Path):
+    from app.api.backtest import _run_scanner_download
+    from app.services.backtest_data import _invalidate_local_range_cache
+
+    data_dir = tmp_path / "futures"
+    data_dir.mkdir(parents=True, exist_ok=True)
+    dates = pd.date_range("2024-01-01", "2024-01-20 20:00", freq="4h", tz="UTC")
+    pd.DataFrame({"date": dates, "open": [1.0] * len(dates)}).to_feather(
+        data_dir / "BTC_USDT_USDT-4h-futures.feather"
+    )
+    _invalidate_local_range_cache()
+    commands = []
+
+    def run_command(cmd, cwd, stage):
+        commands.append((cmd, stage))
+        return {"success": True, "stdout": ""}
+
+    ok, err = _run_scanner_download(
+        run_command,
+        config_path=tmp_path / "cfg.json",
+        data_dir=data_dir,
+        tasks=[{
+            "pair": "BTC/USDT:USDT",
+            "timeframe": "4h",
+            "candle_type": None,
+            "covered": False,
+        }],
+        timerange="20240101-20240201",
+        trading_mode="futures",
+        stage="test",
+        candle_types=["futures"],
+    )
+    assert ok and err == ""
+    assert commands
+    cmd, _stage = commands[-1]
+    # 已有本地数据时请求起点收紧到本地最后日期，便于 freqtrade 并行快下尾部缺口
+    assert "20240120-20240201" in cmd

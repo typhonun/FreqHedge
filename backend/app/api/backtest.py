@@ -354,7 +354,9 @@ def _build_download_command(
 def _timerange_end_exclusive_ts(timerange: str):
     _, end_s = _parse_timerange(timerange)
     try:
-        return int(datetime.strptime(end_s, "%Y%m%d").timestamp())
+        return int(
+            datetime.strptime(end_s, "%Y%m%d").replace(tzinfo=timezone.utc).timestamp()
+        )
     except (TypeError, ValueError):
         return None
 
@@ -369,12 +371,15 @@ def _download_window_ranges(timerange: str, timeframe: str) -> list[str]:
     if end_dt <= start_dt:
         return [timerange]
     tf_seconds = _tf_to_seconds(timeframe)
+    # 分窗大小对齐 Binance 单次 K 线拉取上限（499 根）附近：每个分窗内每对通常只需
+    # 1 次分页请求，且最后一段分窗起点落在 freqtrade 并行快下阈值内时，可走
+    # `download_data_parallel_quick` 批量并发下载，显著快于逐对串行。
     if tf_seconds <= 300:
         window_days = 30
     elif tf_seconds <= 3600:
-        window_days = 90
+        window_days = 20
     elif tf_seconds <= 8 * 3600:
-        window_days = 180
+        window_days = 75
     else:
         window_days = 365
     windows = []
@@ -444,8 +449,12 @@ def _run_scanner_download(
                 if local is not None:
                     prepend_ends.append(int(local[0]))
             if prepend_ends:
-                gap_start = datetime.fromtimestamp(req_start).strftime("%Y%m%d")
-                gap_end = datetime.fromtimestamp(max(prepend_ends)).strftime("%Y%m%d")
+                gap_start = datetime.fromtimestamp(
+                    req_start, tz=timezone.utc
+                ).strftime("%Y%m%d")
+                gap_end = datetime.fromtimestamp(
+                    max(prepend_ends), tz=timezone.utc
+                ).strftime("%Y%m%d")
                 prepend_timerange = f"{gap_start}-{gap_end}"
             else:
                 prepend_timerange = timerange
@@ -472,23 +481,55 @@ def _run_scanner_download(
             if window_end is None:
                 continue
             window_pairs = []
+            fresh_pairs = []
+            existing_pairs = []
             for pair in pending_pairs:
                 local = local_map.get(pair)
-                if local is None or local[1] < window_end - tolerance:
+                if local is None:
+                    fresh_pairs.append(pair)
+                    window_pairs.append(pair)
+                elif local[1] < window_end - tolerance:
+                    existing_pairs.append(pair)
                     window_pairs.append(pair)
             if not window_pairs:
                 continue
-            requests.append({
-                "pairs": sorted(window_pairs),
-                "timeframes": [tf],
-                "timerange": window,
-                "prepend": False,
-                "candle_types": list(group_candle_types or []),
-                "label": (
-                    f"{stage}：下载 {tf}{'/' + candle_type if candle_type else ''} "
-                    f"{window}（断点续传分片）"
-                ),
-            })
+            if fresh_pairs:
+                requests.append({
+                    "pairs": sorted(fresh_pairs),
+                    "timeframes": [tf],
+                    "timerange": window,
+                    "prepend": False,
+                    "candle_types": list(group_candle_types or []),
+                    "label": (
+                        f"{stage}：下载 {tf}{'/' + candle_type if candle_type else ''} "
+                        f"{window}（断点续传分片）"
+                    ),
+                })
+            if existing_pairs:
+                # 已有本地数据时 freqtrade 会把每对起点截到各自最后一根 K 线，
+                # 但 timerange 起点过旧会让它无法走并行快下。这里把请求起点收紧到
+                # 这些交易对里最新的本地终点日期：活跃对进入批量并发快下，落后对
+                # 仍由 freqtrade 按各自本地终点补齐，语义与逐对缺口一致。
+                latest_local_end = max(local_map[pair][1] for pair in existing_pairs)
+                gap_start_date = datetime.fromtimestamp(
+                    latest_local_end, tz=timezone.utc
+                ).strftime("%Y%m%d")
+                window_start_text, window_end_text = _parse_timerange(window)
+                tight_start = max(window_start_text, gap_start_date)
+                if tight_start >= window_end_text:
+                    tight_start = window_start_text
+                tight_range = f"{tight_start}-{window_end_text}"
+                requests.append({
+                    "pairs": sorted(existing_pairs),
+                    "timeframes": [tf],
+                    "timerange": tight_range,
+                    "prepend": False,
+                    "candle_types": list(group_candle_types or []),
+                    "label": (
+                        f"{stage}：补齐 {tf}{'/' + candle_type if candle_type else ''} "
+                        f"{tight_range}（断点续传分片）"
+                    ),
+                })
             for pair in window_pairs:
                 previous = local_map.get(pair)
                 local_start = previous[0] if previous else window_start

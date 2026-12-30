@@ -696,6 +696,19 @@ def _scanner_iv_chunk_worker(symbols: list) -> dict:
     return prepare_indicator_views(views) if views else {}
 
 
+def _scanner_iv_spawn_chunk_worker(chunk_views: dict) -> dict:
+    """spawn worker：对传入的 symbol 子集视图跑 prepare_indicator_views。
+
+    与串行 prepare_indicator_views 逐 symbol 完全一致；仅无 fork 平台使用，
+    父进程按 symbol 切片经 pickle 传入，避免每个 worker 重复全市场加载/计算。
+    """
+    if str(FREQTRADE_DIR) not in sys.path:
+        sys.path.insert(0, str(FREQTRADE_DIR))
+    from user_data.strategies.HistoricalScanner import prepare_indicator_views
+
+    return prepare_indicator_views(chunk_views) if chunk_views else {}
+
+
 def _scanner_worker_select(task: tuple[str, str]) -> tuple[str, object]:
     """计算单个 cutoff 的选币结果；与主进程顺序路径逐字同口径。"""
     if _SCANNER_WORKER_INIT_ERROR:
@@ -1063,6 +1076,35 @@ def _precompute_historical_scanner(
         total = len(symbols)
         label = "预计算技术指标（Hurst/ADX/EMA）"
         _report_init(0, total, label)
+        # 无 fork 平台（Windows）用 spawn 进程池按 symbol 分片并行：每个 symbol
+        # 只计算一次，结果与串行逐字一致；避免父进程单线程跑数分钟 Hurst 循环。
+        if workers > 1 and total > 1 and not _fork_available:
+            try:
+                chunk_count = min(workers, total)
+                iv_chunks = [
+                    {s: views[s] for s in symbols[i::chunk_count]}
+                    for i in range(chunk_count)
+                ]
+                iv_chunks = [chunk for chunk in iv_chunks if chunk]
+                context = multiprocessing.get_context("spawn")
+                out = {}
+                completed_chunks = 0
+                step = max(1, total // len(iv_chunks))
+                with context.Pool(
+                    processes=min(workers, len(iv_chunks))
+                ) as iv_pool:
+                    for part in iv_pool.imap_unordered(
+                        _scanner_iv_spawn_chunk_worker, iv_chunks
+                    ):
+                        out.update(part)
+                        completed_chunks += 1
+                        _report_init(
+                            min(total, completed_chunks * step), total, label
+                        )
+                return out
+            except Exception as exc:
+                print(f"[HistoricalScanner] 指标预计算并行失败，回退串行: {exc}")
+                _report_init(0, total, label)
         out = {}
         batch_size = 16
         for start_idx in range(0, total, batch_size):

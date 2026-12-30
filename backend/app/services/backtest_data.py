@@ -4,7 +4,7 @@
 # 常量单点定义于此，其余回测模块（config/scanner/report）统一从本模块 import。
 # ============================================================
 import time
-from datetime import datetime
+from datetime import datetime, timezone
 from pathlib import Path
 from typing import Optional
 
@@ -28,8 +28,10 @@ def _timerange_to_ts(timerange: str):
     if not start_s or not end_s:
         return None
     try:
-        start_dt = datetime.strptime(start_s, "%Y%m%d")
-        end_dt = datetime.strptime(end_s, "%Y%m%d").replace(hour=23, minute=59, second=59)
+        start_dt = datetime.strptime(start_s, "%Y%m%d").replace(tzinfo=timezone.utc)
+        end_dt = datetime.strptime(end_s, "%Y%m%d").replace(
+            hour=23, minute=59, second=59, tzinfo=timezone.utc
+        )
         return (int(start_dt.timestamp()), int(end_dt.timestamp()))
     except Exception:
         return None
