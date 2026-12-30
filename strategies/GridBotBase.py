@@ -718,6 +718,8 @@ class GridBotBase(DcaTpBotBase):
         self._bt_indicator_cache = {}
         self._ema_stack_result_cache = {}
         self._daily_stack_result_cache = {}
+        self._bt_market_info_cache = {}
+        self._bt_leverage_cache = {}
 
     def bot_start(self, **kwargs) -> None:
         ft_cfg = self.config or {}
@@ -991,6 +993,70 @@ class GridBotBase(DcaTpBotBase):
             cache.clear()
         cache[key] = view
         return view
+
+    def _bt_pair_market_info(self, pair):
+        """回测按 pair 缓存交易所市场限制（min_notional/max_leverage/精度）；实盘每次实时读取。"""
+        cache = getattr(self, "_bt_market_info_cache", None)
+        if self._bt_cache_enabled() and cache is not None and pair in cache:
+            return cache[pair]
+        market = None
+        precision_mode = None
+        try:
+            if pair and hasattr(self, "dp") and self.dp:
+                market = self.dp.market(pair)
+                exchange = getattr(self.dp, "_exchange", None)
+                precision_mode = getattr(exchange, "precisionMode", None)
+        except Exception:
+            market = None
+        lev_limits = ((market or {}).get("limits") or {}).get("leverage") or {}
+        cost_limits = ((market or {}).get("limits") or {}).get("cost") or {}
+        amount_limits = ((market or {}).get("limits") or {}).get("amount") or {}
+        info = {
+            "market_present": bool(market),
+            "max_leverage": (
+                float(lev_limits["max"]) if lev_limits.get("max") is not None else None
+            ),
+            "cost_min": (
+                float(cost_limits["min"]) if cost_limits.get("min") is not None else None
+            ),
+            "amount_min": (
+                float(amount_limits["min"]) if amount_limits.get("min") is not None else None
+            ),
+            "amount_precision": (
+                float((market or {}).get("precision", {}).get("amount"))
+                if (market or {}).get("precision", {}).get("amount") is not None
+                else None
+            ),
+            "precision_mode": precision_mode,
+        }
+        if self._bt_cache_enabled():
+            if cache is None:
+                cache = self._bt_market_info_cache = {}
+            cache[pair] = info
+        return info
+
+    def _bt_cached_leverage(self, pair, current_time, current_rate, max_leverage,
+                            entry_tag, side):
+        """回测按 pair/杠杆上限/方向缓存 leverage() 降级结果；实盘实时计算。"""
+        if not self._bt_cache_enabled():
+            return float(self.leverage(
+                pair=pair, current_time=current_time, current_rate=current_rate,
+                proposed_leverage=1.0, max_leverage=max_leverage,
+                entry_tag=entry_tag, side=side,
+            ) or 1.0)
+        key = (pair, float(max_leverage), side)
+        cache = getattr(self, "_bt_leverage_cache", None)
+        if cache is None:
+            cache = self._bt_leverage_cache = {}
+        if key in cache:
+            return cache[key]
+        value = float(self.leverage(
+            pair=pair, current_time=current_time, current_rate=current_rate,
+            proposed_leverage=1.0, max_leverage=max_leverage,
+            entry_tag=entry_tag, side=side,
+        ) or 1.0)
+        cache[key] = value
+        return value
 
     @staticmethod
     def _bt_lookup_index(dates_ns: np.ndarray, current_time) -> int:
@@ -5491,30 +5557,23 @@ class GridBotBase(DcaTpBotBase):
                     return False
 
             # ★★★ 新增：最小名义价值预校验
+            planned_stake = 0.0
             try:
-                market = self.dp.market(pair) if hasattr(self, 'dp') else None
+                info = self._bt_pair_market_info(pair)
 
                 # 1. 获取交易所对该交易对的真实杠杆上限（和 Freqtrade 内部调用 leverage() 时传的值一致）
                 real_max_leverage = 100.0  # 默认兜底
                 min_notional = 5.0
-                if market:
-                    lev_limits = (market.get("limits") or {}).get("leverage") or {}
-                    if lev_limits.get("max") is not None:
-                        real_max_leverage = float(lev_limits["max"])
-                    cost_limits = (market.get("limits") or {}).get("cost") or {}
-                    if cost_limits.get("min") is not None:
-                        min_notional = float(cost_limits["min"])
+                if info.get("market_present"):
+                    if info.get("max_leverage") is not None:
+                        real_max_leverage = float(info["max_leverage"])
+                    if info.get("cost_min") is not None:
+                        min_notional = float(info["cost_min"])
 
                 # 2. 用真实上限调用 leverage()，拿到真正会应用的杠杆（降级后的值）
-                lev = float(self.leverage(
-                    pair=pair,
-                    current_time=current_time,
-                    current_rate=rate,
-                    proposed_leverage=1.0,
-                    max_leverage=real_max_leverage,  # ★ 关键：传真实上限，而不是 100.0
-                    entry_tag=entry_tag,
-                    side=side,
-                ) or 1.0)
+                lev = self._bt_cached_leverage(
+                    pair, current_time, rate, real_max_leverage, entry_tag, side,
+                )
 
                 # 3. 计算单格保证金 × 真实杠杆 = 名义价值
                 planned_stake = self._calc_grid_amount(trade=None, price=rate)
@@ -5545,7 +5604,8 @@ class GridBotBase(DcaTpBotBase):
                 return False
 
             # ★ 保证金占用风控：全部持仓占用超限时禁止新开仓
-            planned_stake = self._calc_grid_amount(trade=None, price=rate)
+            if planned_stake <= 0:
+                planned_stake = self._calc_grid_amount(trade=None, price=rate)
             if self._grid_margin_limit_block(pair, None, rate, planned_stake):
                 self._record_entry_reject("margin_limit", pair)
                 if _dbg:
@@ -5767,15 +5827,14 @@ class GridBotBase(DcaTpBotBase):
                 lev = 1.0
             if lev <= 0 or not np.isfinite(lev):
                 try:
-                    market = self.dp.market(trade.pair)
+                    info = self._bt_pair_market_info(trade.pair)
                     real_max = 100.0
-                    if market:
-                        real_max = float((market.get("limits") or {}).get("leverage", {}).get("max") or 100.0)
-                    lev = float(self.leverage(
-                        pair=trade.pair, current_time=current_time, current_rate=current_rate,
-                        proposed_leverage=1.0, max_leverage=real_max,
-                        entry_tag=None, side=self._side_str
-                    ) or 1.0)
+                    if info.get("market_present") and info.get("max_leverage") is not None:
+                        real_max = float(info["max_leverage"])
+                    lev = self._bt_cached_leverage(
+                        trade.pair, current_time, current_rate, real_max,
+                        None, self._side_str,
+                    )
                 except Exception:
                     lev = 1.0
 
@@ -7704,32 +7763,18 @@ class GridBotBase(DcaTpBotBase):
         pair = trade.pair if trade is not None else (
             (self.config.get("exchange", {}).get("pair_whitelist") or [""])[0]
         )
+        info = self._bt_pair_market_info(pair)
         real_max_leverage = 100.0
-        try:
-            market = self.dp.market(pair) if pair else None
-            if market:
-                lev_limits = (market.get("limits") or {}).get("leverage") or {}
-                if lev_limits.get("max") is not None:
-                    real_max_leverage = float(lev_limits["max"])
-        except Exception:
-            pass
+        if info.get("market_present") and info.get("max_leverage") is not None:
+            real_max_leverage = float(info["max_leverage"])
 
-        leverage = float(self.leverage(
-            pair=pair,
-            current_time=None,
-            current_rate=price,
-            proposed_leverage=1.0,
-            max_leverage=real_max_leverage,
-            entry_tag=None,
-            side=self._side_str
-        ) or 1.0)
+        leverage = self._bt_cached_leverage(
+            pair, None, price, real_max_leverage, None, self._side_str,
+        )
 
-        try:
-            market = self.dp.market(pair) if pair else None
-            exchange_min_notional = (
-                float(market["limits"]["cost"]["min"] or 5.0) if market else 5.0
-            )
-        except Exception:
+        if info.get("market_present") and info.get("cost_min") is not None:
+            exchange_min_notional = float(info["cost_min"] or 5.0)
+        else:
             exchange_min_notional = 5.0
         configured_min_notional = self._cfg_float(g, "min_notional_value", 0.0)
         min_notional = max(exchange_min_notional, configured_min_notional)
@@ -7793,30 +7838,30 @@ class GridBotBase(DcaTpBotBase):
         amount_step = min_qty
         min_cost = 0.0
         try:
-            market = self.dp.market(trade.pair)
-            if market and market.get("limits", {}).get("amount", {}).get("min"):
-                min_qty = float(market["limits"]["amount"]["min"])
-            if market and market.get("limits", {}).get("cost", {}).get("min"):
-                min_cost = float(market["limits"]["cost"]["min"])
-            precision = (market or {}).get("precision", {}).get("amount")
-            if precision is not None:
-                precision = float(precision)
-                exchange = getattr(self.dp, "_exchange", None)
-                precision_mode = getattr(exchange, "precisionMode", None)
-                if precision_mode is not None:
-                    from ccxt import DECIMAL_PLACES, SIGNIFICANT_DIGITS, TICK_SIZE
-                    if precision_mode == TICK_SIZE:
-                        amount_step = precision
-                    elif precision_mode == DECIMAL_PLACES:
-                        amount_step = 10.0 ** (-precision)
-                    elif precision_mode == SIGNIFICANT_DIGITS:
-                        position_amount = abs(float(getattr(trade, "amount", 0) or 0))
-                        if position_amount > 0:
-                            amount_step = 10.0 ** (
-                                    math.floor(math.log10(position_amount)) - precision + 1
-                            )
-                else:
-                    amount_step = 10.0 ** (-precision) if precision >= 0 else min_qty
+            info = self._bt_pair_market_info(trade.pair)
+            if info.get("market_present"):
+                if info.get("amount_min"):
+                    min_qty = float(info["amount_min"])
+                if info.get("cost_min"):
+                    min_cost = float(info["cost_min"])
+                precision = info.get("amount_precision")
+                if precision is not None:
+                    precision = float(precision)
+                    precision_mode = info.get("precision_mode")
+                    if precision_mode is not None:
+                        from ccxt import DECIMAL_PLACES, SIGNIFICANT_DIGITS, TICK_SIZE
+                        if precision_mode == TICK_SIZE:
+                            amount_step = precision
+                        elif precision_mode == DECIMAL_PLACES:
+                            amount_step = 10.0 ** (-precision)
+                        elif precision_mode == SIGNIFICANT_DIGITS:
+                            position_amount = abs(float(getattr(trade, "amount", 0) or 0))
+                            if position_amount > 0:
+                                amount_step = 10.0 ** (
+                                        math.floor(math.log10(position_amount)) - precision + 1
+                                )
+                    else:
+                        amount_step = 10.0 ** (-precision) if precision >= 0 else min_qty
         except Exception:
             pass
         if not np.isfinite(amount_step) or amount_step <= 0:
