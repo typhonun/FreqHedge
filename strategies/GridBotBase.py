@@ -704,6 +704,8 @@ class GridBotBase(DcaTpBotBase):
         self._signal_records = {}       # {pair: {"ts": float, "price": float, "tag": str}} 最近一次入场信号
         self._signal_cooldown_until = {}  # {pair: unixts} 定向补扫冷却到期时间
         self._signal_scan_last_ts = 0.0   # 全局定向补扫节流基准（每分钟至多一次）
+        self._signal_rescan_empty_bucket = None  # 空白名单补扫节流桶（K 线/时间桶）
+        self._signal_rescan_log = None    # {"bucket","count","pairs"} 补扫日志桶汇总
         # 入场拒绝原因计数（回测结束输出，便于定位信号被哪道门禁拦截）
         self._entry_reject_counts = {}
         self._bt_last_candle_time = None
@@ -4153,22 +4155,72 @@ class GridBotBase(DcaTpBotBase):
             "tag": str(entry_tag or ""),
         }
 
+    def _log_signal_rescan_bucket(self, pair, current_time, reason, empty_wl, cooldown_h):
+        """信号驱动补扫日志降噪：按 4h 快照桶汇总。
+
+        每个桶仅在首次触发时打一条 info（桶切换时顺带汇总上一桶次数/对数），
+        单对明细降为 debug，避免回测中逐对刷屏挤占成交日志。"""
+        try:
+            bucket = pd.Timestamp(current_time).floor("4h")
+        except Exception:
+            bucket = None
+        state = getattr(self, "_signal_rescan_log", None)
+        if not isinstance(state, dict) or state.get("bucket") != bucket:
+            prev = state if isinstance(state, dict) else {}
+            prev_count = int(prev.get("count") or 0)
+            if prev_count:
+                logger.info(
+                    f"{GRID_TAG} 信号驱动定向补扫桶汇总 | bucket={prev.get('bucket')} | "
+                    f"触发{prev_count}次 | 涉及{len(prev.get('pairs') or ())}个交易对"
+                )
+            state = {"bucket": bucket, "count": 0, "pairs": set()}
+            self._signal_rescan_log = state
+        state["count"] = int(state.get("count") or 0) + 1
+        try:
+            state["pairs"].add(str(pair))
+        except Exception:
+            pass
+        cooldown_desc = "空白名单放宽冷却" if empty_wl else f"同对冷却={cooldown_h:g}h"
+        if state["count"] == 1:
+            logger.info(
+                f"{GRID_TAG} 本桶信号驱动定向补扫已触发 | bucket={bucket} | "
+                f"首个信号对={pair} | reason={reason} | {cooldown_desc}"
+            )
+        else:
+            logger.debug(
+                f"{GRID_TAG} [{pair}] 信号驱动定向补扫 | reason={reason} | {cooldown_desc}"
+            )
+
     def _maybe_trigger_signal_rescan(self, pair, current_time, reason=""):
         """评分过期/缺失时触发定向补扫：同对冷却 + 全局节流；扫描进行中入待扫队列。
 
         实盘走现有 _trigger_dynamic_whitelist_scan（串行队列+锁）；
-        回测走 _schedule_historical_whitelist_refresh（下一根 K 生效）。"""
+        回测走 _schedule_historical_whitelist_refresh（下一根 K 生效）。
+
+        降噪：空白名单节流改为按 K 线/时间桶（每桶至多一次，且不短于
+        _EMPTY_WL_SIGNAL_RESCAN_SECONDS）；回测中本根 K 已调度下一根
+        刷新（_historical_universe_pending_at == current_time + timeframe）
+        时重复触发静默返回；日志按 4h 快照桶汇总，单对明细走 debug。"""
         cfg = self._signal_driven_cfg()
         cooldown_h = float(cfg.get("pair_cooldown_hours", 2.0))
         try:
             now_ts = pd.Timestamp(current_time).timestamp()
         except Exception:
             now_ts = time.time()
+        try:
+            tf_secs = float(self._timeframe_seconds())
+        except Exception:
+            tf_secs = 300.0
+        if not np.isfinite(tf_secs) or tf_secs <= 0:
+            tf_secs = 300.0
         empty_wl = not self._get_effective_whitelist()
         if empty_wl:
-            # 空白名单：不受对级冷却限制，仅受全局短节流（尽快把白名单填起来）
-            min_gap = float(getattr(self, "_EMPTY_WL_SIGNAL_RESCAN_SECONDS", 120.0))
-            if now_ts - float(getattr(self, "_signal_scan_last_ts", 0.0) or 0.0) < min_gap:
+            # 空白名单：不受对级冷却限制，按 K 线/时间桶节流
+            # （桶宽 = max(K线周期, _EMPTY_WL_SIGNAL_RESCAN_SECONDS)，每桶至多补扫一次）
+            min_gap = float(getattr(self, "_EMPTY_WL_SIGNAL_RESCAN_SECONDS", 120.0) or 0.0)
+            bucket_step = max(tf_secs, min_gap if min_gap > 0 else tf_secs)
+            empty_bucket = int(now_ts // bucket_step)
+            if getattr(self, "_signal_rescan_empty_bucket", None) == empty_bucket:
                 return
         else:
             until = float(self._signal_cooldown_until.get(str(pair), 0.0) or 0.0)
@@ -4176,17 +4228,31 @@ class GridBotBase(DcaTpBotBase):
                 return
             if now_ts - float(getattr(self, "_signal_scan_last_ts", 0.0) or 0.0) < 60.0:
                 return
-        self._signal_scan_last_ts = now_ts
-        if not empty_wl:
-            self._signal_cooldown_until[str(pair)] = now_ts + cooldown_h * 3600.0
-        logger.info(
-            f"{GRID_TAG} [{pair}] 信号驱动定向补扫 | reason={reason} | "
-            f"{'空白名单放宽冷却' if empty_wl else f'同对冷却={cooldown_h:g}h'}"
-        )
         try:
             hist = self._is_backtesting() and self._historical_scanner_enabled()
         except Exception:
             hist = False
+        if hist:
+            # 本根 K 已调度下一根刷新：重复触发静默返回
+            # （调度幂等，无需重复记录冷却/节流，也不再打印）
+            try:
+                ts = pd.Timestamp(current_time)
+                ts = ts.tz_localize("UTC") if ts.tzinfo is None else ts.tz_convert("UTC")
+                expected_pending = ts + pd.Timedelta(seconds=tf_secs)
+                pending = getattr(self, "_historical_universe_pending_at", None)
+                if pending is not None and pd.Timestamp(pending) == expected_pending:
+                    logger.debug(
+                        f"{GRID_TAG} [{pair}] 信号驱动定向补扫已在本根 K 调度，跳过重复触发"
+                    )
+                    return
+            except Exception:
+                pass
+        self._signal_scan_last_ts = now_ts
+        if empty_wl:
+            self._signal_rescan_empty_bucket = empty_bucket
+        else:
+            self._signal_cooldown_until[str(pair)] = now_ts + cooldown_h * 3600.0
+        self._log_signal_rescan_bucket(pair, current_time, reason, empty_wl, cooldown_h)
         if hist:
             self._schedule_historical_whitelist_refresh(current_time, closed_pair="")
             return

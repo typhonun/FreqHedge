@@ -522,6 +522,12 @@ class _RescanSelf:
     def _get_effective_whitelist(self):
         return list(self._wl)
 
+    def _timeframe_seconds(self):
+        return 300
+
+    def _log_signal_rescan_bucket(self, pair, current_time, reason, empty_wl, cooldown_h):
+        pass
+
     def _is_backtesting(self):
         return False
 
@@ -650,8 +656,9 @@ def test_signal_rescan_empty_whitelist_relaxes_pair_cooldown():
     obj._signal_driven_cfg = lambda: ns["pure_signal_driven_cfg"](obj._cfg)
     fn(obj, "A/USDT:USDT", now_ts, reason="not_in_pool")
     assert obj.fired == [""]
-    # 空白名单但全局节流未到：不触发
+    # 空白名单但同一 K 线/时间桶已触发：不重复触发
     obj2 = _RescanSelf([], cooldown_until=now + 3600, last_scan=now - 30)
+    obj2._signal_rescan_empty_bucket = obj._signal_rescan_empty_bucket
     obj2._signal_driven_cfg = lambda: ns["pure_signal_driven_cfg"](obj2._cfg)
     fn(obj2, "A/USDT:USDT", now_ts, reason="not_in_pool")
     assert obj2.fired == []
