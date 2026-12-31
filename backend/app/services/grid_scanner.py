@@ -81,10 +81,13 @@ def evolve_whitelist(
     evict_hysteresis=0.0,
     evict_stale_rounds=0,
     stale_counts=None,
+    pinned=None,
 ):
     """按扫描模式逐步演化白名单，返回 (new_whitelist, added_pairs)。
 
     - 白名单容量 cap 统一为 maxOpenTrades（对冲固定 1）；
+    - pinned（多因子手选常驻白名单）：恒保留、置前，永不参与容量裁剪/滞回淘汰/
+      替换池；其占用的槽位从 cap 中扣除（扫描部分容量 = cap - len(pinned)）；
     - 已持仓币钉住不动；未持仓白名单成员保留，仅在出现更优达标候选时被替换；
     - 选币门槛 = 开仓门槛：新增/替换候选都必须达到 optimal_min_score；
     - 最小增益门（min_gain）：替换时新候选分数须高出被替换的最弱未持仓成员至少
@@ -146,20 +149,35 @@ def evolve_whitelist(
     except (TypeError, ValueError):
         evict_stale_rounds = 0
 
-    held = []
-    seen = set()
+    pinned_list = []
+    pinned_set = set()
+    for item in (pinned or []):
+        name = item.get("name") if isinstance(item, dict) else item
+        if isinstance(name, str) and name and name not in pinned_set:
+            pinned_list.append(name)
+            pinned_set.add(name)
     for p in baseline_list:
+        if p in pinned_set and p not in pinned_list:
+            pinned_list.append(p)
+
+    held = []
+    seen = set(pinned_list)
+    for p in baseline_list:
+        if p in pinned_set:
+            continue
         if p in open_set and p not in closed_set and p not in seen:
             held.append(p)
             seen.add(p)
     for p in sorted(open_set):
+        if p in pinned_set:
+            continue
         if p not in seen and p not in closed_set:
             held.append(p)
             seen.add(p)
 
     retained_non_held = []
     for p in baseline_list:
-        if p in open_set or p in closed_set or p in seen:
+        if p in pinned_set or p in open_set or p in closed_set or p in seen:
             continue
         retained_non_held.append(p)
         seen.add(p)
@@ -191,17 +209,22 @@ def evolve_whitelist(
             if k not in keep_stale:
                 stale_counts.pop(k, None)
 
-    if len(held) >= cap:
+    scan_cap = max(0, cap - len(pinned_list))
+    if len(held) >= scan_cap:
         retained_non_held = []
     else:
-        retained_non_held = retained_non_held[:cap - len(held)]
-    current = held + retained_non_held
+        retained_non_held = retained_non_held[:scan_cap - len(held)]
+    current = pinned_list + held + retained_non_held
 
     if batch <= 0:
         return current, []
 
     ranked = sorted(
-        ((sym, sc) for sym, sc in scores.items() if sym not in open_set),
+        (
+            (sym, sc)
+            for sym, sc in scores.items()
+            if sym not in open_set and sym not in pinned_set
+        ),
         key=lambda item: (-item[1], item[0]),
     )
     eligible = [
@@ -230,7 +253,7 @@ def evolve_whitelist(
             worst_idx = None
             worst_score = None
             for idx, pair in enumerate(current):
-                if pair in open_set or pair in held or pair in added_set:
+                if pair in open_set or pair in held or pair in added_set or pair in pinned_set:
                     continue
                 pair_score = scores.get(pair)
                 if pair_score is None:

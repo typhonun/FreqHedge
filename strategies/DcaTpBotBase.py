@@ -747,11 +747,26 @@ class DcaTpBotBase(IStrategy):
             value = 5.0
         return max(0.0, value)
 
+    def _historical_pinned_pairs(self) -> list:
+        """回测侧手选常驻白名单（做多非对冲多因子）。"""
+        try:
+            config = self._historical_scanner_config() or {}
+        except Exception:
+            return []
+        if bool(config.get("hedge_mode")) or getattr(self, "_is_short", False):
+            return []
+        pairs = []
+        for item in (config.get("pinned_pairs") or []):
+            name = item.get("name") if isinstance(item, dict) else item
+            if isinstance(name, str) and name and name not in pairs:
+                pairs.append(name)
+        return pairs
+
     def _historical_whitelist_cap(self) -> int:
         """白名单容量统一为最大持仓数（对冲=交易对数，弹性仓位取基础最大持仓数）。
 
-        信号驱动换币：多因子模式候选池放大为 cap × 3（内部常量），与实盘 bots.py 同口径；
-        准入由评分门禁（_check_signal_admission）筛选，cap 只决定候选规模。"""
+        信号驱动换币：多因子模式扫描候选池 = 剩余扫描槽位 × 3（内部常量），与实盘
+        bots.py 同口径；手选常驻白名单占用槽位从扫描容量中扣除并恒保留。"""
         config = self._historical_scanner_config()
         base_cap = self._historical_whitelist_base_cap(config)
         try:
@@ -762,7 +777,9 @@ class DcaTpBotBase(IStrategy):
             if is_mf:
                 mult = int(float(config.get("signal_candidate_pool_mult", 3) or 3))
                 mult = max(1, min(10, mult))
-                return base_cap * mult
+                pinned_count = len(self._historical_pinned_pairs())
+                scan_slots = max(0, base_cap - pinned_count)
+                return pinned_count + scan_slots * mult
         except (TypeError, ValueError):
             pass
         return base_cap
@@ -854,6 +871,7 @@ class DcaTpBotBase(IStrategy):
             evict_hysteresis=self._scanner_evict_hysteresis(),
             evict_stale_rounds=self._scanner_evict_stale_rounds(),
             stale_counts=stale_counts,
+            pinned=self._historical_pinned_pairs(),
         )
         if min_gain > 0 and added:
             whitelist, added = apply_swap_cost_gate(
@@ -1301,6 +1319,8 @@ class DcaTpBotBase(IStrategy):
             if self._historical_universe_whitelist is None:
                 self._update_historical_universe(current_time)
             return pair in (self._historical_universe_whitelist or set())
+        if pair in (self._historical_pinned_pairs() or []):
+            return True
         try:
             if list(Trade.get_trades_proxy(pair=pair, is_open=True)):
                 return True
@@ -1619,7 +1639,12 @@ class DcaTpBotBase(IStrategy):
             pass
         return False
 
+    def _pinned_pairs(self) -> list:
+        """多因子手选常驻白名单（子类 GridBotBase 覆盖；基类默认空）。"""
+        return []
+
     def _get_effective_whitelist(self) -> list:
+        pinned = list(self._pinned_pairs() or [])
         try:
             from core.config_manager import ConfigManager
             # 对冲组白名单快照为实盘协调状态（键不含 bot_id）：
@@ -1631,11 +1656,13 @@ class DcaTpBotBase(IStrategy):
                     return [str(p) for p in snap["whitelist"] if p]
             state = ConfigManager.get_bot_kv(self._whitelist_state_key())
             if isinstance(state, dict) and isinstance(state.get("whitelist"), list):
-                return [str(p) for p in state["whitelist"] if p]
+                wl = [str(p) for p in state["whitelist"] if p]
+                return list(dict.fromkeys(pinned + wl)) if pinned else wl
         except Exception:
             pass
         cfg_wl = ((self.config or {}).get("exchange") or {}).get("pair_whitelist") or []
-        return [str(p) for p in cfg_wl if p]
+        wl = [str(p) for p in cfg_wl if p]
+        return list(dict.fromkeys(pinned + wl)) if pinned else wl
 
     def _get_replacing_pair(self) -> str:
         if self._is_backtesting():
@@ -1652,6 +1679,9 @@ class DcaTpBotBase(IStrategy):
         return ""
 
     def _is_pair_in_whitelist(self, pair: str) -> bool:
+        # 手选常驻白名单恒视为白名单成员（不依赖扫描/换币）
+        if pair in (self._pinned_pairs() or []):
+            return True
         # 扫描锁期间由门禁 1 统一拦截；扫描结束后完全以最新有效白名单为准（允许重新选中刚平仓的币）
         wl = self._get_effective_whitelist()
         if not wl:

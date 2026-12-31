@@ -471,6 +471,23 @@ class ConfigService:
         pairs = [
             pair for pair in pairs if isinstance(pair, str) and pair
         ]
+        # 多因子手选常驻白名单（仅做多非对冲网格）：始终并入 pair_whitelist，
+        # 保证 freqtrade 订阅并分析这些交易对（否则策略收不到其行情）。
+        if strategy_type == "grid" and pair_sel == "scanner" and side == "long":
+            grid_params = (
+                (strategy_params or {}).get("grid")
+                if isinstance(strategy_params, dict)
+                else None
+            )
+            if not isinstance(grid_params, dict):
+                grid_params = strategy_params if isinstance(strategy_params, dict) else {}
+            if not bool((grid_params or {}).get("hedge_mode")):
+                raw_pinned = (grid_params or {}).get("pinned_pairs")
+                if isinstance(raw_pinned, (list, tuple)):
+                    for item in raw_pinned:
+                        name = item.get("name") if isinstance(item, dict) else item
+                        if isinstance(name, str) and name and name not in pairs:
+                            pairs.append(name)
         if not pairs and pair_sel == "hedge":
             # 对冲模式白名单由 hedge_group_whitelist_{组} 快照动态下发，但
             # freqtrade StaticPairList 仍需至少一个交易对才能启动。优先用组
@@ -654,6 +671,17 @@ class ConfigService:
             raise ValueError(f"Bot {bot_id} not found")
 
         # 2. 由 DB 记录重建完整 payload（保留选币模式/风控/账户/extraConfig 等字段）
+        # 手选常驻白名单（做多非对冲网格）永不因换币被移出配置白名单
+        bot_grid = ((bot.get("gridConfig") or {}).get("grid") or {})
+        if side == "long" and not bool(bot_grid.get("hedge_mode")):
+            raw_pinned = bot_grid.get("pinned_pairs")
+            if isinstance(raw_pinned, (list, tuple)):
+                merged = list(new_pairs or [])
+                for item in raw_pinned:
+                    name = item.get("name") if isinstance(item, dict) else item
+                    if isinstance(name, str) and name and name not in merged:
+                        merged.append(name)
+                new_pairs = merged
         bot_for_payload = dict(bot)
         bot_for_payload["pair"] = new_pairs
         bot_data = ConfigService.build_payload_from_bot(bot_for_payload)

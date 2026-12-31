@@ -27,6 +27,71 @@ def _scanner_target_count(bot: dict, direction: str) -> int:
     return 0
 
 
+def _grid_pinned_pairs_for_data(data: dict, side: str = "long") -> list:
+    """从保存 payload 中取多因子手选常驻白名单（仅做多非对冲网格生效）。"""
+    base = data.get("base") or {}
+    grid = ((data.get("gridConfig") or {}).get("grid") or {})
+    if base.get("strategyType") != "grid" or bool(grid.get("hedge_mode")):
+        return []
+    if side != "long":
+        return []
+    raw = grid.get("pinned_pairs")
+    pairs = []
+    if isinstance(raw, (list, tuple)):
+        for item in raw:
+            name = item.get("name") if isinstance(item, dict) else item
+            if isinstance(name, str) and name.strip() and name.strip() not in pairs:
+                pairs.append(name.strip())
+    return pairs
+
+
+def _normalize_pinned_pairs(data: dict) -> dict:
+    """归一化多因子手选常驻白名单（grid.pinned_pairs）。
+
+    仅做多、非对冲的多因子网格保留该字段；其它模式清空，保证实盘/回测一致。
+    """
+    base = data.get("base") or {}
+    grid_config = data.get("gridConfig")
+    if not isinstance(grid_config, dict):
+        return data
+    grid = grid_config.get("grid")
+    if not isinstance(grid, dict):
+        grid = dict(grid_config) if grid_config else {}
+        grid_config["grid"] = grid
+    pairs = _grid_pinned_pairs_for_data(data)
+    is_scanner = (
+        str(base.get("pairSelectionMode") or "").lower() == "scanner"
+        or bool(grid.get("smart_range_mode"))
+    )
+    if not (
+        base.get("strategyType") == "grid"
+        and is_scanner
+        and not bool(grid.get("hedge_mode"))
+        and bool(base.get("enableLong", True))
+    ):
+        pairs = []
+    grid["pinned_pairs"] = pairs
+    return data
+
+
+def _validate_pinned_pairs(data: dict):
+    """手选常驻白名单校验：数量不得超过最大持仓数。"""
+    base = data.get("base") or {}
+    grid = ((data.get("gridConfig") or {}).get("grid") or {})
+    pairs = grid.get("pinned_pairs") or []
+    if not pairs:
+        return
+    try:
+        max_open = max(1, int(base.get("maxOpenTrades") or 1))
+    except (TypeError, ValueError):
+        max_open = 1
+    if len(pairs) > max_open:
+        raise HTTPException(
+            400,
+            f"手选常驻交易对数量 {len(pairs)} 超过最大持仓数 {max_open}",
+        )
+
+
 def _initialize_empty_scanner_whitelist(bot_id: int, data: dict):
     """Keep the runtime whitelist aligned with an empty/non-empty scanner configuration."""
     base = data.get("base") or {}
@@ -34,6 +99,7 @@ def _initialize_empty_scanner_whitelist(bot_id: int, data: dict):
         return
 
     is_empty = not base.get("pair")
+    pinned_long = _grid_pinned_pairs_for_data(data, "long")
     for side, enabled in (
         ("long", base.get("enableLong")),
         ("short", base.get("enableShort")),
@@ -41,7 +107,11 @@ def _initialize_empty_scanner_whitelist(bot_id: int, data: dict):
         if enabled:
             key = f"grid_whitelist_state_{bot_id}_{side}"
             if is_empty:
-                ConfigManager.set_bot_kv(key, {"whitelist": []})
+                seed = list(pinned_long) if side == "long" else []
+                ConfigManager.set_bot_kv(key, {
+                    "whitelist": seed,
+                    "pinned_pairs": seed,
+                })
             else:
                 state = ConfigManager.get_bot_kv(key)
                 if isinstance(state, dict) and state.get("whitelist") == []:
@@ -176,6 +246,7 @@ def _normalize_manual_grid_config(data: dict) -> dict:
     grid["total_margin_limit_enable"] = False
     grid["hedge_mode"] = False
     grid.pop("smart_range_mode", None)
+    grid.pop("pinned_pairs", None)
     for key in (
         "hedge_side", "hedge_group", "hedge_peer_id", "hedge_joint_switch",
         "hedge_tp_switch", "hedge_pair_tp_switch", "hedge_portfolio_tp_switch",

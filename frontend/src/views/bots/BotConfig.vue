@@ -81,6 +81,8 @@
             :is-scanner="isScannerLikeMode"
             :hedge-mode="isHedgeMode"
             :max-open-trades="botBaseInfo.maxOpenTrades || 1"
+            :pair-options="pairOptions"
+            :pair-option-label="pairOptionLabel"
             @save="handleSaveStrategy"
             @timeframe-change="onTimeframeChange"
             @min-capital-change="onMinCapitalChange"

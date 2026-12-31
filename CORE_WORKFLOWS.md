@@ -186,6 +186,7 @@ Strategy processes and the backend coordinate through `bot_kv` (`bots.py: dynami
 - Empty-whitelist startup is allowed when: `pairSelectionMode == "scanner"`, a target count is set for every enabled direction, `dynamic_whitelist` is enabled, and the refresh interval is > 0 (`BotPayload._check_scanner` in `api/bots.py`). `bot_validation._initialize_empty_scanner_whitelist` resets `grid_whitelist_state_*` to `{"whitelist": []}` so the bootstrap pair cannot trade until the scanner publishes real pairs.
 - DCA and grid share the same endpoint and lock mechanism; only the config switch location and range calculation differ.
 - Hedge groups share one hedge scoreboard and rotate both legs in sync; with joint take-profit switching enabled, both legs switch pairs together after a joint close.
+- **Multi-factor pinned whitelist (`gridConfig.grid.pinned_pairs`, long-only non-hedge grid)**: user-selected pairs always occupy `maxOpenTrades` slots (`scan capacity = maxOpenTrades - len(pinned)`), are merged into generated `exchange.pair_whitelist` and prefetched ranges, and are passed as `pinned` to `evolve_whitelist` (both live and backtest mirror) so they are never evicted/replaced. In `GridBotBase` they bypass score admission, entry trend/EMA/daily veto, close-swap removal and scan lock; risk gates and add-position trend gates still apply. On flat close they stay in the whitelist; with `restart_after_all_tp` enabled they get a reentry marker that bypasses range and first-entry position filters (same as hedge reentry).
 
 ---
 

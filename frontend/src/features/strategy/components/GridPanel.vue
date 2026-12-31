@@ -644,6 +644,33 @@
           </el-form-item>
         </div>
 
+        <!-- 多因子手选常驻白名单（仅做多非对冲） -->
+        <div v-if="isScanner && !isHedgeMode && direction !== 'short'" class="form-row">
+          <el-form-item label="手选常驻" class="form-item-full">
+            <el-select
+              v-model="pinnedPairsModel"
+              multiple
+              filterable
+              collapse-tags
+              collapse-tags-tooltip
+              :multiple-limit="Math.max(1, Number(maxOpenTrades) || 1)"
+              placeholder="手动选择常驻做多交易对（占用槽位，不参与评分/换币）"
+              style="width: 100%"
+            >
+              <el-option
+                v-for="p in pairOptions"
+                :key="p.name || p"
+                :label="pairOptionLabel ? pairOptionLabel(p.name || p) : (p.name || p)"
+                :value="p.name || p"
+              />
+            </el-select>
+            <span class="inline-field__hint" style="margin-top: 4px;">
+              手选交易对恒占槽位、豁免评分/淘汰/入场趋势过滤，平仓后留在白名单；
+              「网格平仓后入场」开启时平仓后立即重开（绕过区间与首仓位置过滤）。
+            </span>
+          </el-form-item>
+        </div>
+
         <!-- 行2（多因子非对冲）：平仓换币 -->
         <div v-if="isScanner && !isHedgeMode" class="form-row">
           <el-form-item label="平仓换币" class="form-item-half">
@@ -910,9 +937,19 @@ const props = defineProps({
   hedgeMode: { type: Boolean, default: false },
   botId: { type: [Number, String], default: null },
   maxOpenTrades: { type: Number, default: 1 },
+  pairOptions: { type: Array, default: () => [] },
+  pairOptionLabel: { type: Function, default: null },
 })
 
 const isHedgeMode = computed(() => props.hedgeMode)
+const pinnedPairsModel = computed({
+  get: () => (Array.isArray(props.config?.grid?.pinned_pairs) ? props.config.grid.pinned_pairs : []),
+  set: (v) => {
+    const g = props.config?.grid
+    if (!g) return
+    g.pinned_pairs = Array.isArray(v) ? v.filter(Boolean) : []
+  },
+})
 
 // 对冲定时换币：以 dynamic_whitelist_interval_hours > 0 表示开启，0 表示关闭
 const lastHedgeTimedSwapHours = ref(2)

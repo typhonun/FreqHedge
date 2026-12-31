@@ -79,8 +79,15 @@ def _scanner_selection_identity(scanner) -> dict:
         except (TypeError, ValueError):
             return default
 
+    pinned_pairs = []
+    for item in (scanner.get("pinned_pairs") or []):
+        name = item.get("name") if isinstance(item, dict) else item
+        if isinstance(name, str) and name and name not in pinned_pairs:
+            pinned_pairs.append(name)
+
     return {
         "hedge_mode": bool(scanner.get("hedge_mode", False)),
+        "pinned_pairs": sorted(pinned_pairs),
         "scanner_enabled": bool(scanner.get("scanner_enabled", False)),
         "dynamic_whitelist": bool(scanner.get("dynamic_whitelist", False)),
         "dynamic_whitelist_interval_hours": _float("dynamic_whitelist_interval_hours"),
@@ -225,6 +232,14 @@ def _scanner_manifest_context(
     exchange_name = "binance"
     data_dir = _get_data_dir(exchange_name, trading_mode)
     scanner = _scanner_config(bot, side) or {}
+    if not bool(scanner.get("hedge_mode")) and str(side).lower() == "long":
+        pinned_candidates = []
+        for item in (scanner.get("pinned_pairs") or []):
+            name = item.get("name") if isinstance(item, dict) else item
+            if isinstance(name, str) and name and name not in pinned_candidates:
+                pinned_candidates.append(name)
+        if pinned_candidates:
+            pairs = list(dict.fromkeys(list(pairs) + pinned_candidates))
     scanner_identity = _scanner_selection_identity(scanner)
     settings = _scanner_filter_settings(bot, side) or {}
     data_signature = []
@@ -885,6 +900,12 @@ def _precompute_historical_scanner(
     settings = _scanner_filter_settings(bot, side) or {}
     hedge = bool(scanner.get("hedge_mode"))
     direction = "SHORT" if side == "short" else "LONG"
+    pinned_pairs = []
+    if not hedge and side == "long":
+        for item in (scanner.get("pinned_pairs") or []):
+            name = item.get("name") if isinstance(item, dict) else item
+            if isinstance(name, str) and name and name not in pinned_pairs:
+                pinned_pairs.append(name)
     # 非对冲（普通/最优）逐 cutoff 统一存分数表（按分数降序，top score_keep），
     # 白名单由策略侧按实盘同口径逐步累积演化；容量统一为 maxOpenTrades
     accumulate = bool(scanner.get("scanner_accumulate")) and not hedge
@@ -892,14 +913,17 @@ def _precompute_historical_scanner(
         if hedge:
             whitelist_cap = 1
         else:
-            whitelist_cap = max(1, int(bot.get("maxOpenTrades") or 1))
-            # 与实盘/策略侧同口径：多因子候选池容量 = 最大持仓数 × 3
+            slot_cap = max(1, int(bot.get("maxOpenTrades") or 1))
+            pinned_count = len(pinned_pairs)
+            scan_slots = max(0, slot_cap - pinned_count)
+            whitelist_cap = pinned_count + scan_slots
+            # 与实盘/策略侧同口径：多因子扫描候选池 = 剩余扫描槽位 × 3
             if bool(scanner.get("dynamic_whitelist") or scanner.get("scanner_enabled")):
                 try:
                     mult = int(float(scanner.get("signal_candidate_pool_mult", 3) or 3))
                 except (TypeError, ValueError):
                     mult = 3
-                whitelist_cap *= max(1, min(10, mult))
+                whitelist_cap = pinned_count + scan_slots * max(1, min(10, mult))
     except (TypeError, ValueError):
         whitelist_cap = 1
     score_keep = max(8, whitelist_cap * 2) if not hedge else 0
@@ -1007,6 +1031,13 @@ def _precompute_historical_scanner(
             "optimal_min_score", "score_keep", "accumulate",
         )
     }
+    # 手选常驻白名单只影响白名单演化/数据下载集合，不参与选币评分；
+    # 从评分缓存身份中剔除，改 pinned 不触发全市场评分重算。
+    if isinstance(score_identity.get("scanner"), dict):
+        score_identity["scanner"] = {
+            k: v for k, v in score_identity["scanner"].items()
+            if k != "pinned_pairs"
+        }
     score_identity["version"] = 8
     store_identity = selection_identity if hedge else score_identity
     selection_store_path = _selection_store_path(store_identity)
@@ -1357,6 +1388,8 @@ def _precompute_historical_scanner(
             )
         # 非对冲 selected 为 {symbol: score} dict，update 取键即得币种集合
         selected_union.update(selected)
+    # 手选常驻白名单恒纳入入选并集（保证数据下载与回测配置白名单包含 pinned）
+    selected_union.update(pinned_pairs)
     if not selected_union:
         raise HTTPException(
             400,
@@ -1389,6 +1422,7 @@ def _precompute_historical_scanner(
             else 0
         ),
         "selected_union": sorted(selected_union),
+        "pinned_pairs": list(pinned_pairs),
         "snapshot_count": len(snapshots),
         "snapshot_path": str(snapshots_path),
         "market_cap_filter": (

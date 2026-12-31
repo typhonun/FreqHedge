@@ -188,6 +188,32 @@ export function useBotSaveFlow(deps) {
       }
     }
 
+    if (strategyType.value === 'grid' && strategyConfig.grid) {
+      const g = strategyConfig.grid
+      const dir = String(botBaseInfo.value.direction || '').toLowerCase()
+      const keepPinned = (
+        pairSelectMode.value === 'scanner'
+        && dir !== 'short'
+        && !isHedgeMode.value
+      )
+      if (keepPinned) {
+        const raw = Array.isArray(g.pinned_pairs) ? g.pinned_pairs : []
+        const seen = new Set()
+        const cleaned = []
+        for (const item of raw) {
+          const name = typeof item === 'string' ? item : (item && item.name)
+          if (name && !seen.has(name)) {
+            seen.add(name)
+            cleaned.push(name)
+          }
+        }
+        const maxOpen = Math.max(1, Number(botBaseInfo.value.maxOpenTrades) || 1)
+        g.pinned_pairs = cleaned.slice(0, maxOpen)
+      } else {
+        delete g.pinned_pairs
+      }
+    }
+
     if (pairSelectMode.value === 'hedge' && strategyConfig.grid) {
       strategyConfig.grid.dynamic_whitelist = true
       strategyConfig.grid.pair_tp_enabled = false
@@ -457,6 +483,19 @@ export function useBotSaveFlow(deps) {
     if (!botBaseInfo.value.maxOpenTrades || botBaseInfo.value.maxOpenTrades < 1) {
       ElMessage.warning('最大持仓数至少为 1')
       return false
+    }
+    if (
+      strategyType.value === 'grid'
+      && pairSelectMode.value === 'scanner'
+      && !isHedgeMode.value
+      && botBaseInfo.value.direction !== 'short'
+    ) {
+      const pinned = strategyConfig.grid?.pinned_pairs
+      const pinnedCount = Array.isArray(pinned) ? pinned.length : 0
+      if (pinnedCount > Number(botBaseInfo.value.maxOpenTrades)) {
+        ElMessage.warning(`手选常驻交易对数量（${pinnedCount}）不能超过最大持仓数（${botBaseInfo.value.maxOpenTrades}）`)
+        return false
+      }
     }
     if (!['long', 'short', 'both'].includes(botBaseInfo.value.direction)) {
       ElMessage.warning('请选择方向')

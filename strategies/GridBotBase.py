@@ -681,6 +681,7 @@ class GridBotBase(DcaTpBotBase):
         self._pending_add = {}  # {trade_id: {"idx": list, "timestamp": float}}
         self._full_reduce_retry_after = {}  # {trade_id: unix timestamp}
         self._hedge_reentry_pending = {}  # {pair: {"ts": unix}} 对冲一腿 grid_reduce_full 后立即重开标记
+        self._pinned_reentry_pending = {}  # {pair: {"ts": unix}} 手选常驻白名单平仓后立即重开标记
         self._hedge_ready_published = {}  # {pair: candle_str} 对冲本腿入场就绪已发布 K 线
         self._time_stop_active = {}  # {trade_id: "grid_time_stop" | "hedge_adverse_timeout"}
         self._margin_limit_active = {}  # {pair: set(['pair','total'])} 保证金占用限制命中状态（用于限频日志）
@@ -3887,6 +3888,56 @@ class GridBotBase(DcaTpBotBase):
             return True
         return False
 
+    def _pinned_pairs(self) -> list:
+        """多因子手选常驻白名单（仅做多、非对冲的多因子网格生效）。"""
+        g = self._grid_cfg() or {}
+        if bool(g.get("hedge_mode")) or bool(getattr(self, "_is_short", False)):
+            return []
+        if not (g.get("dynamic_whitelist") or g.get("scanner_enabled") or g.get("smart_range_mode")):
+            return []
+        pairs = []
+        for item in (g.get("pinned_pairs") or []):
+            name = item.get("name") if isinstance(item, dict) else item
+            if isinstance(name, str) and name and name not in pairs:
+                pairs.append(name)
+        return pairs
+
+    def _is_pinned_pair(self, pair) -> bool:
+        return bool(pair) and str(pair) in (self._pinned_pairs() or [])
+
+    def _pinned_reentry_enabled(self) -> bool:
+        return bool((self._grid_cfg() or {}).get("restart_after_all_tp", False))
+
+    def _mark_pinned_reentry(self, pair, current_time=None):
+        if not self._pinned_reentry_enabled() or not pair:
+            return
+        try:
+            ts = current_time.timestamp() if hasattr(current_time, "timestamp") else time.time()
+        except Exception:
+            ts = time.time()
+        self._pinned_reentry_pending[str(pair)] = {"ts": float(ts)}
+
+    def _pinned_reentry_pending_for(self, pair, current_time=None) -> bool:
+        pair_key = str(pair or "")
+        info = self._pinned_reentry_pending.get(pair_key)
+        if not info:
+            return False
+        try:
+            now = (
+                current_time.timestamp() if hasattr(current_time, "timestamp")
+                else time.time()
+            )
+        except Exception:
+            now = time.time()
+        ts = float((info or {}).get("ts") or 0.0)
+        if ts <= 0 or now - ts > 1800:
+            self._pinned_reentry_pending.pop(pair_key, None)
+            return False
+        return True
+
+    def _clear_pinned_reentry(self, pair):
+        self._pinned_reentry_pending.pop(str(pair or ""), None)
+
     def _close_swap_enabled(self) -> bool:
         """平仓换币开关：平仓 flat 后是否立即全池扫描补位（默认开启）。"""
         return bool((self._grid_cfg() or {}).get("close_swap_enabled", True))
@@ -4172,6 +4223,9 @@ class GridBotBase(DcaTpBotBase):
         pair = str(pair or "")
         if not pair:
             return False
+        # 手选常驻白名单平仓后不移出
+        if getattr(self, "_is_pinned_pair", lambda _p: False)(pair):
+            return False
         if self._is_backtesting():
             removed = False
             wl = getattr(self, "_historical_universe_whitelist", None)
@@ -4235,16 +4289,31 @@ class GridBotBase(DcaTpBotBase):
                 return True
         return False
 
-    def _on_flat_maybe_scan(self, trade, current_time=None):
+    def _on_flat_maybe_scan(self, trade, current_time=None, time_stop_exit: bool = False):
         """平仓完全 flat 后的统一入口（实盘/回测同口径）。
 
         多因子网格模式：
         1) 无条件把 closed_pair 移出白名单成员（不等扫描）；
         2) 「平仓换币」开启 → 立即全池扫描补位；关闭 → 只移出不补位，
            等待后续开仓信号/定向补扫自然补位。
+        手选常驻白名单（pinned）：平仓后保留白名单、不触发换币；启用
+        restart_after_all_tp 时打立即重开标记（时间止损/整体止损除外）。
         其他模式（对冲/非多因子）沿用原 _trigger_dynamic_whitelist_scan 行为。"""
         pair = getattr(trade, "pair", "") or ""
         if self._is_multifactor_grid():
+            if getattr(self, "_is_pinned_pair", lambda _p: False)(pair):
+                logger.info(
+                    f"{GRID_TAG} [{pair}] 手选常驻白名单平仓：保留白名单、不触发换币"
+                )
+                if (
+                    getattr(self, "_pinned_reentry_enabled", lambda: False)()
+                    and not time_stop_exit
+                    and not self._get_bool(trade, "grid_stopped", False)
+                ):
+                    getattr(self, "_mark_pinned_reentry", lambda *a, **k: None)(
+                        pair, current_time
+                    )
+                return
             self._remove_pair_from_whitelist(pair)
             if self._close_swap_enabled():
                 self._trigger_dynamic_whitelist_scan(trade, current_time=current_time)
@@ -5244,6 +5313,13 @@ class GridBotBase(DcaTpBotBase):
                 # 对冲：所有有效区间K线都发信号，由 confirm_trade_entry 统一做
                 # 共享动态区间/追踪平移/补腿重锚门禁（实盘/回测一致）。
                 signal_mask = valid_bounds
+            elif (
+                getattr(self, "_is_pinned_pair", lambda _p: False)(pair)
+                and bool((self._grid_cfg() or {}).get("restart_after_all_tp", False))
+            ):
+                # 手选常驻白名单 + 平仓后入场：全区间发信号，由 confirm 校验 reentry 标记
+                # （实盘/回测同口径：平仓后立即重开可绕过区间与首仓位置过滤）。
+                signal_mask = valid_bounds
             elif self._is_backtesting() and self._hedge_immediate_reentry_enabled():
                 # 回测向量化：区间内多空都发信号（由 confirm 校验区间/立即重开标记）；
                 # 区间外只发顺势一侧（下破只发空、上破只发多），保证平仓腿在区间外
@@ -5271,6 +5347,21 @@ class GridBotBase(DcaTpBotBase):
                     else:
                         dataframe.loc[last_idx, col_long] = 1
                     dataframe.loc[last_idx, "enter_tag"] = "grid_hedge_reentry"
+            # 实盘：手选常驻白名单平仓后，若启用网格平仓后入场则下一根K线立即重开
+            if (
+                pair
+                and not self._is_backtesting()
+                and getattr(self, "_is_pinned_pair", lambda _p: False)(pair)
+                and getattr(self, "_pinned_reentry_enabled", lambda: False)()
+            ):
+                last_date = dataframe.iloc[-1].get("date") if len(dataframe) else None
+                if getattr(self, "_pinned_reentry_pending_for", lambda *a, **k: False)(pair, last_date):
+                    last_idx = dataframe.index[-1]
+                    if self._is_short:
+                        dataframe.loc[last_idx, col_short] = 1
+                    else:
+                        dataframe.loc[last_idx, col_long] = 1
+                    dataframe.loc[last_idx, "enter_tag"] = "grid_pinned_reentry"
             return dataframe
 
         count = self._cfg_int(g, "grid_count", 0)
@@ -5369,6 +5460,7 @@ class GridBotBase(DcaTpBotBase):
         try:
             g = self._grid_cfg()
             _dbg = _os.environ.get("GRID_CONFIRM_DEBUG") == "1"
+            is_pinned = bool(getattr(self, "_is_pinned_pair", lambda _p: False)(pair))
             if self._is_backtesting() and self._historical_scanner_enabled():
                 if not self._historical_pair_allowed(pair, current_time):
                     # 回测与实盘同口径：候选池外信号触发定向补扫（下一根 K 生成新快照）
@@ -5384,8 +5476,9 @@ class GridBotBase(DcaTpBotBase):
                         logger.info(f"{GRID_TAG} [DBG] {pair} side={side} 拒绝: historical_pair_allowed=False t={current_time}")
                     return False
             # ★ 门禁 1：动态白名单扫描/配置生效期间，或对冲换币挂起期间，禁止新开仓
+            # 手选常驻白名单不参与换币，豁免扫描锁（仍受风控门禁约束）
             if not self._is_backtesting() and self._dynamic_whitelist_enabled() and (
-                    self._is_whitelist_scanning()
+                    (not is_pinned and self._is_whitelist_scanning())
                     or self._is_hedge_switch_pending(pair)
             ):
                 self._record_entry_reject("scan_lock", pair)
@@ -5409,7 +5502,8 @@ class GridBotBase(DcaTpBotBase):
 
             # ★ 门禁 2.5：信号驱动换币准入（评分 TTL/分数门槛/保鲜/换币增益）
             # 未开启时恒放行；开启时信号出现即时判定，不再等待定时刷新。
-            if self._signal_driven_enabled():
+            # 手选常驻白名单豁免评分/信号准入（不依赖扫描信号）。
+            if self._signal_driven_enabled() and not is_pinned:
                 _step = 0.0
                 try:
                     _lb, _ub = self._runtime_grid_bounds(pair)
@@ -5493,6 +5587,13 @@ class GridBotBase(DcaTpBotBase):
             hedge_reentry = bool(
                 hedge_immediate and self._hedge_reentry_pending_for(pair, current_time)
             )
+            pinned_reentry = bool(
+                is_pinned
+                and getattr(self, "_pinned_reentry_enabled", lambda: False)()
+                and getattr(self, "_pinned_reentry_pending_for", lambda *a, **k: False)(
+                    pair, current_time
+                )
+            )
 
             open_trades = [
                 t for t in self._open_trades_cached(current_time)
@@ -5532,7 +5633,7 @@ class GridBotBase(DcaTpBotBase):
             # 一腿 grid_reduce_full 后的立即重开标记/补腿：允许在网格区间外直接重开
             # （补腿已先由共享区间 trailing/重锚把现价纳入区间）
             if not pure_hedge_entry_range_ok(
-                hedge_reentry or hedge_repair, lower, upper, rate
+                hedge_reentry or hedge_repair or pinned_reentry, lower, upper, rate
             ):
                 self._record_entry_reject("range", pair)
                 if _dbg:
@@ -5541,7 +5642,7 @@ class GridBotBase(DcaTpBotBase):
 
             # ★ 多因子首仓入场位置过滤：做多只在区间中下部、做空只在区间中上部，
             # 避免 immediate「选对即开」在高位接刀/低位追空（实盘/回测同口径）
-            if self._is_multifactor_grid() and not (hedge_reentry or hedge_repair):
+            if self._is_multifactor_grid() and not (hedge_reentry or hedge_repair or pinned_reentry):
                 _max_long, _min_short = self._entry_position_limits()
                 _pos_ok, _pos = pure_entry_position_ok(
                     bool(self._is_short), lower, upper, rate,
@@ -5613,7 +5714,8 @@ class GridBotBase(DcaTpBotBase):
                 return False
 
             # 对冲成对开仓模式：跳过腿方向性入场过滤，避免一侧被过滤导致长期裸腿
-            if not self._hedge_entry_filter_bypass():
+            # 手选常驻白名单：豁免趋势/EMA/日线入场 veto（加仓趋势闸门仍保留）
+            if not self._hedge_entry_filter_bypass() and not is_pinned:
                 # ★ 趋势过滤（入场侧）：与加仓暂停共用同一 4h 动量判定与动态阈值，
                 #   做空遇暴涨/做多遇暴跌时拒绝开新仓；限频日志防刷屏。
                 entry_paused, entry_reason = self._check_trend_pause(pair, current_time)
@@ -5689,6 +5791,8 @@ class GridBotBase(DcaTpBotBase):
             if not kwargs.get("_hedge_probe"):
                 self._last_candle_str[pair] = candle_str
             self._clear_pair_entry_status(str(pair))
+            if is_pinned:
+                getattr(self, "_clear_pinned_reentry", lambda *a, **k: None)(pair)
             return True
         except Exception:
             if _os.environ.get("GRID_CONFIRM_DEBUG") == "1":
@@ -6972,7 +7076,10 @@ class GridBotBase(DcaTpBotBase):
                             f"触发动态白名单扫描 | "
                             f"closed_pair={trade.pair}"
                         )
-                        self._on_flat_maybe_scan(trade, current_time=current_time)
+                        self._on_flat_maybe_scan(
+                            trade, current_time=current_time,
+                            time_stop_exit=is_time_stop_exit,
+                        )
                 else:
                     logger.warning(
                         f"{GRID_TAG} 碎片尾仓整笔平仓已提交，但暂未确认完全 flat | "

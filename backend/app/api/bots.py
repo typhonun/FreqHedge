@@ -21,6 +21,8 @@ from app.services.bot_validation import (
     _normalize_grid_trend_filter,
     _normalize_scanner_direction_targets,
     _normalize_manual_grid_config,
+    _normalize_pinned_pairs,
+    _validate_pinned_pairs,
     _clear_manual_grid_kv,
     _seed_hedge_group_whitelist,
     _validate_grid_capital,
@@ -312,10 +314,17 @@ async def get_bot(bot_id: int):
 
 @router.post("")
 async def create_bot(payload: BotPayload):
-    data = _normalize_scanner_direction_targets(_normalize_grid_trend_filter(_normalize_manual_grid_config(payload.model_dump())))
+    data = _normalize_pinned_pairs(
+        _normalize_scanner_direction_targets(
+            _normalize_grid_trend_filter(
+                _normalize_manual_grid_config(payload.model_dump())
+            )
+        )
+    )
 
     # ★ 调用网格资金校验
     _validate_grid_capital(data)
+    _validate_pinned_pairs(data)
     _validate_pair_direction_unique(data)
 
     bot = BotManager.create(data)
@@ -336,11 +345,18 @@ async def create_bot(payload: BotPayload):
 
 @router.put("/{bot_id}")
 async def update_bot(bot_id: int, payload: BotPayload):
-    data = _normalize_scanner_direction_targets(_normalize_grid_trend_filter(_normalize_manual_grid_config(payload.model_dump())))
+    data = _normalize_pinned_pairs(
+        _normalize_scanner_direction_targets(
+            _normalize_grid_trend_filter(
+                _normalize_manual_grid_config(payload.model_dump())
+            )
+        )
+    )
     previous_bot = BotManager.get(bot_id)
 
     # ★ 调用网格资金校验
     _validate_grid_capital(data)
+    _validate_pinned_pairs(data)
     _validate_pair_direction_unique(data, exclude_bot_id=bot_id)
 
     previous_row = BotManager.snapshot_bot_row(bot_id)
@@ -500,6 +516,22 @@ async def hedge_group_status(bot_id: int):
     return _build_hedge_group_status(bot)
 
 
+def _grid_pinned_pairs(grid_cfg: dict, side: str = "long") -> list:
+    """多因子手选常驻白名单（仅做多非对冲网格生效）。"""
+    if not isinstance(grid_cfg, dict) or bool(grid_cfg.get("hedge_mode")):
+        return []
+    if side != "long":
+        return []
+    raw = grid_cfg.get("pinned_pairs")
+    pairs = []
+    if isinstance(raw, (list, tuple)):
+        for item in raw:
+            name = item.get("name") if isinstance(item, dict) else item
+            if isinstance(name, str) and name.strip() and name.strip() not in pairs:
+                pairs.append(name.strip())
+    return pairs
+
+
 @router.get("/{bot_id}/whitelist-status")
 async def whitelist_status(bot_id: int, side: str = "long"):
     """多因子动态白名单运行态：有效白名单/是否扫描中/上次成功时间/最近一次扫描失败原因/
@@ -525,6 +557,10 @@ async def whitelist_status(bot_id: int, side: str = "long"):
     if str(bot.get("strategyType") or "") == "grid":
         grid_cfg = ((bot.get("gridConfig") or {}).get("grid") or {})
     is_hedge = bool(grid_cfg.get("hedge_mode"))
+    pinned = _grid_pinned_pairs(grid_cfg, side)
+    pinned_set = set(pinned)
+    if pinned:
+        wl = list(dict.fromkeys(pinned + wl))
     try:
         max_open = max(1, int(bot.get("maxOpenTrades") or 1))
     except (TypeError, ValueError):
@@ -564,10 +600,14 @@ async def whitelist_status(bot_id: int, side: str = "long"):
         rec = pair_rej.get(p) if isinstance(pair_rej, dict) else None
         reject_reason = rec.get("reason") if isinstance(rec, dict) else None
         reject_at = rec.get("at") if isinstance(rec, dict) else None
+        is_pinned = p in pinned_set
         if p in open_pairs:
             status, reason = "holding", "holding"
         elif full:
             status, reason = "waiting", "slot_full"
+        elif is_pinned:
+            # 手选常驻白名单豁免评分准入，只需等待信号/风控
+            status, reason = ("waiting", str(reject_reason)) if reject_reason else ("waiting", "waiting_signal")
         elif sc is None:
             status, reason = "waiting", "no_score"
         elif min_score is not None and sc < min_score:
@@ -583,9 +623,11 @@ async def whitelist_status(bot_id: int, side: str = "long"):
             "score": sc,
             "min_score": min_score,
             "reject_at": reject_at,
+            "pinned": is_pinned,
         })
     return {
         "whitelist": wl,
+        "pinned_pairs": pinned,
         "scanning": scanning,
         "applied_at": state.get("applied_at"),
         "error": lock.get("error"),
@@ -788,6 +830,15 @@ async def dynamic_whitelist_scan(bot_id: int, payload: DynamicWhitelistRequest):
             except Exception:
                 pass
 
+        # 手选常驻白名单（做多非对冲多因子）：恒在基线，不参与换币/淘汰
+        pinned_pairs = (
+            _grid_pinned_pairs(grid_config, side)
+            if strategy_type == "grid" and not is_hedge_grid
+            else []
+        )
+        if pinned_pairs:
+            baseline = list(dict.fromkeys(pinned_pairs + baseline))
+
         # 3) 扫描器过滤参数（TopN）：grid 读 gridConfig.grid，DCA 读对应方向 pair_switch
         scanner = GridScanner()
         if strategy_type == "grid":
@@ -824,11 +875,14 @@ async def dynamic_whitelist_scan(bot_id: int, payload: DynamicWhitelistRequest):
             stale_counts = {}
 
         try:
-            whitelist_cap = max(1, int(bot.get("maxOpenTrades") or 1))
+            slot_cap = max(1, int(bot.get("maxOpenTrades") or 1))
         except (TypeError, ValueError):
-            whitelist_cap = 1
-        # 信号驱动换币（多因子模式）：候选池放大为 maxOpenTrades × 3（内部常量），
-        # 与回测 _historical_whitelist_cap 同口径；候选池外的信号经定向补扫补齐
+            slot_cap = 1
+        pinned_count = len(pinned_pairs)
+        scan_slots = max(0, slot_cap - pinned_count)
+        whitelist_cap = slot_cap
+        # 信号驱动换币（多因子模式）：扫描候选池 = 剩余扫描槽位 × pool_mult（默认 3），
+        # 与回测 _historical_whitelist_cap 同口径；pinned 占用的槽位不计入扫描容量。
         try:
             _sd_grid = grid_config if isinstance(grid_config, dict) else {}
             _sd_mf = (not bool(_sd_grid.get("hedge_mode"))) and bool(
@@ -837,7 +891,7 @@ async def dynamic_whitelist_scan(bot_id: int, payload: DynamicWhitelistRequest):
             if _sd_mf:
                 _pool_mult = int(float(_sd_grid.get("signal_candidate_pool_mult", 3) or 3))
                 _pool_mult = max(1, min(10, _pool_mult))
-                whitelist_cap = whitelist_cap * _pool_mult
+                whitelist_cap = pinned_count + scan_slots * _pool_mult
         except (TypeError, ValueError):
             pass
         # 每轮新增/替换数量已内部化：0 表示自动（普通 min(3, cap)）；
@@ -1008,6 +1062,7 @@ async def dynamic_whitelist_scan(bot_id: int, payload: DynamicWhitelistRequest):
                 evict_hysteresis=evict_hysteresis,
                 evict_stale_rounds=evict_stale_rounds,
                 stale_counts=stale_counts,
+                pinned=pinned_pairs,
             )
             # 换币成本门（非对冲多因子）：不满足最小增益则原地保留原白名单
             if swap_min_gain > 0 and added_pairs:
@@ -1058,7 +1113,8 @@ async def dynamic_whitelist_scan(bot_id: int, payload: DynamicWhitelistRequest):
                 str(grid_config.get("smart_range_mode", "moderate")).lower(), 30
             )
             baseline_set = set(baseline)
-            for p in [p for p in new_whitelist if p not in baseline_set]:
+            pinned_set = set(pinned_pairs)
+            for p in [p for p in new_whitelist if p not in baseline_set or p in pinned_set]:
                 try:
                     pair_ranges[p] = await asyncio.to_thread(scanner.get_range, p, days)
                     print(f"[API] 新币 {p} 区间: {pair_ranges[p]}")
@@ -1196,6 +1252,7 @@ async def dynamic_whitelist_scan(bot_id: int, payload: DynamicWhitelistRequest):
                 restarted = False
             ConfigManager.set_bot_kv(state_key, {
                 "whitelist": new_whitelist,
+                "pinned_pairs": pinned_pairs,
                 "new_pair": new_pair,
                 "restarted": restarted,
                 "unchanged": True,
@@ -1327,6 +1384,7 @@ async def dynamic_whitelist_scan(bot_id: int, payload: DynamicWhitelistRequest):
 
         ConfigManager.set_bot_kv(state_key, {
             "whitelist": new_whitelist,
+            "pinned_pairs": pinned_pairs,
             "new_pair": new_pair,
             "restarted": restarted,
             "scores": score_map,
