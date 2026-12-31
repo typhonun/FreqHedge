@@ -45,6 +45,24 @@ def test_acquire_blocks_until_release(monkeypatch):
         reset_backtest_semaphore_for_test()
 
 
+def test_append_log_batches_trim_and_preserves_cursor():
+    from app.services.backtest_job import MAX_LOG_LINES, get_job_logs
+
+    job = _job()
+    for i in range(MAX_LOG_LINES + 10):
+        job.append_log(f"line-{i}\n")
+    # 未达到批量阈值前保留少量超出，避免每追加一行都 O(n) 裁剪
+    assert MAX_LOG_LINES < len(job.log_lines) <= MAX_LOG_LINES + 2000
+    assert job.log_lines[-1] == f"line-{MAX_LOG_LINES + 9}\n"
+
+    for i in range(MAX_LOG_LINES + 10, MAX_LOG_LINES + 3000):
+        job.append_log(f"line-{i}\n")
+    assert len(job.log_lines) <= MAX_LOG_LINES + 2000
+    assert job.log_base > 0
+    logs = get_job_logs(job, cursor=job.log_base)
+    assert f"line-{MAX_LOG_LINES + 2999}\n" in logs["lines"]
+
+
 def test_acquire_aborts_on_cancel(monkeypatch):
     monkeypatch.setenv("DCATP_BACKTEST_JOBS", "1")
     reset_backtest_semaphore_for_test()

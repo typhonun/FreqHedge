@@ -26,6 +26,8 @@ BASE_DIR = Path(__file__).resolve().parents[2]
 FREQTRADE_DIR = BASE_DIR / "freqtrade"
 
 MAX_LOG_LINES = 20000
+# 日志超过上限后按批次裁剪，避免每追加一行都 del 头部造成 O(n) 搬移。
+_LOG_TRIM_BATCH = max(1, min(2000, MAX_LOG_LINES // 4))
 
 # 子进程超时配置（秒）
 # 可通过环境变量覆盖：
@@ -76,7 +78,7 @@ class BacktestJob:
         with self._lock:
             self.log_lines.append(line)
             overflow = len(self.log_lines) - MAX_LOG_LINES
-            if overflow > 0:
+            if overflow >= _LOG_TRIM_BATCH:
                 del self.log_lines[:overflow]
                 self.log_base += overflow
             self.log_tail = "".join(self.log_lines[-30:])

@@ -4348,14 +4348,18 @@ class GridBotBase(DcaTpBotBase):
             return "normal"
         open_count = len(self._open_trades_cached(current_time))
         if open_count < cfg["base"]:
+            self._hot_log_reset(("elastic_effective", pair))
+            self._hot_log_reset(("elastic_score", pair))
+            self._hot_log_reset(("elastic_expand", pair))
             return "normal"
 
         zombies = self._elastic_zombie_count(current_time)
         effective = cfg["base"] + min(zombies, cfg["max_expand"])
         if open_count >= effective:
-            logger.info(
+            self._hot_log_once(
+                ("elastic_effective", pair),
                 f"{GRID_TAG} [{pair}] 弹性仓位拦截：open={open_count} >= 有效上限 {effective}"
-                f"（基础 {cfg['base']} + 僵尸 {zombies}/{cfg['max_expand']}）"
+                f"（基础 {cfg['base']} + 僵尸 {zombies}/{cfg['max_expand']}）",
             )
             return "blocked"
 
@@ -4365,14 +4369,17 @@ class GridBotBase(DcaTpBotBase):
         # 扫描模式：候选分数门槛（分数不可得时不拦截，交给白名单/趋势闸门）
         score = self._elastic_candidate_score(pair)
         if score is not None and score < self._ELASTIC_SCORE_MIN:
-            logger.info(
-                f"{GRID_TAG} [{pair}] 弹性槽位扩张被分数拦截：score={score:.1f} < {self._ELASTIC_SCORE_MIN:.1f}"
+            self._hot_log_once(
+                ("elastic_score", pair),
+                f"{GRID_TAG} [{pair}] 弹性槽位扩张被分数拦截：score={score:.1f} < {self._ELASTIC_SCORE_MIN:.1f}",
             )
             return "blocked"
+        self._hot_log_reset(("elastic_score", pair))
 
-        logger.info(
+        self._hot_log_once(
+            ("elastic_expand", pair),
             f"{GRID_TAG} [{pair}] 弹性槽位扩张通过：open={open_count} 僵尸={zombies} "
-            f"有效上限={cfg['base'] + min(zombies, cfg['max_expand'])} score={score if score is not None else 'n/a'}"
+            f"有效上限={cfg['base'] + min(zombies, cfg['max_expand'])} score={score if score is not None else 'n/a'}",
         )
         return "expand"
 
@@ -5061,11 +5068,13 @@ class GridBotBase(DcaTpBotBase):
             return False
         side = "short" if self._is_short else "long"
         if pure_hedge_exposure_blocks_add(band, side, info):
-            logger.info(
+            self._hot_log_once(
+                ("hedge_exposure_add", pair, side),
                 f"{GRID_TAG} 🛡 对冲净敞口带拦截加仓 | {pair} | side={side} "
-                f"ratio={float(info.get('ratio') or 0.0):.2f} > band={band:.2f}"
+                f"ratio={float(info.get('ratio') or 0.0):.2f} > band={band:.2f}",
             )
             return True
+        self._hot_log_reset(("hedge_exposure_add", pair, side))
         return False
 
     def _grid_time_stop_cfg(self) -> dict:
@@ -5482,8 +5491,12 @@ class GridBotBase(DcaTpBotBase):
                     or self._is_hedge_switch_pending(pair)
             ):
                 self._record_entry_reject("scan_lock", pair)
-                logger.info(f"{GRID_TAG} [{pair}] 动态白名单扫描/生效中或对冲换币挂起，暂缓新开仓")
+                self._hot_log_once(
+                    ("confirm_scan_lock", pair),
+                    f"{GRID_TAG} [{pair}] 动态白名单扫描/生效中或对冲换币挂起，暂缓新开仓",
+                )
                 return False
+            self._hot_log_reset(("confirm_scan_lock", pair))
 
             # ★ 门禁 2：开仓前校验交易对是否在最新白名单内
             if not self._is_backtesting() and not self._is_pair_in_whitelist(pair):
@@ -5682,11 +5695,13 @@ class GridBotBase(DcaTpBotBase):
 
                 # 4. 名义价值不足 → 直接拒绝开仓，避免污染全局 Wallets
                 if planned_notional < min_notional:
-                    logger.warning(
+                    self._hot_log_once(
+                        ("min_notional", pair),
                         f"{GRID_TAG} [安全拦截] {pair} 计划保证金 {planned_stake:.2f} USDT "
                         f"× 真实杠杆 {lev:.2f}x（交易所上限 {real_max_leverage:.0f}x）"
                         f"= {planned_notional:.2f} 名义价值，低于交易所最低要求 {min_notional:.2f} USDT。"
-                        f"已阻止该交易对开仓，避免污染全局资金账本。"
+                        f"已阻止该交易对开仓，避免污染全局资金账本。",
+                        warn=True,
                     )
                     self._record_entry_reject("min_notional", pair)
                     return False
@@ -5694,10 +5709,12 @@ class GridBotBase(DcaTpBotBase):
                 # 5. 杠杆被降级时，额外打一条 info，方便用户看到"为什么这个币的止盈/仓位跟预期不一样"
                 target_lev = float(self.config.get("leverage", 1.0) or 1.0)
                 if lev < target_lev - 0.01:
-                    logger.warning(
+                    self._hot_log_once(
+                        ("leverage_downgrade", pair),
                         f"{GRID_TAG} [杠杆降级提示] {pair} 配置杠杆 {target_lev}x，"
                         f"但交易所实际最大 {real_max_leverage:.0f}x，将使用 {lev:.2f}x 开仓。"
-                        f"该交易对的保证金、止盈价、强平价都会按 {lev:.2f}x 重新计算。"
+                        f"该交易对的保证金、止盈价、强平价都会按 {lev:.2f}x 重新计算。",
+                        warn=True,
                     )
 
             except Exception as e:
@@ -5782,10 +5799,12 @@ class GridBotBase(DcaTpBotBase):
                 and self._hedge_shared_bounds_enabled()
             ):
                 if not self._hedge_peer_paired_entry_ok(pair, current_time, candle_str):
-                    logger.info(
-                        f"{GRID_TAG} [{pair}] side={side} 拒绝: 对侧不可入场（成对开仓）t={current_time}"
+                    self._hot_log_once(
+                        ("confirm_paired_entry", pair, side),
+                        f"{GRID_TAG} [{pair}] side={side} 拒绝: 对侧不可入场（成对开仓）t={current_time}",
                     )
                     return False
+                self._hot_log_reset(("confirm_paired_entry", pair, side))
                 self._publish_hedge_entry_readiness(pair, candle_str, True, False)
 
             if not kwargs.get("_hedge_probe"):
@@ -5890,7 +5909,7 @@ class GridBotBase(DcaTpBotBase):
                         self._set(trade, "trend_paused", True)
                         self._set(trade, "trend_paused_since", time.time())
                         self._set(trade, "reduced_since_pause", False)
-                    logger.warning(f"{GRID_TAG} {reason} | Pair={trade.pair}")
+                        logger.warning(f"{GRID_TAG} {reason} | Pair={trade.pair}")
                 # 暂停只限制加仓/重启，不能 return，否则止盈减仓也会被一起冻结。
                 trend_blocked = self._get_bool(trade, "trend_paused", False)
 
@@ -6035,10 +6054,12 @@ class GridBotBase(DcaTpBotBase):
                             if trade.pair not in _allowed_pairs and not (
                                 _is_hedge and _hedge_active and trade.pair == _hedge_active
                             ):
-                                logger.info(
-                                    f"{GRID_TAG} [{trade.pair}] 已不在历史白名单中，跳过重启"
+                                self._hot_log_once(
+                                    ("restart_not_in_wl", trade.pair),
+                                    f"{GRID_TAG} [{trade.pair}] 已不在历史白名单中，跳过重启",
                                 )
                                 return None
+                            self._hot_log_reset(("restart_not_in_wl", trade.pair))
                         except Exception:
                             pass
 
@@ -6048,8 +6069,9 @@ class GridBotBase(DcaTpBotBase):
                     if self._dynamic_whitelist_enabled() and (
                             self._is_whitelist_scanning() or self._is_hedge_switch_pending(trade.pair)
                     ):
-                        logger.info(
-                            f"{GRID_TAG} [{trade.pair}] 动态白名单扫描/生效中或对冲换币挂起，暂缓网格重启"
+                        self._hot_log_once(
+                            ("restart_scan_lock", trade.pair),
+                            f"{GRID_TAG} [{trade.pair}] 动态白名单扫描/生效中或对冲换币挂起，暂缓网格重启",
                         )
                         return None
 
@@ -6074,11 +6096,13 @@ class GridBotBase(DcaTpBotBase):
                         except Exception:
                             _sd_ok = False
                         if not _sd_ok:
-                            logger.info(
+                            self._hot_log_once(
+                                ("restart_not_in_wl_effective", trade.pair),
                                 f"{GRID_TAG} [{trade.pair}] 已不在有效白名单 "
-                                f"{self._get_effective_whitelist()} 中，跳过重启"
+                                f"{self._get_effective_whitelist()} 中，跳过重启",
                             )
                             return None
+                        self._hot_log_reset(("restart_not_in_wl_effective", trade.pair))
 
                     if self._last_candle_str.get(trade.pair) == candle_str:
                         return None
@@ -6605,12 +6629,14 @@ class GridBotBase(DcaTpBotBase):
                     if allocated > 0:
                         margin_ratio = pair_margin / allocated * 100.0
                         if margin_ratio >= guard_cfg["max_margin_ratio"]:
-                            logger.info(
+                            self._hot_log_once(
+                                ("hedge_margin_guard", getattr(trade, "pair", "")),
                                 f"{GRID_TAG} 🛡 对冲单腿保证金护栏触发(暂停加仓) | "
                                 f"{getattr(trade, 'pair', '')} | 占用={margin_ratio:.2f}% "
-                                f">= {guard_cfg['max_margin_ratio']:.2f}%"
+                                f">= {guard_cfg['max_margin_ratio']:.2f}%",
                             )
                             return None
+                        self._hot_log_reset(("hedge_margin_guard", getattr(trade, "pair", "")))
                 except Exception:
                     logger.exception(f"{GRID_TAG} 对冲单腿保证金护栏检查异常")
 

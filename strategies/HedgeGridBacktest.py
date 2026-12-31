@@ -1300,10 +1300,12 @@ class HedgeGridBacktest(GridBotBase):
         # max_pairs 语义 = 两腿并集同时持有的对冲交易对数上限
         open_pairs = self._combo_open_pair_set(current_time)
         if pure_hedge_union_cap_blocked(open_pairs, pair, self._max_pairs):
-            logger.info(
-                f"[HedgeGrid] 两腿并集持仓已达上限 {self._max_pairs}，拒绝新交易对 {pair}"
+            self._hot_log_once(
+                ("hedge_cap", pair, side),
+                f"[HedgeGrid] 两腿并集持仓已达上限 {self._max_pairs}，拒绝新交易对 {pair}",
             )
             return False
+        self._hot_log_reset(("hedge_cap", pair, side))
         # 成对开仓：对侧未持仓时，要求对侧此刻也满足入场条件，避免单腿裸奔
         if self._require_paired_entry:
             pair_key = str(pair)
@@ -1322,11 +1324,13 @@ class HedgeGridBacktest(GridBotBase):
             if not pure_hedge_paired_entry_allowed(
                 True, counterpart_open, counterpart_ok
             ):
-                logger.info(
+                self._hot_log_once(
+                    ("hedge_paired", pair, side_key),
                     f"[HedgeGrid] 成对开仓：对侧 {counterpart} 未满足入场条件，"
-                    f"拒绝单腿 {pair} {side_key}"
+                    f"拒绝单腿 {pair} {side_key}",
                 )
                 return False
+            self._hot_log_reset(("hedge_paired", pair, side_key))
         return self._leg_for_side(side).confirm_trade_entry(
             pair, order_type, amount, rate, time_in_force, current_time,
             entry_tag, side, **kwargs,
@@ -1360,14 +1364,20 @@ class HedgeGridBacktest(GridBotBase):
             has_long, has_short, ratio, dominant = self._pair_exposure_state(pair_key, current_time)
             side = "short" if getattr(trade, "is_short", False) else "long"
             if not (has_long and has_short):
-                logger.info(f"[HedgeGrid] 🛡 单腿状态禁止加仓 | {pair_key} side={side}")
-                return None
-            if ratio > self._net_exposure_band and dominant == side:
-                logger.info(
-                    f"[HedgeGrid] 🛡 净敞口带拦截加仓 | {pair_key} side={side} "
-                    f"ratio={ratio:.2f} > {self._net_exposure_band:.2f}"
+                self._hot_log_once(
+                    ("hedge_single_leg", pair_key, side),
+                    f"[HedgeGrid] 🛡 单腿状态禁止加仓 | {pair_key} side={side}",
                 )
                 return None
+            self._hot_log_reset(("hedge_single_leg", pair_key, side))
+            if ratio > self._net_exposure_band and dominant == side:
+                self._hot_log_once(
+                    ("hedge_exposure", pair_key, side),
+                    f"[HedgeGrid] 🛡 净敞口带拦截加仓 | {pair_key} side={side} "
+                    f"ratio={ratio:.2f} > {self._net_exposure_band:.2f}",
+                )
+                return None
+            self._hot_log_reset(("hedge_exposure", pair_key, side))
         return self._leg_for_trade(trade).adjust_trade_position(
             trade, current_time, current_rate, current_profit, **kwargs
         )

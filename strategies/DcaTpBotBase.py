@@ -747,6 +747,26 @@ class DcaTpBotBase(IStrategy):
             value = 5.0
         return max(0.0, value)
 
+    def _hot_log_once(self, key, message, warn: bool = False) -> bool:
+        """热路径日志节流：同一状态 key 只输出一次，状态恢复后调用 _hot_log_reset
+        重新武装。仅影响日志输出，不参与任何交易决策。"""
+        logged = getattr(self, "_hot_path_logged", None)
+        if logged is None:
+            logged = self._hot_path_logged = set()
+        if key in logged:
+            return False
+        logged.add(key)
+        if warn:
+            logger.warning(message)
+        else:
+            logger.info(message)
+        return True
+
+    def _hot_log_reset(self, key) -> None:
+        logged = getattr(self, "_hot_path_logged", None)
+        if logged:
+            logged.discard(key)
+
     def _historical_pinned_pairs(self) -> list:
         """回测侧手选常驻白名单（做多非对冲多因子）。"""
         try:
@@ -2387,15 +2407,21 @@ class DcaTpBotBase(IStrategy):
             self._is_whitelist_scanning()
             or self._is_hedge_switch_pending(pair)
         ):
-            logger.info(f"[{pair}] 动态白名单扫描/生效中或对冲换币挂起，暂缓新开仓")
+            self._hot_log_once(
+                ("confirm_scan_lock", pair),
+                f"[{pair}] 动态白名单扫描/生效中或对冲换币挂起，暂缓新开仓",
+            )
             return False
 
         # ★ 门禁 2：开仓前校验交易对是否在最新有效白名单内
         if not self._is_backtesting() and self._dynamic_whitelist_enabled() and not self._is_pair_in_whitelist(pair):
-            logger.info(
-                f"[{pair}] 不在当前有效白名单 {self._get_effective_whitelist()} 中，拒绝开仓"
+            self._hot_log_once(
+                ("confirm_not_in_whitelist", pair),
+                f"[{pair}] 不在当前有效白名单 {self._get_effective_whitelist()} 中，拒绝开仓",
             )
             return False
+        self._hot_log_reset(("confirm_scan_lock", pair))
+        self._hot_log_reset(("confirm_not_in_whitelist", pair))
 
         entry_tag_str = str(entry_tag or "").lower()
         is_manual = (
@@ -2452,10 +2478,11 @@ class DcaTpBotBase(IStrategy):
                            else (long_count - short_count)
 
                     if diff >= imbalance_count:
-                        logger.info(
+                        self._hot_log_once(
+                            ("confirm_imbalance", pair),
                             f"[{pair}] {YELLOW}持仓差超限，暂停开{dir_cn}{RESET} "
                             f"(多={long_count}, 空={short_count}, "
-                            f"差={diff}, 上限={imbalance_count})"
+                            f"差={diff}, 上限={imbalance_count})",
                         )
                         return False
 
