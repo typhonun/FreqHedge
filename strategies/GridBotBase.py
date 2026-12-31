@@ -714,6 +714,13 @@ class GridBotBase(DcaTpBotBase):
         self._anchor_closed_pnl = 0.0
         # 回测按 K 线桶缓存的持仓列表（order_filled 时清空失效）
         self._open_agg_cache = {}
+        # adjust_trade_position 按根 K 缓存已完成 K 线收盘价与 df 切片
+        self._adjust_ctx_cache = {}  # {pair: (candle_str, df, close_price)}
+        # 分格持仓缓存：custom_exit / adjust 同根 K 多次读取复用，写入时失效
+        self._grid_positions_cache = {}  # {trade_id: dict}
+        # 回测按 4h 桶缓存纯指标判定（与交易状态无关，同桶内结果恒定）
+        self._trend_pause_cache = {}  # {(pair, bucket, is_short): (paused, reason)}
+        self._trend_settled_cache = {}  # {(pair, bucket, is_short): bool}
         # 回测 4h/1d 指标一次性预计算缓存（全量 frame / 指标数组 / 每对最近桶信号结果）
         self._bt_full_frame_cache = {}
         self._bt_indicator_cache = {}
@@ -2224,7 +2231,7 @@ class GridBotBase(DcaTpBotBase):
         except Exception:
             return 0.0
 
-    def _grid_anchor_levels(self, trade, lower=None, upper=None):
+    def _grid_anchor_levels(self, trade, lower=None, upper=None, positions=None):
         """返回当前加仓线/减仓线。
 
         减仓侧锚点 = 下一剩余格 entry（逐格独立止盈）；加仓侧锚点 =
@@ -2235,7 +2242,8 @@ class GridBotBase(DcaTpBotBase):
         if lower is None or upper is None:
             lower = self._get_float(trade, "grid_dyn_lower", self._cfg_float(g, "lower_price", 0.0))
             upper = self._get_float(trade, "grid_dyn_upper", self._cfg_float(g, "upper_price", 0.0))
-        positions = self._get_grid_positions(trade)
+        if positions is None:
+            positions = self._get_grid_positions(trade)
         anchor = self._grid_anchor_price(trade, positions)
         if anchor <= 0 or not np.isfinite(anchor):
             return None
@@ -2286,9 +2294,10 @@ class GridBotBase(DcaTpBotBase):
         """加仓保证金 = 基础单格保证金 × 衰减系数（decay 在最小保证金钳制前应用）。"""
         return self._calc_grid_amount(trade, price, decay=True)
 
-    def _grid_unrealized_usdt(self, trade, rate: float) -> float:
+    def _grid_unrealized_usdt(self, trade, rate: float, positions=None) -> float:
         """分格口径浮动盈亏（USDT）：Σ (rate-entry)*qty - 预估手续费。薄封装纯函数。"""
-        positions = self._get_grid_positions(trade)
+        if positions is None:
+            positions = self._get_grid_positions(trade)
         return pure_unrealized_usdt(
             positions, rate, self._is_short,
             fee_open=float(getattr(trade, "fee_open", 0.0005) or 0.0005),
@@ -2830,7 +2839,21 @@ class GridBotBase(DcaTpBotBase):
         """
         if not self._is_trend_filter_enabled(None):
             return False, ""
+        # 纯指标判定只依赖 pair + 4h 已收盘桶 + 方向，回测同桶内复用结果
+        cache_key = None
+        if self._bt_cache_enabled() and current_time is not None:
+            bucket = self._indicator_cache_bucket(current_time, 4 * 3600)
+            if bucket is not None:
+                cache_key = (pair, bucket, bool(self._is_short))
+                cached = self._trend_pause_cache.get(cache_key)
+                if cached is not None:
+                    return cached
+        result = self._check_trend_pause_compute(pair, current_time)
+        if cache_key is not None:
+            self._trend_pause_cache[cache_key] = result
+        return result
 
+    def _check_trend_pause_compute(self, pair, current_time=None) -> tuple[bool, str]:
         # 4h 数据缺失时指标恒为 0，过滤会静默失效——限频告警一次
         df4 = self._get_4h_frame(pair, current_time)
         if df4 is None or df4.empty:
@@ -2883,6 +2906,20 @@ class GridBotBase(DcaTpBotBase):
 
     def _is_trend_settled(self, pair, current_time=None) -> bool:
         """检查趋势是否和缓（所有启用指标均回落到复位阈值以下）"""
+        cache_key = None
+        if self._bt_cache_enabled() and current_time is not None:
+            bucket = self._indicator_cache_bucket(current_time, 4 * 3600)
+            if bucket is not None:
+                cache_key = (pair, bucket, bool(self._is_short))
+                cached = self._trend_settled_cache.get(cache_key)
+                if cached is not None:
+                    return cached
+        result = self._is_trend_settled_compute(pair, current_time)
+        if cache_key is not None:
+            self._trend_settled_cache[cache_key] = result
+        return result
+
+    def _is_trend_settled_compute(self, pair, current_time=None) -> bool:
         pause_thresh, resume_thresh, mode = self._get_dynamic_threshold(pair, current_time)
 
         if mode == "zscore":
@@ -5158,10 +5195,11 @@ class GridBotBase(DcaTpBotBase):
         return (idx, entry, v)
 
     def _resolve_reduce_slots(self, trade, positions, executable_price, step,
-                              current_time, lower=None, upper=None):
+                              current_time, lower=None, upper=None, targets=None):
         """止盈命中格位优先；无命中时回退到超时释放一格（grid.time_stop）。"""
         to_close = self._select_eligible_reduce_slots(
-            trade, positions, executable_price, step, lower=lower, upper=upper
+            trade, positions, executable_price, step, lower=lower, upper=upper,
+            targets=targets,
         )
         if to_close:
             self._time_stop_active.pop(getattr(trade, "id", None), None)
@@ -5180,13 +5218,14 @@ class GridBotBase(DcaTpBotBase):
 
     def _select_eligible_reduce_slots(self, trade, positions, executable_price: float,
                                       step: float | None = None,
-                                      lower=None, upper=None):
+                                      lower=None, upper=None, targets=None):
         """返回所有已到达各自止盈价的格位（LIFO 排序），不再共用一个锚点减仓线。"""
         if executable_price <= 0 or not np.isfinite(executable_price):
             return []
-        targets = self._grid_slot_reduce_targets(
-            trade, positions, step, lower=lower, upper=upper
-        )
+        if targets is None:
+            targets = self._grid_slot_reduce_targets(
+                trade, positions, step, lower=lower, upper=upper
+            )
         selected = []
         for k, v in (positions or {}).items():
             if not isinstance(v, dict):
@@ -5860,11 +5899,16 @@ class GridBotBase(DcaTpBotBase):
                 except (TypeError, ValueError):
                     self._clear_full_exit_fallback(trade)
 
-            df, _ = self.dp.get_analyzed_dataframe(trade.pair, self.timeframe)
-            if df is None or df.empty: return None
-            # The last dataframe row is the still-forming candle in live mode.
-            # Tracking must react to the latest completed candle only.
-            close_price = float(df.iloc[-2]['close'] if len(df) > 1 else df.iloc[-1]['close'])
+            ctx = self._adjust_ctx_cache.get(trade.pair)
+            if ctx is not None and ctx[0] == candle_str:
+                df, close_price = ctx[1], ctx[2]
+            else:
+                df, _ = self.dp.get_analyzed_dataframe(trade.pair, self.timeframe)
+                if df is None or df.empty: return None
+                # The last dataframe row is the still-forming candle in live mode.
+                # Tracking must react to the latest completed candle only.
+                close_price = float(df.iloc[-2]['close'] if len(df) > 1 else df.iloc[-1]['close'])
+                self._adjust_ctx_cache[trade.pair] = (candle_str, df, close_price)
             if close_price <= 0 or pd.isna(close_price) or np.isinf(close_price): return None
             try:
                 executable_price = float(current_rate)
@@ -6199,18 +6243,23 @@ class GridBotBase(DcaTpBotBase):
             # 每格独立止盈：用可执行价（current_rate）复核，只有该格自己的
             # entry±tp 目标被当前价触及时才减仓；信号收盘价仅用于趋势判断。
             # 多空两腿看到同一个 current_rate，对冲两侧天然对称。
-            anchor_levels = self._grid_anchor_levels(trade, dyn_lower, dyn_upper)
+            anchor_levels = self._grid_anchor_levels(
+                trade, dyn_lower, dyn_upper, positions=positions
+            )
             if anchor_levels:
                 _, _, next_add_p, _ = anchor_levels
                 self._set(trade, "grid_next_add_price", next_add_p)
-            next_reduce_p = self._next_slot_reduce_price(
+            slot_targets = self._grid_slot_reduce_targets(
                 trade, positions, step, lower=dyn_lower, upper=dyn_upper
+            )
+            next_reduce_p = (
+                float(slot_targets[max(slot_targets.keys())]) if slot_targets else 0.0
             )
             if next_reduce_p > 0:
                 self._set(trade, "grid_next_reduce_price", next_reduce_p)
             to_close = self._resolve_reduce_slots(
                 trade, positions, executable_price, step, current_time,
-                lower=dyn_lower, upper=dyn_upper,
+                lower=dyn_lower, upper=dyn_upper, targets=slot_targets,
             )
 
             if to_close:
@@ -6235,7 +6284,7 @@ class GridBotBase(DcaTpBotBase):
                 eligible_now = {
                     int(item[0]) for item in self._select_eligible_reduce_slots(
                         trade, positions, executable_price, step,
-                        lower=dyn_lower, upper=dyn_upper,
+                        lower=dyn_lower, upper=dyn_upper, targets=slot_targets,
                     )
                 }
                 # 只有当前仍满足各自止盈价的 deferred 格位才允许继续合并，
@@ -6250,7 +6299,7 @@ class GridBotBase(DcaTpBotBase):
                     }
                     next_to_close = self._select_eligible_reduce_slots(
                         trade, available_positions, executable_price, step,
-                        lower=dyn_lower, upper=dyn_upper,
+                        lower=dyn_lower, upper=dyn_upper, targets=slot_targets,
                     )
                     if next_to_close:
                         to_close = next_to_close
@@ -6315,7 +6364,7 @@ class GridBotBase(DcaTpBotBase):
                         self._set_grid_positions(trade, positions)
                         to_close = self._resolve_reduce_slots(
                             trade, positions, executable_price, step, current_time,
-                            lower=dyn_lower, upper=dyn_upper,
+                            lower=dyn_lower, upper=dyn_upper, targets=slot_targets,
                         )
                         if not to_close:
                             return None
@@ -6652,7 +6701,8 @@ class GridBotBase(DcaTpBotBase):
             # 锚定跟踪网格：加仓触发价 = 加仓锚点 ∓ 一个步长；减仓线仍以真实成交锚点计算。
             # 加仓始终按加仓线执行，不受 trailing_up/trailing_down 控制；
             # trailing 只决定价格越界时是否平移整个网格区间。
-            anchor_levels = self._grid_anchor_levels(trade, dyn_lower, dyn_upper)
+            # anchor_levels 已在本根 K 上方按同一 dyn 区间/持仓计算过，且减仓分支
+            # 未触发时不会改动这些输入，直接复用避免重复计算。
             if not anchor_levels:
                 return None
             _, step, next_add_price, _ = anchor_levels
@@ -6774,6 +6824,7 @@ class GridBotBase(DcaTpBotBase):
     def order_filled(self, pair, trade, order, current_time, **kwargs):
         # 成交会改变持仓集合/数量，清空本 K 线持仓缓存，后续查询重新取实时持仓
         self._open_agg_cache.clear()
+        self._grid_positions_cache.pop(trade.id, None)
         try:
             super().order_filled(pair, trade, order, current_time, **kwargs)
         except Exception:
@@ -7648,12 +7699,26 @@ class GridBotBase(DcaTpBotBase):
             # 会移除 smart_range_mode 字段，此处以此作为 scanner 模式判据，
             # 手动模式统一由机器人风控止盈兜底，避免两套止盈重复触发。
             is_scanner_mode = bool(g.get("smart_range_mode"))
-            if (
-                    is_scanner_mode
-                    and not bool(g.get("hedge_mode"))
-                    and bool(g.get("pair_tp_enabled", False))
-                    and self._get_bool(trade, "grid_n_initialized", False)
-            ):
+            pair_tp_active = (
+                is_scanner_mode
+                and not bool(g.get("hedge_mode"))
+                and bool(g.get("pair_tp_enabled", False))
+                and self._get_bool(trade, "grid_n_initialized", False)
+            )
+            guard_cfg = self._hedge_leg_guard_cfg()
+            guard_active = bool(
+                guard_cfg and guard_cfg.get("max_float_loss_ratio", 0) > 0
+            )
+            stop_below = bool(g.get("stop_below_lower", True)) and not bool(
+                g.get("trailing_down", False)
+            )
+            stop_above = bool(g.get("stop_above_upper", False)) and not bool(
+                g.get("trailing_up", False)
+            )
+            # 快速返回：三种退出机制都未启用时无需读持仓/计算浮盈
+            if not pair_tp_active and not guard_active and not (stop_below or stop_above):
+                return None
+            if pair_tp_active:
                 positions = self._get_grid_positions(trade)
                 actual_amount = float(getattr(trade, "amount", 0) or 0)
                 if positions and actual_amount > 0:
@@ -7663,7 +7728,9 @@ class GridBotBase(DcaTpBotBase):
                     #   导致阈值被显著低估、止盈严重滞后。
                     try:
                         realized_usdt = self._get_float(trade, "grid_realized_profit", 0.0)
-                        unrealized_usdt = self._grid_unrealized_usdt(trade, rate)
+                        unrealized_usdt = self._grid_unrealized_usdt(
+                            trade, rate, positions=positions
+                        )
                         if not np.isfinite(unrealized_usdt):
                             raise ValueError("unrealized not finite")
                         total_pair_profit_usdt = realized_usdt + unrealized_usdt
@@ -7711,8 +7778,7 @@ class GridBotBase(DcaTpBotBase):
                                     return "grid_pair_tp"
 
             # 1.5) 对冲单腿浮亏硬护栏（止损）：浮亏达到该对腿预算的一定比例时整笔退出
-            guard_cfg = self._hedge_leg_guard_cfg()
-            if guard_cfg and guard_cfg.get("max_float_loss_ratio", 0) > 0:
+            if guard_active:
                 try:
                     unrealized_usdt = self._grid_unrealized_usdt(trade, rate)
                     allocated_capital = self._grid_pair_allocated_capital(trade)
@@ -7734,10 +7800,7 @@ class GridBotBase(DcaTpBotBase):
             lower = self._get_float(trade, "grid_dyn_lower", self._cfg_float(g, "lower_price", 0.0))
             upper = self._get_float(trade, "grid_dyn_upper", self._cfg_float(g, "upper_price", 0.0))
 
-            # 如果开启了追踪，默认禁用上下沿止损
-            stop_below = bool(g.get("stop_below_lower", True)) and not bool(g.get("trailing_down", False))
-            stop_above = bool(g.get("stop_above_upper", False)) and not bool(g.get("trailing_up", False))
-
+            # 如果开启了追踪，默认禁用上下沿止损（stop_below/stop_above 已在入口计算）
             if not self._is_short:
                 if stop_below and lower > 0 and rate <= lower:
                     return "grid_stop_lower"
@@ -7930,13 +7993,24 @@ class GridBotBase(DcaTpBotBase):
         return float(per_grid)
 
     def _get_grid_positions(self, trade) -> dict:
+        cache = getattr(self, "_grid_positions_cache", None)
+        if cache is not None:
+            cached = cache.get(trade.id)
+            if cached is not None:
+                return cached
         raw = self._get(trade, "grid_positions", None)
-        if not raw: return {}
-        if isinstance(raw, dict): return raw
-        try:
-            return json.loads(raw)
-        except Exception:
-            return {}
+        if not raw:
+            positions = {}
+        elif isinstance(raw, dict):
+            positions = raw
+        else:
+            try:
+                positions = json.loads(raw)
+            except Exception:
+                positions = {}
+        if cache is not None:
+            cache[trade.id] = positions
+        return positions
 
     def _set_grid_positions(self, trade, positions: dict):
         clean = {}
@@ -7959,6 +8033,9 @@ class GridBotBase(DcaTpBotBase):
             except (AttributeError, TypeError, ValueError):
                 continue
         self._set(trade, "grid_positions", json.dumps(clean, allow_nan=False))
+        cache = getattr(self, "_grid_positions_cache", None)
+        if cache is not None:
+            cache[trade.id] = clean
 
     def _add_grid_position(self, trade, idx: int, entry: float, qty: float):
         positions = self._get_grid_positions(trade)

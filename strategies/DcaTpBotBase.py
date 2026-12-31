@@ -2753,6 +2753,10 @@ class DcaTpBotBase(IStrategy):
             return default
 
     def _set(self, trade, key, value):
+        if key == "grid_positions":
+            pos_cache = getattr(self, "_grid_positions_cache", None)
+            if pos_cache is not None:
+                pos_cache.pop(trade.id, None)
         value = self._serial(value)
         old = self._get(trade, key, None)
         if isinstance(value, float) and isinstance(old, float):
