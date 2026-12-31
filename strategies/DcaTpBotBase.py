@@ -3,6 +3,7 @@ import sys
 import traceback
 import hashlib
 import json
+from contextlib import contextmanager
 from pathlib import Path
 import requests
 import time as _time
@@ -325,6 +326,11 @@ class DcaTpBotBase(IStrategy):
         self._bt_custom_cache = {}
         self._last_whitelist_scan_attempt_ts = 0.0
         self._whitelist_scan_failed = False
+        # 回测性能剖析（GRID_PERF_PROFILE=1 启用；关闭时 _prof 直接穿透，零开销）
+        self._perf = {} if _os.environ.get("GRID_PERF_PROFILE") == "1" else None
+        self._perf_calls = {}
+        self._bt_perf_logged = False
+        self._bt_last_candle_time = None
 
     # ============================================================
     # bot_start：日志统一，方向标签用 self._side_str
@@ -574,13 +580,76 @@ class DcaTpBotBase(IStrategy):
             logger.warning(f"{PAIR_SWITCH_TAG} 启动补扫待扫描队列失败: {e}")
 
     # ============================================================
+    # 回测性能剖析（GRID_PERF_PROFILE=1）：分段计时 + 路径计数
+    # ============================================================
+    def _perf_bump(self, name: str) -> None:
+        """计数器（无耗时），供 AST 测试 stub 安全缺失的场景用 getattr 保护调用。"""
+        calls = getattr(self, "_perf_calls", None)
+        if calls is not None:
+            calls[name] = calls.get(name, 0) + 1
+
+    @contextmanager
+    def _prof(self, name: str):
+        """分段计时上下文；_perf 未启用时直接穿透。"""
+        p = getattr(self, "_perf", None)
+        if p is None:
+            yield
+            return
+        t0 = _time.perf_counter()
+        try:
+            yield
+        finally:
+            p[name] = p.get(name, 0.0) + (_time.perf_counter() - t0)
+            self._perf_calls[name] = self._perf_calls.get(name, 0) + 1
+
+    def _log_perf_summary(self) -> None:
+        """回测结束输出各引擎（对冲双腿）分段耗时与路径计数，单位秒。"""
+        engines = [self]
+        legs = getattr(self, "_hedge_legs", None)
+        if isinstance(legs, dict):
+            engines.extend(
+                e for e in legs.values()
+                if e is not self and getattr(e, "_perf", None)
+            )
+        for eng in engines:
+            p = getattr(eng, "_perf", None)
+            if not p:
+                continue
+            calls = getattr(eng, "_perf_calls", {}) or {}
+            side = getattr(eng, "_side_str", "?")
+            names = sorted(set(p) | set(calls), key=lambda k: -(p.get(k, 0.0)))
+            parts = ", ".join(
+                f"{k}={p.get(k, 0.0):.1f}s/n{calls.get(k, 0)}" for k in names
+            )
+            logger.info(f"[PERF] side={side} | {parts}")
+
+    def _maybe_log_perf_summary(self, current_time) -> None:
+        """回测收尾（current_time 越过最后一根K）时输出一次性能汇总。"""
+        if getattr(self, "_perf", None) is None or not self._is_backtesting():
+            return
+        if getattr(self, "_bt_perf_logged", False):
+            return
+        last_ts = getattr(self, "_bt_last_candle_time", None)
+        if last_ts is None:
+            return
+        try:
+            if pd.Timestamp(current_time) >= pd.Timestamp(last_ts):
+                self._bt_perf_logged = True
+                self._log_perf_summary()
+        except Exception:
+            pass
+
+    # ============================================================
     # 定时刷新动态白名单（bot_loop_start 每轮循环检查一次）
     # ============================================================
     def bot_loop_start(self, current_time: datetime, **kwargs) -> None:
-        if self._is_backtesting() and self._historical_scanner_enabled():
-            self._update_historical_universe(current_time)
-            return
-        self._maybe_periodic_whitelist_scan()
+        with self._prof("cb_bot_loop_start"):
+            if self._is_backtesting() and self._historical_scanner_enabled():
+                with self._prof("hist_universe"):
+                    self._update_historical_universe(current_time)
+            else:
+                self._maybe_periodic_whitelist_scan()
+            self._maybe_log_perf_summary(current_time)
 
     def _is_backtesting(self) -> bool:
         runmode = (self.config or {}).get("runmode")
@@ -1075,20 +1144,27 @@ class DcaTpBotBase(IStrategy):
         last = self._historical_universe_last_scan
         pending_at = self._historical_universe_pending_at
         close_refresh_due = pending_at is not None and now >= pending_at
+        _pb = getattr(self, "_perf_bump", None)  # AST 测试 stub 无此方法时跳过
         # 前置早退：未到定时刷新且无平仓待刷新时，直接返回，避免每根 5m K
         # 都解析配置、重建 mcap 供应量字典、扫描持仓等。满仓降频只会放大间隔，
         # 因此先用基础间隔判断，到点后再检查是否满仓，到期判定与原先完全一致。
         if last is not None and not close_refresh_due:
             base_interval = max(0.0, float(self._dynamic_whitelist_interval_hours()))
             if base_interval <= 0:
+                if _pb:
+                    _pb("hist_early")
                 return
             elapsed = (now - last).total_seconds()
             if elapsed < base_interval * 3600:
+                if _pb:
+                    _pb("hist_early")
                 return
             interval = pure_effective_refresh_interval(
                 base_interval, self._is_full_slots(current_time)
             )
             if interval <= 0 or elapsed < interval * 3600:
+                if _pb:
+                    _pb("hist_early")
                 return
 
         cache_enabled = self._hist_cfg_cache_enabled()
@@ -1200,6 +1276,8 @@ class DcaTpBotBase(IStrategy):
             (use_scores and isinstance(cached, dict))
             or (hedge and isinstance(cached, list))
         ):
+            if _pb:
+                _pb("hist_cached")
             if use_scores and isinstance(cached, dict):
                 score_map = {
                     str(sym): float(score)
@@ -1346,6 +1424,8 @@ class DcaTpBotBase(IStrategy):
                     indicator_views=indicator_views,
                     daily_trend_views=daily_trend_views,
                 )
+            if _pb:
+                _pb("hist_full_scores")
             self._historical_universe_scores = scores
             closed_pairs = set(self._historical_universe_pending_closed or set())
             self._historical_universe_whitelist = set(
@@ -1373,6 +1453,9 @@ class DcaTpBotBase(IStrategy):
             return
 
     def _schedule_historical_whitelist_refresh(self, current_time, closed_pair: str = "") -> None:
+        _pb = getattr(self, "_perf_bump", None)
+        if _pb:
+            _pb("hist_refresh_sched")
         if not self._historical_scanner_enabled() or current_time is None:
             return
         timestamp = pd.Timestamp(current_time)
@@ -1401,7 +1484,8 @@ class DcaTpBotBase(IStrategy):
             if active:
                 return str(pair) == str(active)
             if self._historical_universe_whitelist is None:
-                self._update_historical_universe(current_time)
+                with self._prof("hist_universe"):
+                    self._update_historical_universe(current_time)
             return pair in (self._historical_universe_whitelist or set())
         if pair in (self._historical_pinned_pairs() or []):
             return True
@@ -1411,7 +1495,8 @@ class DcaTpBotBase(IStrategy):
         except Exception:
             pass
         if self._historical_universe_whitelist is None:
-            self._update_historical_universe(current_time)
+            with self._prof("hist_universe"):
+                self._update_historical_universe(current_time)
         return pair in (self._historical_universe_whitelist or set())
 
     def _whitelist_last_scan_ts(self) -> float:
@@ -1738,10 +1823,14 @@ class DcaTpBotBase(IStrategy):
                 snap = ConfigManager.get_bot_kv(f"hedge_group_whitelist_{grp}")
                 if isinstance(snap, dict) and isinstance(snap.get("whitelist"), list):
                     return [str(p) for p in snap["whitelist"] if p]
-            state = ConfigManager.get_bot_kv(self._whitelist_state_key())
-            if isinstance(state, dict) and isinstance(state.get("whitelist"), list):
-                wl = [str(p) for p in state["whitelist"] if p]
-                return list(dict.fromkeys(pinned + wl)) if pinned else wl
+            # 回测不读实盘白名单 KV：grid_whitelist_state_* 属 skip-cache 键，
+            # 每次调用都是 sqlite3.connect + CREATE TABLE + commit，回测热路径
+            # （每根K数十个入场信号）会造成数十万次 DB 往返；实盘状态也不应泄漏进回测。
+            if not self._is_backtesting():
+                state = ConfigManager.get_bot_kv(self._whitelist_state_key())
+                if isinstance(state, dict) and isinstance(state.get("whitelist"), list):
+                    wl = [str(p) for p in state["whitelist"] if p]
+                    return list(dict.fromkeys(pinned + wl)) if pinned else wl
         except Exception:
             pass
         cfg_wl = ((self.config or {}).get("exchange") or {}).get("pair_whitelist") or []
@@ -2290,6 +2379,11 @@ class DcaTpBotBase(IStrategy):
     # 指标
     # ============================================================
     def populate_indicators(self, dataframe: DataFrame, metadata: dict) -> DataFrame:
+        if self._is_backtesting() and "date" in dataframe and len(dataframe) > 0:
+            try:
+                self._bt_last_candle_time = dataframe["date"].iloc[-1]
+            except Exception:
+                pass
         cfg = self.get_runtime_config()
         indicator_cfg = self._cfg(cfg, "indicator", default={}) or {}
 
@@ -2463,7 +2557,9 @@ class DcaTpBotBase(IStrategy):
     def confirm_trade_entry(self, pair, order_type, amount, rate, time_in_force,
                             current_time, entry_tag, side, **kwargs):
         if self._is_backtesting() and self._historical_scanner_enabled():
-            if not self._historical_pair_allowed(pair, current_time):
+            with self._prof("hist_pair_allowed"):
+                _hist_allowed = self._historical_pair_allowed(pair, current_time)
+            if not _hist_allowed:
                 return False
 
         # ★ 门禁 1：动态白名单扫描/生效期间，或对冲联合止盈挂起期间，禁止新开仓

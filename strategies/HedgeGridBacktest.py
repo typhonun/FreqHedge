@@ -663,7 +663,8 @@ class HedgeGridBacktest(GridBotBase):
                     long_engine._historical_universe_pending_closed = set(closed_pairs or set())
                 except Exception:
                     pass
-                long_engine._update_historical_universe(current_time)
+                with long_engine._prof("hist_universe"):
+                    long_engine._update_historical_universe(current_time)
         except Exception as exc:
             logger.warning(f"[HedgeGrid] 刷新历史扫描快照失败: {exc}")
         self._mirror_long_universe_to_short()

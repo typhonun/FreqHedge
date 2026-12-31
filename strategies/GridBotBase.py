@@ -4252,6 +4252,9 @@ class GridBotBase(DcaTpBotBase):
             self._signal_rescan_empty_bucket = empty_bucket
         else:
             self._signal_cooldown_until[str(pair)] = now_ts + cooldown_h * 3600.0
+        _pb = getattr(self, "_perf_bump", None)
+        if _pb:
+            _pb("signal_rescan_accepted")
         self._log_signal_rescan_bucket(pair, current_time, reason, empty_wl, cooldown_h)
         if hist:
             self._schedule_historical_whitelist_refresh(current_time, closed_pair="")
@@ -5576,7 +5579,9 @@ class GridBotBase(DcaTpBotBase):
             _dbg = _os.environ.get("GRID_CONFIRM_DEBUG") == "1"
             is_pinned = bool(getattr(self, "_is_pinned_pair", lambda _p: False)(pair))
             if self._is_backtesting() and self._historical_scanner_enabled():
-                if not self._historical_pair_allowed(pair, current_time):
+                with self._prof("hist_pair_allowed"):
+                    _hist_allowed = self._historical_pair_allowed(pair, current_time)
+                if not _hist_allowed:
                     # 回测与实盘同口径：候选池外信号触发定向补扫（下一根 K 生成新快照）
                     if self._is_multifactor_grid() and self._signal_driven_enabled():
                         try:
@@ -6159,7 +6164,8 @@ class GridBotBase(DcaTpBotBase):
                     #   重启决策需直接查历史白名单集合。
                     if self._is_backtesting() and self._historical_scanner_enabled():
                         try:
-                            self._update_historical_universe(current_time)
+                            with self._prof("hist_universe"):
+                                self._update_historical_universe(current_time)
                             _allowed_pairs = self._historical_universe_whitelist or set()
                             _hedge_active = getattr(self, "_historical_active_pair", None)
                             _is_hedge = bool((self._grid_cfg() or {}).get("hedge_mode"))

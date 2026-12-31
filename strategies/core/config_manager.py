@@ -135,8 +135,14 @@ class ConfigManager:
     # ============================================================
     # bot 级 KV 持久化（用于网格状态）
     # ============================================================
+    _kv_table_ready = False
+
     @classmethod
     def _ensure_kv_table(cls):
+        # CREATE TABLE + commit 只需每进程一次：原实现每次 get/set 都执行，
+        # skip-cache 键（白名单/对冲协调键）在回测热路径会被调用数十万次。
+        if cls._kv_table_ready:
+            return
         conn = _get_conn()
         try:
             conn.execute("""
@@ -148,6 +154,7 @@ class ConfigManager:
             conn.commit()
         finally:
             conn.close()
+        cls._kv_table_ready = True
 
     @classmethod
     def get_bot_kv(cls, key, default=None):
