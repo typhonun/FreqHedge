@@ -747,7 +747,7 @@ class DcaTpBotBase(IStrategy):
             value = 5.0
         return max(0.0, value)
 
-    def _hot_log_once(self, key, message, warn: bool = False) -> bool:
+    def _hot_log_once(self, key, message, warn: bool = False, error: bool = False) -> bool:
         """热路径日志节流：同一状态 key 只输出一次，状态恢复后调用 _hot_log_reset
         重新武装。仅影响日志输出，不参与任何交易决策。"""
         logged = getattr(self, "_hot_path_logged", None)
@@ -756,7 +756,9 @@ class DcaTpBotBase(IStrategy):
         if key in logged:
             return False
         logged.add(key)
-        if warn:
+        if error:
+            logger.error(message)
+        elif warn:
             logger.warning(message)
         else:
             logger.info(message)

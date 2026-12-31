@@ -5614,9 +5614,11 @@ class GridBotBase(DcaTpBotBase):
                             if isinstance(market, dict):
                                 real_max = (market.get("limits") or {}).get("leverage", {}).get("max")
                             if real_max is not None and target_lev > float(real_max):
-                                logger.warning(
+                                self._hot_log_once(
+                                    ("live_leverage_exceed", pair),
                                     f"{GRID_TAG} confirm_trade_entry: 实盘目标杠杆 {target_lev}x "
-                                    f"超过交易所上限 {real_max}x | Pair={pair} | 将以实际上限开仓"
+                                    f"超过交易所上限 {real_max}x | Pair={pair} | 将以实际上限开仓",
+                                    warn=True,
                                 )
                         except Exception:
                             pass
@@ -6325,6 +6327,7 @@ class GridBotBase(DcaTpBotBase):
                     # 已无可减仓格位（价格已回撤到各自止盈线之外），清空旧批次。
                     self._set(trade, "grid_deferred_reduce", [])
                     self._reduce_stale_count.pop(trade.id, None)
+                    self._hot_log_reset(("reduce_untradeable", trade.id))
                     return None
 
                 try:
@@ -6429,11 +6432,13 @@ class GridBotBase(DcaTpBotBase):
                         and requested_qty >= actual_amount - 1e-9
                         and len(positions) > 1
                 ):
-                    logger.error(
+                    self._hot_log_once(
+                        ("reduce_ledger_guard", trade.id),
                         f"{GRID_TAG} 最近格账本数量覆盖了全部实际持仓，但仍有多个格位，"
                         f"为防止误平整笔仓位而跳过 | Pair={trade.pair} | "
                         f"最近格数量={requested_qty:.6f} | 实际持仓={actual_amount:.6f} | "
-                        f"格位数={len(positions)}"
+                        f"格位数={len(positions)}",
+                        error=True,
                     )
                     return None
 
@@ -6549,7 +6554,8 @@ class GridBotBase(DcaTpBotBase):
                         "grid_deferred_reduce",
                         sorted(deferred_reduce_set),
                     )
-                    logger.warning(
+                    self._hot_log_once(
+                        ("reduce_untradeable", trade.id),
                         f"{GRID_TAG} 减仓无法形成可成交数量 | "
                         f"网格数量={exec_info['requested_qty']:.6f} | 换算数量={exec_info['converted_qty']:.6f} | "
                         f"可成交数量={exec_info['executable_qty']:.6f} | 最小数量={exec_info['min_qty']:.6f} | "
@@ -6557,11 +6563,14 @@ class GridBotBase(DcaTpBotBase):
                         f"精度后剩余数量={exec_info['remaining_qty']:.6f} | "
                         f"精度后剩余保证金={exec_info['remaining_stake_after_precision']:.6f} | "
                         f"剩余保证金={exec_info['remaining_stake']:.6f}，"
-                        f"本轮不下单，待后续减仓格位合并后重新校验。"
+                        f"本轮不下单，待后续减仓格位合并后重新校验。",
+                        warn=True,
                     )
                     return None
 
                 # 正常流程
+                self._hot_log_reset(("reduce_untradeable", trade.id))
+                self._hot_log_reset(("reduce_ledger_guard", trade.id))
                 pending_reduce_set.update([idx for idx, _, _, _, _ in closed])
                 self._pending_reduce[trade.id] = pending_reduce_set
                 self._set(trade, "grid_pending_reduce", sorted(pending_reduce_set))
@@ -6609,6 +6618,7 @@ class GridBotBase(DcaTpBotBase):
                     )
                     self._pending_add.pop(trade.id, None)
                     self._set(trade, "grid_pending_add", None)
+                    self._hot_log_reset(("pending_add_wait_open", trade.id))
                     # 不 return，允许本轮继续走后续逻辑（但下面 should_add 可能再次触发，
                     # 这是极端异常路径，可接受）
                 elif elapsed <= hard_timeout:
@@ -6644,12 +6654,14 @@ class GridBotBase(DcaTpBotBase):
                         )
                         self._pending_add.pop(trade.id, None)
                         self._set(trade, "grid_pending_add", None)
+                        self._hot_log_reset(("pending_add_wait_open", trade.id))
                         # 释放后不 return，允许本轮继续判断是否加仓
                     else:
                         # 仍有在途订单，继续等待
-                        logger.info(
+                        self._hot_log_once(
+                            ("pending_add_wait_open", trade.id),
                             f"{GRID_TAG} pending_add 超时但仍有在途订单，继续等待 | "
-                            f"trade_id={trade.id} | elapsed={elapsed:.1f}s"
+                            f"trade_id={trade.id} | elapsed={elapsed:.1f}s",
                         )
                         return None
 
@@ -6719,6 +6731,7 @@ class GridBotBase(DcaTpBotBase):
                     or (self._is_short and add_price >= next_add_price)
             )
             if not should_add:
+                self._hot_log_reset(("add_available_insufficient", trade.id))
                 return None
 
             # ★ 加仓冷却：击穿加仓线但距上一次建仓/加仓成交不足冷却时间时忽略本次信号。
@@ -6773,7 +6786,11 @@ class GridBotBase(DcaTpBotBase):
             # 可用余额保护
             available = self._available_stake()
             if available > 0 and buy_usdt_per > available * 0.8:
-                logger.warning(f"{GRID_TAG} 可用余额不足补格 | 需要={buy_usdt_per:.2f} | 可用={available:.2f}")
+                self._hot_log_once(
+                    ("add_available_insufficient", trade.id),
+                    f"{GRID_TAG} 可用余额不足补格 | 需要={buy_usdt_per:.2f} | 可用={available:.2f}",
+                    warn=True,
+                )
                 return None
 
             add_qty = (buy_usdt_per * lev) / add_price if add_price > 0 else 0
@@ -6787,6 +6804,8 @@ class GridBotBase(DcaTpBotBase):
                 f"{trade.pair} | 价格={add_price:.4f} | 保证金={buy_usdt_per:.2f}"
             )
 
+            self._hot_log_reset(("add_available_insufficient", trade.id))
+            self._hot_log_reset(("pending_add_wait_open", trade.id))
             self._last_candle_str[trade.pair] = candle_str
             self._pending_add = getattr(self, "_pending_add", {})
             self._pending_add[trade.id] = {
