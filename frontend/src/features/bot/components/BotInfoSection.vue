@@ -107,9 +107,33 @@
                     {{ p.name }} ({{ p.direction === 'LONG' ? '多' : '空' }})
                   </el-tag>
                 </div>
-                <el-button type="primary" plain @click="scannerVisible = true">
-                  <el-icon><Aim /></el-icon> 打开多因子扫描
-                </el-button>
+                <div class="scanner-actions-row">
+                  <el-select
+                    v-if="showPinned"
+                    v-model="pinnedPairsModel"
+                    class="pinned-select"
+                    multiple
+                    filterable
+                    collapse-tags
+                    collapse-tags-tooltip
+                    :multiple-limit="Math.max(1, Number(botBaseInfo.maxOpenTrades) || 1)"
+                    placeholder="手选常驻交易对（占用槽位，不参与评分/换币）"
+                  >
+                    <el-option
+                      v-for="p in pairOptions"
+                      :key="p.name"
+                      :label="pairOptionLabel(p.name)"
+                      :value="p.name"
+                    />
+                  </el-select>
+                  <el-button type="primary" plain @click="scannerVisible = true">
+                    <el-icon><Aim /></el-icon> 打开多因子扫描
+                  </el-button>
+                </div>
+                <div v-if="showPinned" class="inline-field__hint" style="margin-top: 4px;">
+                  手选交易对恒占槽位、豁免评分/淘汰/入场趋势过滤，平仓后留在白名单；
+                  「网格平仓后入场」开启时平仓后立即重开（绕过区间与首仓位置过滤）。
+                </div>
                 <div v-if="whitelistStatus && whitelistStatus.scanning" class="inline-field__hint" style="margin-top: 6px;">
                   动态白名单扫描中，完成后自动填入候选交易对…
                 </div>
@@ -136,6 +160,11 @@
                   <div class="pair-status-list">
                     <span v-for="item in pairStatusList" :key="item.pair" class="pair-status-item">
                       <span class="pair-name">{{ shortPair(item.pair) }}</span>
+                      <el-tag
+                        v-if="item.pinned"
+                        size="small"
+                        type="warning"
+                      >常驻</el-tag>
                       <el-tag
                         size="small"
                         :type="item.status === 'holding' ? 'success' : 'info'"
@@ -194,6 +223,7 @@ const props = defineProps({
   pairOptionTaken: { type: Function, required: true },
   strategyType: { type: String, default: 'dca' },
   isHedgeMode: { type: Boolean, default: false },
+  strategyConfig: { type: Object, default: () => ({}) },
   whitelistStatus: { type: Object, default: null },
   removePair: { type: Function, required: true },
   exchangeLabel: { type: Function, required: true },
@@ -222,6 +252,23 @@ const hedgeScannerVisible = computed({
 const pairSelectModeModel = computed({
   get: () => props.pairSelectMode,
   set: (v) => emit('update:pairSelectMode', v),
+})
+
+const showPinned = computed(() => {
+  if (props.strategyType !== 'grid' || props.isHedgeMode) return false
+  const dir = String(botBaseInfo.value?.direction || 'long').toLowerCase()
+  return dir !== 'short'
+})
+const pinnedPairsModel = computed({
+  get: () => {
+    const pairs = props.strategyConfig?.grid?.pinned_pairs
+    return Array.isArray(pairs) ? pairs : []
+  },
+  set: (v) => {
+    const grid = props.strategyConfig?.grid
+    if (!grid) return
+    grid.pinned_pairs = Array.isArray(v) ? v.filter(Boolean) : []
+  },
 })
 
 const pairStatusList = computed(() => {
@@ -483,6 +530,19 @@ const reasonLabel = (reason) => REASON_LABELS[String(reason || '')] || String(re
   margin-left: 4px;
 }
 
+.scanner-actions-row {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  width: 100%;
+}
+.pinned-select {
+  flex: 1;
+  min-width: 0;
+}
+.scanner-actions-row .el-button {
+  flex: 0 0 auto;
+}
 .pair-status-box {
   margin-top: 6px;
 }
