@@ -28,6 +28,81 @@ def test_full_slot_refresh_interval():
     assert fn(2.0, True, 2.0) == 4.0
 
 
+def test_update_historical_universe_early_return_before_heavy_prep():
+    import pandas as pd
+
+    tree = ast.parse(
+        (ROOT / "strategies" / "DcaTpBotBase.py").read_text(encoding="utf-8")
+    )
+    cls = next(
+        n for n in tree.body
+        if isinstance(n, ast.ClassDef) and n.name == "DcaTpBotBase"
+    )
+    names = ("_hist_cfg_cache_enabled", "_update_historical_universe")
+    nodes = [
+        n for n in cls.body
+        if isinstance(n, ast.FunctionDef) and n.name in names
+    ]
+    assert len(nodes) == len(names)
+    ns = {
+        "pd": pd,
+        "datetime": __import__("datetime").datetime,
+        "logger": type("L", (), {
+            "info": staticmethod(lambda *a, **k: None),
+            "warning": staticmethod(lambda *a, **k: None),
+        })(),
+        "pure_effective_refresh_interval": _load_pure_refresh_interval(),
+    }
+    exec(
+        compile(ast.Module(body=nodes, type_ignores=[]), "DcaTpBotBase.py", "exec"),
+        ns,
+    )  # noqa: S102
+    update = ns["_update_historical_universe"]
+
+    class _Stub:
+        def __init__(self):
+            self.config = {"runmode": "backtest"}
+            self._historical_universe_last_scan = pd.Timestamp(
+                "2024-01-01 00:00:00+00:00"
+            )
+            self._historical_universe_pending_at = None
+            self.heavy_called = False
+            self.full_slots_called = False
+
+        def _dynamic_whitelist_interval_hours(self):
+            return 1.0
+
+        def _is_full_slots(self, current_time=None):
+            self.full_slots_called = True
+            return True
+
+        def _historical_universe_settings(self):
+            self.heavy_called = True
+            return (200, 200, False)
+
+        def _historical_scanner_config(self):
+            self.heavy_called = True
+            return {}
+
+        def _historical_daily_frames(self):
+            self.heavy_called = True
+            return {}
+
+        def _historical_mcap_supplies(self):
+            self.heavy_called = True
+            return {}
+
+    stub = _Stub()
+    update(stub, pd.Timestamp("2024-01-01 00:05:00+00:00"))
+    assert stub.heavy_called is False
+    assert stub.full_slots_called is False
+
+    # 到基础间隔后才会检查满仓；满仓 3x 间隔未到仍早退
+    update(stub, pd.Timestamp("2024-01-01 01:00:00+00:00"))
+    assert stub.full_slots_called is True
+    assert stub.heavy_called is False
+
+
 def test_resolve_swap_gain_and_evict_params():
     pytest.importorskip("ccxt")
     from app.services.bot_hedge import _resolve_swap_min_score_gain, _resolve_evict_params

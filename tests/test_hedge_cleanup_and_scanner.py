@@ -387,6 +387,9 @@ def test_backtest_evolve_historical_whitelist_applies_swap_cost_gate():
         def _scanner_evict_hysteresis(self):
             return evict_hyst_fn(self)
 
+        def _historical_pinned_pairs(self):
+            return []
+
     # 对冲：C=53 相对被替换最弱 B=50 增益 3 < 5 → 不换币
     stub = _Stub(hedge=True)
     assert evolve_fn(stub, {"A": 90.0, "B": 50.0, "C": 53.0}, None, None) == ["A", "B"]

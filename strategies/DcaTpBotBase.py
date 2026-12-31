@@ -1062,59 +1062,121 @@ class DcaTpBotBase(IStrategy):
             self._historical_funding_frames = (frames, seconds)
         return self._historical_funding_frames
 
+    def _hist_cfg_cache_enabled(self) -> bool:
+        """仅普通回测启用扫描配置缓存；hyperopt 同进程多轮参数不复用。"""
+        runmode = (self.config or {}).get("runmode")
+        return getattr(runmode, "value", runmode) == "backtest"
+
     def _update_historical_universe(self, current_time: datetime) -> None:
-        volume_top_n, mcap_top_n, hedge = self._historical_universe_settings()
-        scanner_cfg = self._historical_scanner_config()
-        try:
-            min_atr_pct = float(scanner_cfg.get("scanner_min_atr_pct", 3.0))
-        except (TypeError, ValueError):
-            min_atr_pct = 3.0
-        try:
-            max_hurst = float(scanner_cfg.get("scanner_max_hurst", 0.65))
-        except (TypeError, ValueError):
-            max_hurst = 0.65
-        try:
-            max_adx = float(scanner_cfg.get("scanner_max_adx", 0.0))
-        except (TypeError, ValueError):
-            max_adx = 0.0
-        daily_trend_enable = bool(scanner_cfg.get("scanner_daily_trend_enable", False)) and not hedge
-        try:
-            daily_ema_fast = max(2, int(scanner_cfg.get("scanner_daily_ema_fast", 20) or 20))
-        except (TypeError, ValueError):
-            daily_ema_fast = 20
-        try:
-            daily_ema_mid = max(daily_ema_fast + 1, int(scanner_cfg.get("scanner_daily_ema_mid", 50) or 50))
-        except (TypeError, ValueError):
-            daily_ema_mid = max(daily_ema_fast + 1, 50)
-        try:
-            daily_ema_slow = max(daily_ema_mid + 1, int(scanner_cfg.get("scanner_daily_ema_slow", 200) or 200))
-        except (TypeError, ValueError):
-            daily_ema_slow = max(daily_ema_mid + 1, 200)
-        daily_frames = self._historical_daily_frames() if daily_trend_enable else {}
-        mcap_supplies = (
-            self._historical_mcap_supplies() if mcap_top_n > 0 else {}
+        now = pd.Timestamp(current_time)
+        now = now.tz_localize("UTC") if now.tzinfo is None else now.tz_convert("UTC")
+        last = self._historical_universe_last_scan
+        pending_at = self._historical_universe_pending_at
+        close_refresh_due = pending_at is not None and now >= pending_at
+        # 前置早退：未到定时刷新且无平仓待刷新时，直接返回，避免每根 5m K
+        # 都解析配置、重建 mcap 供应量字典、扫描持仓等。满仓降频只会放大间隔，
+        # 因此先用基础间隔判断，到点后再检查是否满仓，到期判定与原先完全一致。
+        if last is not None and not close_refresh_due:
+            base_interval = max(0.0, float(self._dynamic_whitelist_interval_hours()))
+            if base_interval <= 0:
+                return
+            elapsed = (now - last).total_seconds()
+            if elapsed < base_interval * 3600:
+                return
+            interval = pure_effective_refresh_interval(
+                base_interval, self._is_full_slots(current_time)
+            )
+            if interval <= 0 or elapsed < interval * 3600:
+                return
+
+        cache_enabled = self._hist_cfg_cache_enabled()
+        settings = (
+            getattr(self, "_hist_universe_cfg_cache", None)
+            if cache_enabled else None
         )
+        if settings is None:
+            volume_top_n, mcap_top_n, hedge = self._historical_universe_settings()
+            scanner_cfg = self._historical_scanner_config()
+            try:
+                min_atr_pct = float(scanner_cfg.get("scanner_min_atr_pct", 3.0))
+            except (TypeError, ValueError):
+                min_atr_pct = 3.0
+            try:
+                max_hurst = float(scanner_cfg.get("scanner_max_hurst", 0.65))
+            except (TypeError, ValueError):
+                max_hurst = 0.65
+            try:
+                max_adx = float(scanner_cfg.get("scanner_max_adx", 0.0))
+            except (TypeError, ValueError):
+                max_adx = 0.0
+            daily_trend_enable = (
+                bool(scanner_cfg.get("scanner_daily_trend_enable", False))
+                and not hedge
+            )
+            try:
+                daily_ema_fast = max(
+                    2, int(scanner_cfg.get("scanner_daily_ema_fast", 20) or 20)
+                )
+            except (TypeError, ValueError):
+                daily_ema_fast = 20
+            try:
+                daily_ema_mid = max(
+                    daily_ema_fast + 1,
+                    int(scanner_cfg.get("scanner_daily_ema_mid", 50) or 50),
+                )
+            except (TypeError, ValueError):
+                daily_ema_mid = max(daily_ema_fast + 1, 50)
+            try:
+                daily_ema_slow = max(
+                    daily_ema_mid + 1,
+                    int(scanner_cfg.get("scanner_daily_ema_slow", 200) or 200),
+                )
+            except (TypeError, ValueError):
+                daily_ema_slow = max(daily_ema_mid + 1, 200)
+            settings = (
+                volume_top_n,
+                mcap_top_n,
+                hedge,
+                min_atr_pct,
+                max_hurst,
+                max_adx,
+                daily_trend_enable,
+                daily_ema_fast,
+                daily_ema_mid,
+                daily_ema_slow,
+            )
+            if cache_enabled:
+                self._hist_universe_cfg_cache = settings
+        (
+            volume_top_n,
+            mcap_top_n,
+            hedge,
+            min_atr_pct,
+            max_hurst,
+            max_adx,
+            daily_trend_enable,
+            daily_ema_fast,
+            daily_ema_mid,
+            daily_ema_slow,
+        ) = settings
+        daily_frames = self._historical_daily_frames() if daily_trend_enable else {}
+        if mcap_top_n > 0:
+            mcap_supplies = (
+                getattr(self, "_hist_mcap_supplies_cache", None)
+                if cache_enabled else None
+            )
+            if mcap_supplies is None:
+                mcap_supplies = self._historical_mcap_supplies()
+                if cache_enabled:
+                    self._hist_mcap_supplies_cache = mcap_supplies
+        else:
+            mcap_supplies = {}
         if mcap_top_n > 0 and not mcap_supplies:
             raise OperationalException(
                 "Scanner backtests with market-cap TopN require circulating-supply "
                 "data (custom_params.historical_mcap_supplies). Re-run data download "
                 "or set scanner_mcap_top_n=0 to use volume-only filtering."
             )
-        now = pd.Timestamp(current_time)
-        now = now.tz_localize("UTC") if now.tzinfo is None else now.tz_convert("UTC")
-        interval = max(0.0, float(self._dynamic_whitelist_interval_hours()))
-        interval = pure_effective_refresh_interval(interval, self._is_full_slots(current_time))
-        last = self._historical_universe_last_scan
-        close_refresh_due = (
-            self._historical_universe_pending_at is not None
-            and now >= self._historical_universe_pending_at
-        )
-        periodic_due = (
-            last is None
-            or (interval > 0 and (now - last).total_seconds() >= interval * 3600)
-        )
-        if not close_refresh_due and not periodic_due:
-            return
 
         custom = (self.config or {}).get("custom_params", {}) or {}
         precomputed_path = custom.get("historical_scanner_snapshots")
