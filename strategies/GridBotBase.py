@@ -5288,6 +5288,8 @@ class GridBotBase(DcaTpBotBase):
         )
         if to_close:
             self._time_stop_active.pop(getattr(trade, "id", None), None)
+            if self._get(trade, "grid_time_stop_slots", None):
+                self._set(trade, "grid_time_stop_slots", [])
             return to_close
         ts_slot = self._grid_timeout_release_slot(
             trade, positions, executable_price, current_time
@@ -5297,6 +5299,8 @@ class GridBotBase(DcaTpBotBase):
             self._time_stop_active[getattr(trade, "id", None)] = str(
                 ts_cfg.get("source") or "grid_time_stop"
             )
+            # 记录本次超时释放的格位，供 order_filled 给成交打独立标注（时间止损箭）
+            self._set(trade, "grid_time_stop_slots", [int(ts_slot[0])])
             return [ts_slot]
         self._time_stop_active.pop(getattr(trade, "id", None), None)
         return []
@@ -7203,6 +7207,8 @@ class GridBotBase(DcaTpBotBase):
                 self._clear_full_exit_fallback(trade)
                 self._set(trade, "grid_pending_reduce", [])
                 self._set(trade, "grid_deferred_reduce", [])
+                if self._get(trade, "grid_time_stop_slots", None):
+                    self._set(trade, "grid_time_stop_slots", [])
 
                 # ★ 趋势过滤：减仓成交后标记（触发复位）
                 if self._get_bool(trade, "trend_paused", False):
@@ -7277,13 +7283,32 @@ class GridBotBase(DcaTpBotBase):
                         f"is_open={getattr(trade, 'is_open', True)} | status={order_status}"
                     )
 
-                self._record_chart_marker(
-                    event_type="exit_fill", pair=pair, trade_id=trade.id,
-                    side=self._side_str, price=entry_price, amount=margin,
-                    current_time=current_time,
-                    message="网格尾仓清理" if is_tail_cleanup else "尾仓全平",
-                    candle_time=current_time
-                )
+                if is_time_stop_exit:
+                    ts_source = (
+                        "hedge_adverse_timeout"
+                        if reason.startswith("hedge_adverse_timeout")
+                        else "grid_time_stop"
+                    )
+                    self._record_chart_marker(
+                        event_type="time_stop_release", pair=pair, trade_id=trade.id,
+                        side=self._side_str, price=entry_price, amount=margin,
+                        current_time=current_time,
+                        message=(
+                            "超时释放 " + (
+                                "逆势护栏平仓" if ts_source == "hedge_adverse_timeout"
+                                else "时间止损平仓"
+                            ) + f" 价格{entry_price:.2f}"
+                        ),
+                        candle_time=current_time
+                    )
+                else:
+                    self._record_chart_marker(
+                        event_type="exit_fill", pair=pair, trade_id=trade.id,
+                        side=self._side_str, price=entry_price, amount=margin,
+                        current_time=current_time,
+                        message="网格尾仓清理" if is_tail_cleanup else "尾仓全平",
+                        candle_time=current_time
+                    )
                 cleanup_desc = (
                     "逆势时间止损平仓" if is_time_stop_exit
                     else ("最后一格尾仓清理" if is_tail_cleanup else "碎片尾仓整笔平仓")
@@ -7450,17 +7475,45 @@ class GridBotBase(DcaTpBotBase):
                 )
 
                 # ★ 新增：记录网格减仓的图表标记
-                self._record_chart_marker(
-                    event_type="grid_reduce",  # 我们新增一种事件类型
-                    pair=pair,
-                    trade_id=trade.id,
-                    side=self._side_str,
-                    price=filled_price,
-                    amount=margin,
-                    current_time=current_time,
-                    message=f"网格减仓 价格{filled_price:.2f}",
-                    candle_time=current_time
-                )
+                # 若本批减仓格位命中「超时释放」（grid.time_stop），单独标注为时间止损箭
+                ts_slots_raw = self._get(trade, "grid_time_stop_slots", []) or []
+                try:
+                    ts_slots_set = {int(x) for x in ts_slots_raw}
+                except (TypeError, ValueError):
+                    ts_slots_set = set()
+                is_time_stop_hit = bool(ts_slots_set & pending_reduce_set)
+                if is_time_stop_hit:
+                    ts_cfg = self._grid_time_stop_cfg() or {}
+                    self._set(trade, "grid_time_stop_slots", [])
+                    self._record_chart_marker(
+                        event_type="time_stop_release",
+                        pair=pair,
+                        trade_id=trade.id,
+                        side=self._side_str,
+                        price=filled_price,
+                        amount=margin,
+                        current_time=current_time,
+                        message=(
+                            f"超时释放 {'逆势护栏' if ts_cfg.get('source') == 'hedge_adverse_timeout' else '一格'}"
+                            f" 价格{filled_price:.2f}"
+                        ),
+                        candle_time=current_time
+                    )
+                else:
+                    # 非超时释放成交：清掉残留标记，避免下次误判
+                    if ts_slots_set:
+                        self._set(trade, "grid_time_stop_slots", [])
+                    self._record_chart_marker(
+                        event_type="grid_reduce",  # 我们新增一种事件类型
+                        pair=pair,
+                        trade_id=trade.id,
+                        side=self._side_str,
+                        price=filled_price,
+                        amount=margin,
+                        current_time=current_time,
+                        message=f"网格减仓 价格{filled_price:.2f}",
+                        candle_time=current_time
+                    )
 
             # ---- D. 网格状态已清空后的实际数量清理 ----
             elif reason.startswith("grid_reduce_cleanup"):

@@ -680,6 +680,7 @@ function buildMarkers(rawEvents, candleData) {
         // 1. 获取事件时间
         const isFillEvent = [
             'grid_entry', 'grid_add', 'grid_sell', 'grid_reduce', 'exit_fill',
+            'time_stop_release',
             'manual_entry', 'manual_add', 'manual_reduce', 'manual_exit',
             'dca', 'trend_add', 'kdj_reduce'
         ].includes(e.event_type)
@@ -866,6 +867,15 @@ function buildMarkerConfig(e) {
                 shape: "arrowDown",
                 text: `${e.message || "平仓成交"} ${priceStr}`,
                 title: `价格:${priceStr || '-'}\n数量:${e.amount ?? '-'}`,
+                size: 2
+            }
+        case "time_stop_release":
+            return {
+                position: "aboveBar",
+                color: "#ff6d00",
+                shape: "arrowDown",
+                text: `${e.message || "超时释放"} ${priceStr}`,
+                title: `超时释放（grid.time_stop）\n价格:${priceStr || '-'}\n数量:${e.amount ?? '-'}`,
                 size: 2
             }
         case "bot_tp":
