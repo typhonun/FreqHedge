@@ -163,6 +163,16 @@ def test_normalize_and_validate_pinned_pairs():
     with pytest.raises(HTTPException):
         _validate_pinned_pairs(too_many)
 
+    # 多因子无手选常驻时「网格平仓后入场」强制关闭
+    no_pinned = _normalize_pinned_pairs(
+        _payload(grid={"pinned_pairs": [], "restart_after_all_tp": True})
+    )
+    assert no_pinned["gridConfig"]["grid"]["restart_after_all_tp"] is False
+    with_pinned = _normalize_pinned_pairs(
+        _payload(grid={"pinned_pairs": ["ETH/USDT:USDT"], "restart_after_all_tp": True})
+    )
+    assert with_pinned["gridConfig"]["grid"]["restart_after_all_tp"] is True
+
 
 def test_grid_pinned_pairs_helper():
     import ast

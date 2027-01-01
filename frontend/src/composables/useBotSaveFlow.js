@@ -217,6 +217,13 @@ export function useBotSaveFlow(deps) {
       } else {
         delete g.pinned_pairs_short
       }
+      // 多因子无手选常驻交易对：开关只在有常驻时可见，隐藏时统一关闭，避免残留 true 生效
+      if (isScanner) {
+        const hasPinned = (dir === 'short'
+          ? (g.pinned_pairs_short || [])
+          : (g.pinned_pairs || [])).length > 0
+        if (!hasPinned) g.restart_after_all_tp = false
+      }
     }
 
     if (pairSelectMode.value === 'hedge' && strategyConfig.grid) {

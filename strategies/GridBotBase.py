@@ -3945,6 +3945,21 @@ class GridBotBase(DcaTpBotBase):
     def _is_pinned_pair(self, pair) -> bool:
         return bool(pair) and str(pair) in (self._pinned_pairs() or [])
 
+    def _restart_reentry_allowed(self, pair) -> bool:
+        """网格全平后「平仓后入场」重启是否允许：
+
+        - 非多因子模式（手动网格等）：沿用开关；
+        - 对冲模式：由 pure_hedge_immediate_reentry_enabled 单独驱动该分支（这里也放行）；
+        - 多因子模式：仅手选常驻（pinned）对允许 restart；非 pinned 对
+          由「平仓移出白名单 → 扫描换币 → 新信号再进」的信号驱动链路负责，
+          不在此处抢跑。
+        """
+        if not bool((self._grid_cfg() or {}).get("restart_after_all_tp", False)):
+            return False
+        if not self._is_multifactor_grid():
+            return True
+        return bool(getattr(self, "_is_pinned_pair", lambda _p: False)(pair))
+
     def _pinned_reentry_enabled(self) -> bool:
         return bool((self._grid_cfg() or {}).get("restart_after_all_tp", False))
 
@@ -6155,7 +6170,12 @@ class GridBotBase(DcaTpBotBase):
                         executable_price, trade_stake, kwargs,
                     )
 
-                restart = bool(g.get("restart_after_all_tp", False)) and not trend_blocked
+                restart = (
+                    not trend_blocked
+                    and getattr(self, "_restart_reentry_allowed", lambda _p: False)(
+                        trade.pair
+                    )
+                )
                 if restart:
                     if self._get_bool(trade, "grid_stopped", False):
                         return None

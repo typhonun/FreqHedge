@@ -80,6 +80,18 @@ def _normalize_pinned_pairs(data: dict) -> dict:
         key = _pinned_pairs_key(side)
         pairs = _clean_pinned_names(grid.get(key)) if (valid_mode and enabled) else []
         grid[key] = pairs
+    # 多因子非对冲的「网格平仓后入场」只对手选常驻交易对生效：
+    # 当前方向无手选常驻时强制关闭，避免旧配置/API 提交残留 true。
+    if valid_mode:
+        sides = []
+        if enable_long:
+            sides.append("long")
+        if enable_short:
+            sides.append("short")
+        if sides and not any(
+            grid.get(_pinned_pairs_key(s)) for s in sides
+        ):
+            grid["restart_after_all_tp"] = False
     return data
 
 

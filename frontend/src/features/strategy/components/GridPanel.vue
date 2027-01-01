@@ -625,10 +625,19 @@
 
         <!-- 行1（所有模式）：入场行为 + 自适应区间 -->
         <div class="form-row">
-          <el-form-item label="网格平仓后入场" class="form-item-half">
+          <el-form-item
+            v-if="showRestartAfterAllTp"
+            label="网格平仓后入场"
+            class="form-item-half"
+          >
             <div class="input-with-icon">
               <el-switch v-model="config.grid.restart_after_all_tp" />
-              <el-tooltip placement="top" effect="dark" content="当所有网格仓位全部止盈平仓后，如果价格继续上涨/下跌，不等待回落，直接以当前价再次买入首仓">
+              <el-tooltip placement="top" effect="dark">
+                <template #content>
+                  当所有网格仓位全部止盈平仓后，如果价格继续上涨/下跌，不等待回落，直接以当前价再次买入首仓。<br/>
+                  多因子模式下仅对「手选常驻交易对」生效：常驻对平仓后立即重开（不受区间/首仓位置过滤）；<br/>
+                  非手选对仍按「平仓移出白名单 → 换币扫描 → 新信号再进」的信号驱动链路，不由此开关抢跑。
+                </template>
                 <el-icon class="section-label__info"><InfoFilled /></el-icon>
               </el-tooltip>
             </div>
@@ -913,6 +922,20 @@ const props = defineProps({
 })
 
 const isHedgeMode = computed(() => props.hedgeMode)
+
+// 多因子模式下「网格平仓后入场」仅对手选常驻交易对生效：
+// 无手选交易对时隐藏该开关，有手选时按方向判断对应字段非空才显示
+const pinnedFieldKey = computed(() =>
+  props.direction === 'short' ? 'pinned_pairs_short' : 'pinned_pairs'
+)
+const hasPinnedPairs = computed(() => {
+  const pairs = props.config?.grid?.[pinnedFieldKey.value]
+  return Array.isArray(pairs) && pairs.length > 0
+})
+const showRestartAfterAllTp = computed(() => {
+  if (!props.isScanner || props.hedgeMode) return true
+  return hasPinnedPairs.value
+})
 
 // 对冲定时换币：以 dynamic_whitelist_interval_hours > 0 表示开启，0 表示关闭
 const lastHedgeTimedSwapHours = ref(2)
