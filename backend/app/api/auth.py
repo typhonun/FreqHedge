@@ -24,6 +24,37 @@ security = HTTPBearer(auto_error=False)
 _login_fails: dict = defaultdict(lambda: [0, 0.0])
 
 
+def _is_trusted_proxy(host: str) -> bool:
+    """直连方是本机/内网（如 nginx 容器）时才采信转发头，避免公网客户端伪造。"""
+    import ipaddress
+    try:
+        addr = ipaddress.ip_address((host or "").strip())
+    except ValueError:
+        return False
+    return addr.is_loopback or addr.is_private or addr.is_link_local
+
+
+def _client_ip(request: Request) -> str:
+    """取真实客户端 IP：反向代理后 request.client.host 是代理 IP。
+
+    仅当直连方是受信代理时读转发头：优先 X-Real-IP（nginx 用 $remote_addr
+    覆盖，客户端传不进来），其次 X-Forwarded-For 的最右一项（最近一层代理
+    追加的真实地址）；直连后端时忽略这些头，防止伪造绕过限流。
+    """
+    peer = request.client.host if request.client else "unknown"
+    if not _is_trusted_proxy(peer):
+        return peer
+    real = (request.headers.get("x-real-ip") or "").strip()
+    if real:
+        return real
+    xff = (request.headers.get("x-forwarded-for") or "").strip()
+    if xff:
+        parts = [p.strip() for p in xff.split(",") if p.strip()]
+        if parts:
+            return parts[-1]
+    return peer
+
+
 def _check_login_rate_limit(ip: str, email: str) -> None:
     count, window_start = _login_fails[(ip, email.lower())]
     if count >= LOGIN_RATE_LIMIT_MAX_FAILS and (time.time() - window_start) < LOGIN_RATE_LIMIT_WINDOW_SECONDS:
@@ -200,7 +231,7 @@ async def register(body: RegisterIn, db: Session = Depends(get_db)):
 
 @router.post("/login")
 def login(body: LoginIn, request: Request, db: Session = Depends(get_db)):
-    ip = request.client.host if request.client else "unknown"
+    ip = _client_ip(request)
     _check_login_rate_limit(ip, body.email)
 
     user = AuthService.get_by_email(db, body.email)
