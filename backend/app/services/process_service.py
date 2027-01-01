@@ -353,6 +353,62 @@ class ProcessService:
         for pid in re.findall(r"pid=(\d+)", out) or re.findall(r"^\s*(\d+)\s*$", out, re.M):
             if pid != "0" and pid not in pids:
                 pids.append(pid)
+        if not pids:
+            # 镜像里可能没有 ss/lsof（旧 Dockerfile 只装 curl），回退读 /proc，
+            # 否则容器内 stop/restart 会静默失效（拿不到 PID 就杀不掉进程）。
+            pids = ProcessService._get_port_pids_proc(port)
+        return pids
+
+    @staticmethod
+    def _get_port_pids_proc(port):
+        """Linux 兜底：从 /proc/net/tcp{,6} 找 LISTEN 端口的 socket inode，
+        再反查 /proc/*/fd 得到持有该 socket 的 PID。"""
+        if os.name == "nt":
+            return []
+        inodes = set()
+        for table in ("/proc/net/tcp", "/proc/net/tcp6"):
+            try:
+                with open(table, "r", encoding="utf-8", errors="ignore") as fh:
+                    next(fh, None)
+                    for line in fh:
+                        parts = line.split()
+                        if len(parts) < 10 or parts[3] != "0A":
+                            continue
+                        try:
+                            local_port = int(parts[1].rsplit(":", 1)[1], 16)
+                        except (IndexError, ValueError):
+                            continue
+                        if local_port != port:
+                            continue
+                        inode = parts[9]
+                        if inode and inode != "0":
+                            inodes.add(inode)
+            except OSError:
+                continue
+        if not inodes:
+            return []
+        pids = []
+        try:
+            entries = os.listdir("/proc")
+        except OSError:
+            return pids
+        for entry in entries:
+            if not entry.isdigit():
+                continue
+            fd_dir = f"/proc/{entry}/fd"
+            try:
+                fds = os.listdir(fd_dir)
+            except OSError:
+                continue
+            for fd in fds:
+                try:
+                    target = os.readlink(f"{fd_dir}/{fd}")
+                except OSError:
+                    continue
+                if target.startswith("socket:[") and target[8:-1] in inodes:
+                    if entry not in pids:
+                        pids.append(entry)
+                    break
         return pids
 
     @staticmethod

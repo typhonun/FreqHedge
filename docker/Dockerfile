@@ -49,8 +49,10 @@ ENV PYTHONUNBUFFERED=1 \
     FREQHEDGE_STRATEGIES_DIR=/app/strategies
 
 # freqtrade 运行时依赖（编译型轮子之外仍需的系统库）
+# iproute2 + lsof：ProcessService.get_port_pids 需要在容器内按端口查 PID
+# （停止/重启 bot 依赖它；缺了会静默失效）。没有时仍有 /proc 纯 Python 兜底。
 RUN apt-get update && apt-get install -y --no-install-recommends \
-        curl ca-certificates libssl3 libffi8 \
+        curl ca-certificates libssl3 libffi8 iproute2 lsof \
     && rm -rf /var/lib/apt/lists/*
 
 # 代码：后端 + 策略（唯一事实来源）+ 模板
