@@ -512,6 +512,7 @@ def get_profit_summary(snapshot=None, bot_id: int | None = None, dry_run: bool |
         short_trades=short_trades,
         long_status=long_positions,
         short_status=short_positions,
+        bot_id=bot_id,
         dry_run=dry_run,
     )
 

@@ -335,7 +335,10 @@ def record_metrics():
 
             s = get_account_summary(snap)
             f = get_floating_profit(snap)
-            p = get_total_profit_summary(snap)
+            # 必须带 bot_id：否则 get_closed_profit_summary 会把全部归档盈亏
+            # 叠加到每个 bot 的记录上，多条 bot 同时运行时收益被重复计入、
+            # 收益曲线出现凭空跳升（且归档后永久保留）。
+            p = get_total_profit_summary(snap, bot_id=bid, dry_run=bot.get("dryRun"))
 
             db.add(EquityHistory(
                 bot_id=bid, timestamp=now,
