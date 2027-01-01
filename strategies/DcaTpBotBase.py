@@ -1594,8 +1594,13 @@ class DcaTpBotBase(IStrategy):
                 return
 
             if self._is_whitelist_scanning():
-                # 有扫描进行中（通常是平仓触发）：跳过本轮，等其结束
-                return
+                # 有扫描进行中（通常是平仓触发）：跳过本轮，等其结束。
+                # 但上一轮失败残留的过期/陈旧锁不能卡死后续重试：仅在确实没有
+                # 进程内活跃扫描时清掉它，然后继续本轮重试。
+                if not getattr(self, "_local_whitelist_scanning", False):
+                    self._set_whitelist_scanning_lock(False)
+                else:
+                    return
 
             logger.info(
                 f"{PAIR_SWITCH_TAG} 定时刷新动态白名单 | "
@@ -2012,6 +2017,9 @@ class DcaTpBotBase(IStrategy):
                         if result.get('success'):
                             self._last_whitelist_scan_ts = _time.time()
                             self._whitelist_scan_failed = False
+                            # ★ 成功也必须释放扫描锁，否则 ttl_sec=300 的残留锁会持续
+                            #   拦截 confirm_trade_entry（scan_lock 门禁）直到 TTL 过期
+                            self._set_whitelist_scanning_lock(False, closed_pair=closed_pair)
                             logger.info(
                                 f"{PAIR_SWITCH_TAG} ✅ 动态白名单扫描并生效 | "
                                 f"新币={result.get('new_pair')} | "
@@ -2039,6 +2047,7 @@ class DcaTpBotBase(IStrategy):
 
         except Exception as e:
             self._set_whitelist_scanning_lock(False, closed_pair=closed_pair)
+            self._whitelist_scan_failed = True
             logger.exception(f"{PAIR_SWITCH_TAG} _fire_dynamic_whitelist_scan 异常")
 
     # ============================================================
