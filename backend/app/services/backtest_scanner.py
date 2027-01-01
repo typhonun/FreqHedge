@@ -1090,11 +1090,16 @@ def _precompute_historical_scanner(
         and "fork" in multiprocessing.get_all_start_methods()
     )
     if not _env_mode or _env_mode == "auto":
-        # 无 fork 平台（Windows）默认线程模式：父进程只加载/预计算一次全市场数据与
-        # indicator_views，线程共享同一份只读视图。旧的 spawn 路径会让每个 worker
-        # 重复全量读盘并重算 Hurst 循环（内存/耗时按 worker 数放大，且首个 cutoff
-        # 完成前无任何进度输出，表现为卡在“按历史时点预计算多因子名单”）。
-        _mode = "process" if _fork_available else "thread"
+        # 默认线程模式：父进程只加载/预计算一次全市场数据与 indicator_views，
+        # 线程共享同一份只读视图。旧的 spawn 路径会让每个 worker 重复全量读盘
+        # 并重算 Hurst 循环（内存/耗时按 worker 数放大，且首个 cutoff 完成前无
+        # 任何进度输出，表现为卡在“按历史时点预计算多因子名单”）。
+        #
+        # Linux 上不能默认 fork：后端是 uvicorn 多线程进程（线程池/调度器），
+        # 多线程进程 fork 会继承其它线程持有的锁并在子进程里永远等待——
+        # 表现为所有 worker 0% CPU 卡死（Docker 下曾卡 2 小时）。需要进程并行
+        # 可显式设置 DCATP_SCANNER_PRECOMPUTE_MODE=spawn（安全）或 process。
+        _mode = "thread"
     else:
         _mode = _env_mode
     _use_threads = _mode in ("thread", "threads", "threadpool")
@@ -1138,6 +1143,35 @@ def _precompute_historical_scanner(
                 return out
             except Exception as exc:
                 print(f"[HistoricalScanner] 指标预计算并行失败，回退串行: {exc}")
+                _report_init(0, total, label)
+        # Linux 线程模式（默认）：不 fork，用线程池按 symbol 分片并行；
+        # 视图共享只读，结果与串行完全一致。
+        elif workers > 1 and total > 1 and _use_threads:
+            try:
+                from concurrent.futures import ThreadPoolExecutor, as_completed
+                chunk_count = min(workers, total)
+                iv_chunks = [
+                    {s: views[s] for s in symbols[i::chunk_count]}
+                    for i in range(chunk_count)
+                ]
+                iv_chunks = [chunk for chunk in iv_chunks if chunk]
+                out = {}
+                completed_chunks = 0
+                step = max(1, total // len(iv_chunks))
+                with ThreadPoolExecutor(max_workers=len(iv_chunks)) as iv_pool:
+                    futures = [
+                        iv_pool.submit(prepare_indicator_views, chunk)
+                        for chunk in iv_chunks
+                    ]
+                    for fut in as_completed(futures):
+                        out.update(fut.result())
+                        completed_chunks += 1
+                        _report_init(
+                            min(total, completed_chunks * step), total, label
+                        )
+                return out
+            except Exception as exc:
+                print(f"[HistoricalScanner] 指标预计算线程并行失败，回退串行: {exc}")
                 _report_init(0, total, label)
         out = {}
         batch_size = 16
