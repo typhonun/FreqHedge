@@ -1,10 +1,10 @@
 import requests
 from datetime import datetime, timezone
 
+from config.settings import API_BASE_URL
 
-EVENT_API = (
-    "http://127.0.0.1:9000/chart/event"
-)
+# 容器内后端自身是 http://backend:9000，不能用 127.0.0.1；统一走 FREQHEDGE_API_BASE_URL
+EVENT_API = (API_BASE_URL or "http://127.0.0.1:9000").rstrip("/") + "/chart/event"
 
 
 def record_event(
