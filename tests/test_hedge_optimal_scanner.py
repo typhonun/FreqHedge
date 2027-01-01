@@ -131,8 +131,12 @@ def test_initialize_empty_scanner_whitelist_supports_hedge(kv_store):
         }
     }
     _initialize_empty_scanner_whitelist(7, data)
-    assert kv_store["grid_whitelist_state_7_long"] == {"whitelist": []}
-    assert kv_store["grid_whitelist_state_7_short"] == {"whitelist": []}
+    assert kv_store["grid_whitelist_state_7_long"] == {
+        "whitelist": [], "pinned_pairs": [],
+    }
+    assert kv_store["grid_whitelist_state_7_short"] == {
+        "whitelist": [], "pinned_pairs": [],
+    }
 
 
 def _load_pure_optimal_min_score():
