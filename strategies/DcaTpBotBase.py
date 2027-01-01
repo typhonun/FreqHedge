@@ -105,7 +105,7 @@ _direction_cache = {
     "data": None,
 }
 
-RISK_API_URL = "http://127.0.0.1:9000/api/risk/direction"
+RISK_API_URL = os.environ.get("DCATP_API_URL", "http://127.0.0.1:9000").rstrip("/") + "/api/risk/direction"
 
 
 def pure_roi_target(levels, elapsed):

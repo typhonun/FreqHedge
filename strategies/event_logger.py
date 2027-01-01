@@ -6,7 +6,7 @@ import threading
 import queue
 import time
 
-EVENT_API = "http://127.0.0.1:9000/chart/event"
+EVENT_API = os.environ.get("DCATP_API_URL", "http://127.0.0.1:9000").rstrip("/") + "/chart/event"
 
 # =========================================================
 # ★ 异步队列机制（生产者-消费者模型）

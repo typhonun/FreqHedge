@@ -8,7 +8,7 @@ import time
 import shutil
 import importlib.util
 
-from config.settings import FREQTRADE_DIR, SERVICE_TOKEN
+from config.settings import FREQTRADE_DIR, SERVICE_TOKEN, API_BASE_URL
 from app.services.freqtrade_client import FreqtradeClient
 from pathlib import Path
 
@@ -118,6 +118,7 @@ class ProcessService:
                 import os as _os
                 _env = dict(_os.environ)
                 _env["DCATP_SERVICE_TOKEN"] = SERVICE_TOKEN
+                _env["DCATP_API_URL"] = API_BASE_URL
 
                 proc = subprocess.Popen(
                     [
@@ -208,6 +209,7 @@ class ProcessService:
         import os as _os
         _env = dict(_os.environ)
         _env["DCATP_SERVICE_TOKEN"] = SERVICE_TOKEN
+        _env["DCATP_API_URL"] = API_BASE_URL
 
         try:
             proc = subprocess.Popen(
