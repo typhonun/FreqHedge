@@ -30,7 +30,7 @@ export default defineConfig({
       // 同源部署：前端请求为根路径（API 前缀为空），与后端路由前缀一一对应直转（不剥前缀）。
       // 生产由 nginx 反代处理（见 docker/nginx.conf），保持双端规则一致：
       // 页面导航（Accept: text/html）不代理，交给 vite SPA 回退。
-      '^/(auth|bots|position|chart|logs|exchange|combo)': {
+      '^/(auth|bots|position|chart|logs|exchange|combo|license)': {
         target: 'http://127.0.0.1:9000',
         changeOrigin: true,
         bypass: (req) => (isHtmlNavigation(req) ? '/index.html' : null),

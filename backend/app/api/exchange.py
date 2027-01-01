@@ -10,6 +10,7 @@ from app.services.bot_manager import BotManager
 from app.services.config_service import ConfigService
 from app.services.freqtrade_client import FreqtradeClient
 from app.services.bot_runtime import list_running_bots, list_all_bots, get_bot_url
+from app.services.license_service import LicenseService
 
 router = APIRouter()
 
@@ -202,6 +203,9 @@ def list_accounts(db: Session = Depends(get_db)):
 
 @router.post("/accounts")
 def create_account(account: dict = Body(...), db: Session = Depends(get_db)):
+    # 已有账户（带 id）走更新分支，不占新增配额
+    if not str(account.get("id") or "").strip():
+        LicenseService.ensure_quota("exchange_accounts")
     saved = ExchangeAccountService.upsert(db, account)
     return {"success": True, "account": saved}
 

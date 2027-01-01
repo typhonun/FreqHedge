@@ -10,7 +10,9 @@ from contextlib import asynccontextmanager
 from config.settings import CORS_ORIGINS
 from app.models import user as _user_model  # noqa 确保建表
 from app.models import exchange_account as _exchange_account_model  # noqa 确保建表
+from app.models import license as _license_model  # noqa 确保建表
 from app.api import auth
+from app.api import license as license_api
 from app.api.auth import get_current_user, require_auth_or_service_callback
 from app.api.chart import cache_refresh_loop
 from app.services.risk_service import RiskService
@@ -130,3 +132,4 @@ app.include_router(exchange.router, prefix="/exchange", tags=["exchange"], depen
 app.include_router(auth.router,     prefix="/auth", tags=["auth"])
 app.include_router(scanner.router,  prefix="/api/scanner", tags=["scanner"], dependencies=_protected)
 app.include_router(combo.router,    prefix="/combo", tags=["combo"], dependencies=_protected)
+app.include_router(license_api.router, prefix="/license", tags=["license"], dependencies=_protected)

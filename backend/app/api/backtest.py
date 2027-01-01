@@ -24,6 +24,7 @@ from pydantic import BaseModel
 
 from app.core.strategy_registry import get_strategy, strategy_class
 from app.services import backtest_job
+from app.services.license_service import LicenseService
 from app.services.backtest_config import (
     FREQTRADE_EXE,
     _backtest_universe_candidates,
@@ -118,6 +119,8 @@ class DownloadDataRequest(BaseModel):
 
 @router.post("/{bot_id}/backtest")
 async def run_backtest(bot_id: int, req: BacktestRequest):
+    LicenseService.ensure_can_start()
+    LicenseService.ensure_quota("backtest_concurrency")
     bot = BotManager.get(bot_id)
     if not bot:
         raise HTTPException(404, "bot not found")
@@ -2343,6 +2346,8 @@ def _start_temp_hedge_backtest(bot_id: int, req: BacktestRequest, raw_legs, time
 
 @router.post("/{bot_id}/backtest/start")
 async def start_backtest(bot_id: int, req: BacktestRequest):
+    LicenseService.ensure_can_start()
+    LicenseService.ensure_quota("backtest_concurrency")
     if not FREQTRADE_EXE:
         raise HTTPException(500, "freqtrade 可执行文件未找到")
 
@@ -2486,6 +2491,7 @@ async def backtest_progress(bot_id: int, job_id: str):
 
 @router.get("/{bot_id}/backtest/report/{job_id}")
 async def download_backtest_report(bot_id: int, job_id: str):
+    LicenseService.ensure_features_allowed(["backtest_export"])
     job = get_job(job_id)
     if not job:
         raise HTTPException(404, "job not found")

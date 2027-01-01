@@ -1,0 +1,22 @@
+# FreqHedge 授权服务（独立部署，公网 HTTPS）
+# 用法：
+#   cp .env.example .env  # 填入 LS_SIGNING_PRIVATE_KEY / Paddle webhook secret 等
+#   docker compose up -d --build
+services:
+  license-server:
+    build: .
+    image: freqhedge-license-server:latest
+    container_name: freqhedge-license-server
+    restart: unless-stopped
+    env_file:
+      - .env
+    ports:
+      # 生产建议仅绑定本机由宿主机反代提供 HTTPS；或直接映射后套 TLS
+      - "${LS_PORT:-9100}:9100"
+    volumes:
+      - license-data:/data
+    environment:
+      LS_DB_PATH: /data/licenses.db
+
+volumes:
+  license-data:

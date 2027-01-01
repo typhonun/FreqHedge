@@ -2,6 +2,7 @@
 import { defineStore } from 'pinia'
 import { TOKEN_KEY } from '@/api/http'
 import { authApi } from '@/api/http-auth'
+import { useLicenseStore } from '@/stores/licenseStore'
 
 const api = authApi
 
@@ -73,6 +74,7 @@ export const useAuthStore = defineStore('auth', {
       this.token = access_token
       this.user = user
       localStorage.setItem(TOKEN_KEY, access_token)
+      useLicenseStore().fetchStatus().catch(() => {})
     },
   },
 })

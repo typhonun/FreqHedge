@@ -1,5 +1,18 @@
 <template>
   <div class="bot-list-page">
+    <el-alert
+      v-if="license.enforced && (license.isExpired || license.quotaReached('bots'))"
+      type="warning"
+      show-icon
+      :closable="false"
+      class="license-banner"
+    >
+      <template #title>
+        <span v-if="license.isExpired">订阅已到期：当前禁止新建 / 启动机器人。</span>
+        <span v-else>机器人数量已达当前套餐上限（{{ license.usage?.bots ?? 0 }} / {{ license.limits?.bots ?? '—' }}）。</span>
+        <el-button type="primary" link @click="goSubscription">升级订阅</el-button>
+      </template>
+    </el-alert>
     <el-card class="toolbar-card" shadow="never">
       <div class="toolbar">
         <el-radio-group v-model="filterStatus" size="default">
@@ -301,6 +314,7 @@ import { ElMessage, ElMessageBox } from 'element-plus'
 import { useBotStore } from '@/stores/botStore.js'
 import { useModeStore } from '@/stores/modeStore'
 import { usePrefStore } from '@/stores/prefStore'
+import { useLicenseStore } from '@/stores/licenseStore'
 import StrategySelectDialog from '@/components/common/StrategySelectDialog.vue'
 import axios from 'axios'
 const API = ''
@@ -315,7 +329,10 @@ const showStrategyDialog = ref(false)
 
 const { state, fetchBots, toggleBot, deleteBot, createDraft } = useBotStore()
 const modeStore = useModeStore()
+const license = useLicenseStore()
 const bots = computed(() => state.bots)
+
+const goSubscription = () => router.push({ name: 'SettingsSubscription' })
 
 const loadingIds = ref(new Set())
 
@@ -326,6 +343,18 @@ const filteredBots = computed(() => {
 })
 
 const goCreate = () => {
+  if (!license.enforced) {
+    showStrategyDialog.value = true
+    return
+  }
+  if (license.isExpired) {
+    ElMessage.warning('订阅已到期，请前往「设置 → 订阅」续费激活后再新建机器人')
+    return
+  }
+  if (license.quotaReached('bots')) {
+    ElMessage.warning(`当前套餐机器人数量已达上限（${license.limits?.bots ?? '—'}），请升级订阅`)
+    return
+  }
   showStrategyDialog.value = true
 }
 

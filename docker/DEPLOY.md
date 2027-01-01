@@ -59,3 +59,20 @@ cd ../frontend && pnpm build   # 产物 dist/ 交给宿主机 nginx 托管，并
 - [ ] `docker compose restart backend`（或重建容器）后，已保存的 bot 配置、用户、历史回测/交易记录不丢失
 - [ ] 对外仅 web 端口可达；`curl http://127.0.0.1:9000/` 从宿主机无法直达后端（Docker 方式）
 - [ ] 改一行后端展示文案并 `git pull` + rebuild 后，页面生效；未 rebuild 时确认仍是旧版本（验证“内置代码需 rebuild”的预期）
+
+## 订阅与授权（License）
+
+自托管实例默认按**免费档**运行（1 个机器人 / 1 个交易所账户 / 1 个并发回测，高级功能未解锁）。订阅后输入 License Key 激活即可解锁配额与高级功能（多因子选币、网格多空对冲、组合级风控、回测报告导出）。
+
+1. 在 `license-server/` 按 `license-server/README.md` 部署授权服务并生成密钥对；
+2. 在自托管实例的 `backend/.env` 中设置：
+   - `FREQHEDGE_LICENSE_SERVER_URL=https://<授权服务域名>`
+   - `FREQHEDGE_LICENSE_PUBLIC_KEY=<license-server 生成的公钥>`
+3. 登录 FreqHedge → 设置 → 订阅，粘贴 License Key 并点击“激活”。
+4. 激活后后端每 6 小时自动心跳续签；断网时宽限 7 天内功能正常，超过宽限期进入只读模式（不影响已运行 bot，仅禁止新建/启动/回测/扫描/导出）。
+5. 常见报错：
+   - `ACTIVATION_LIMIT`（409）：该 License 已绑定其他实例，需在授权服务执行 `python scripts/admin.py reset-activations --key <key>` 重置；
+   - `REVOKED` / `EXPIRED`：订阅被吊销或到期，续费后重新激活；
+   - `TOKEN_INVALID`：公钥与授权服务私钥不匹配，检查 `FREQHEDGE_LICENSE_PUBLIC_KEY`；
+   - 无法连接授权服务：检查 `FREQHEDGE_LICENSE_SERVER_URL` 与网络。
+6. 自托管默认 `FREQHEDGE_LICENSE_ENFORCE=false`（不启用门控，前端也不显示订阅入口，功能完整）。仅在部署云版、需要授权控制时显式置 `true`。

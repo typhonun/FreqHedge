@@ -24,20 +24,30 @@
 </template>
 
 <script setup>
+import { computed } from 'vue'
 import { useRouter, useRoute } from 'vue-router'
 import {
   User, Setting, Key, TrendCharts, Warning,
-  Bell, Folder, Delete
+  Bell, Folder, Delete, Ticket
 } from '@element-plus/icons-vue'
+import { useLicenseStore } from '@/stores/licenseStore'
 
 const router = useRouter()
 const route = useRoute()
+const license = useLicenseStore()
 
-const menu = [
-  { path: '/settings/profile',      label: '账户',        icon: User },
-  { path: '/settings/preferences',  label: '偏好',        icon: Setting },
-  { path: '/settings/exchanges',    label: '交易所 API',  icon: Key },
-]
+// 只有后端启用授权门控时才显示「订阅」入口；自托管默认不显示
+const menu = computed(() => {
+  const items = [
+    { path: '/settings/profile',      label: '账户',        icon: User },
+    { path: '/settings/preferences',  label: '偏好',        icon: Setting },
+    { path: '/settings/exchanges',    label: '交易所 API',  icon: Key },
+  ]
+  if (license.enforced) {
+    items.push({ path: '/settings/subscription', label: '订阅', icon: Ticket })
+  }
+  return items
+})
 
 const isActive = (path) => route.path === path
 const go = (path) => router.push(path)

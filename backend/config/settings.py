@@ -210,3 +210,14 @@ CORS_ORIGINS = [o.strip() for o in _raw_cors.split(",") if o.strip()]
 # ===== 登录失败限速（内存计数，按 IP+邮箱；进程重启后清零）=====
 LOGIN_RATE_LIMIT_MAX_FAILS = _env_int("FREQHEDGE_LOGIN_RATE_LIMIT_MAX_FAILS", 5)
 LOGIN_RATE_LIMIT_WINDOW_SECONDS = _env_int("FREQHEDGE_LOGIN_RATE_LIMIT_WINDOW_SECONDS", 300)
+
+# ===== 订阅授权（License）=====
+# 自托管实例按 License 令牌解锁配额与高级功能；未激活按免费档运行。
+# 授权服务地址留空时不启用激活/心跳（仍按免费档判定）。
+LICENSE_SERVER_URL = os.getenv("FREQHEDGE_LICENSE_SERVER_URL", "").strip().rstrip("/")
+# 授权服务 Ed25519 公钥（与 license-server 的 LS_SIGNING_PUBLIC_KEY 对应）
+LICENSE_PUBLIC_KEY = os.getenv("FREQHEDGE_LICENSE_PUBLIC_KEY", "").strip()
+LICENSE_HEARTBEAT_SECONDS = _env_int("FREQHEDGE_LICENSE_HEARTBEAT_SECONDS", 6 * 3600)
+LICENSE_OFFLINE_GRACE_DAYS = _env_int("FREQHEDGE_LICENSE_OFFLINE_GRACE_DAYS", 7)
+# 默认 false：自托管版不启用门控（完整功能）。仅在部署云版时显式置 true。
+LICENSE_ENFORCE = _env_bool("FREQHEDGE_LICENSE_ENFORCE", False)

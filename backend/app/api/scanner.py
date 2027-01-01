@@ -4,6 +4,7 @@ from app.api.auth import get_service_or_current_user
 from pydantic import BaseModel
 from typing import Optional
 from app.services.grid_scanner import GridScanner
+from app.services.license_service import require_feature
 import asyncio
 import logging
 import time
@@ -34,7 +35,7 @@ class BotBoundsRequest(BaseModel):
     persist: bool = True
 
 
-@router.get("/grid")
+@router.get("/grid", dependencies=[Depends(require_feature("scanner_multi"))])
 async def scan_grid_pairs(
     volume_top_n: int = Query(200, ge=0, le=2000),
     mcap_max_rank: int = Query(200, ge=0, le=2000),
@@ -69,7 +70,7 @@ async def scan_grid_pairs(
     return result
 
 
-@router.get("/hedge")
+@router.get("/hedge", dependencies=[Depends(require_feature("scanner_multi"))])
 async def scan_hedge_pairs(
     count: int = Query(10, ge=1, le=50),
     volume_top_n: int = Query(200, ge=0, le=2000),

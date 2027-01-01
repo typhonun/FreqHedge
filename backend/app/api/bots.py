@@ -1,6 +1,7 @@
 # backend/app/api/bots.py
-from fastapi import APIRouter, Depends, HTTPException, Query
+from fastapi import APIRouter, Depends, HTTPException, Query, Request
 from app.api.auth import get_service_or_current_user
+from app.services.license_service import LicenseService, ensure_feature_unless_service
 from pydantic import BaseModel
 from typing import Optional
 from concurrent.futures import ThreadPoolExecutor
@@ -277,6 +278,7 @@ async def create_draft_bot(
     dry_run: bool | None = Query(None),
 ):
     """新建草稿 bot，模式由当前前端交易模式明确传入。"""
+    LicenseService.ensure_can_start()
     bot = BotManager.create_draft(strategy_type=strategyType, dry_run=dry_run)
     try:
         ConfigService.generate_configs(bot["id"], {
@@ -322,6 +324,10 @@ async def create_bot(payload: BotPayload):
         )
     )
 
+    LicenseService.ensure_can_start()
+    LicenseService.ensure_quota("bots")
+    LicenseService.ensure_config_allowed(data)
+
     # ★ 调用网格资金校验
     _validate_grid_capital(data)
     _validate_pinned_pairs(data)
@@ -353,6 +359,8 @@ async def update_bot(bot_id: int, payload: BotPayload):
         )
     )
     previous_bot = BotManager.get(bot_id)
+
+    LicenseService.ensure_config_allowed(data)
 
     # ★ 调用网格资金校验
     _validate_grid_capital(data)
@@ -448,6 +456,10 @@ async def start_bot(bot_id: int):
     bot = BotManager.get(bot_id)
     if not bot:
         raise HTTPException(404, "bot not found")
+    LicenseService.ensure_can_start()
+    LicenseService.ensure_config_allowed(bot)
+    if bot.get("status") == "draft":
+        LicenseService.ensure_quota("bots")
     # 存量/草稿机器人启动前再兜底校验：防止绕过前端重复开仓（排除自身）
     is_hedge_leg = bool(((bot.get("gridConfig") or {}).get("grid") or {}).get("hedge_group"))
     if not is_hedge_leg:
@@ -687,7 +699,8 @@ def _empty_whitelist_scan_reason(score_map, target_count, accumulate, optimal_mi
 
 
 @router.post("/{bot_id}/dynamic-whitelist-scan", dependencies=[Depends(get_service_or_current_user)])
-async def dynamic_whitelist_scan(bot_id: int, payload: DynamicWhitelistRequest):
+async def dynamic_whitelist_scan(bot_id: int, payload: DynamicWhitelistRequest, request: Request):
+    ensure_feature_unless_service(request, "scanner_multi")
     """
     动态白名单扫描严格顺序：
     1. 写入扫描锁（阻止期间新开仓）

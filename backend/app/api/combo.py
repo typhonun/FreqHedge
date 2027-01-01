@@ -4,6 +4,7 @@ from pydantic import BaseModel
 from typing import List
 import json
 from pathlib import Path
+from app.services.license_service import LicenseService
 
 router = APIRouter()
 CONFIG_FILE = Path("config/combo_profit.json")
@@ -46,6 +47,7 @@ def get_combo_config():
 
 @router.post("")
 def save_combo_config(cfg: ComboConfigPayload):
+    LicenseService.ensure_features_allowed(["portfolio_risk"])
     CONFIG_FILE.parent.mkdir(exist_ok=True)
     CONFIG_FILE.write_text(json.dumps(cfg.model_dump(), indent=2))
     return {"success": True}

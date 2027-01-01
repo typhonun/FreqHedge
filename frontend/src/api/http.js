@@ -13,6 +13,20 @@ export function setUnauthorizedHandler(handler) {
   onUnauthorized = handler
 }
 
+let onLicenseError = null
+export function setLicenseErrorHandler(handler) {
+  onLicenseError = handler
+}
+
+const LICENSE_ERROR_CODES = new Set(['FEATURE_LOCKED', 'QUOTA_EXCEEDED', 'LICENSE_EXPIRED'])
+
+function handleLicenseError(err) {
+  const detail = err.response?.data?.detail || err.response?.data || {}
+  if (err.response?.status === 403 && LICENSE_ERROR_CODES.has(detail.code)) {
+    if (typeof onLicenseError === 'function') onLicenseError(detail)
+  }
+}
+
 export function handle401() {
   localStorage.removeItem(TOKEN_KEY)
   if (typeof onUnauthorized === 'function') {
@@ -34,6 +48,7 @@ http.interceptors.response.use(
   (res) => res,
   (err) => {
     if (err.response?.status === 401) handle401()
+    handleLicenseError(err)
     return Promise.reject(err)
   }
 )
@@ -48,6 +63,7 @@ axios.interceptors.response.use(
   (res) => res,
   (err) => {
     if (err.response?.status === 401) handle401()
+    handleLicenseError(err)
     return Promise.reject(err)
   }
 )

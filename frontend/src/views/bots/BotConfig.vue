@@ -6,6 +6,19 @@
       <h2 class="config-title">{{ pageTitle }}</h2>
     </div>
 
+    <el-alert
+      v-if="lockedFeatureNotice"
+      type="warning"
+      show-icon
+      :closable="false"
+      class="license-banner"
+    >
+      <template #title>
+        <span>{{ lockedFeatureNotice }}</span>
+        <el-button type="primary" link @click="goSubscription">查看订阅</el-button>
+      </template>
+    </el-alert>
+
     <div class="config-layout">
       <!-- ============ 左列 ============ -->
       <div class="config-left">
@@ -190,6 +203,7 @@ import { Aim } from '@element-plus/icons-vue'
 import { useBotStore } from '@/stores/botStore.js'
 import { useModeStore } from '@/stores/modeStore'
 import { usePrefStore } from '@/stores/prefStore'
+import { useLicenseStore } from '@/stores/licenseStore'
 import axios from 'axios'
 import { logger } from '@/utils/logger'
 import { useBacktestJobs } from '@/composables/useBacktestJobs.js'
@@ -218,6 +232,15 @@ const {
   reload: reloadExchangeAccounts,
 } = useExchangeAccounts()
 const modeStore = useModeStore()
+const license = useLicenseStore()
+const goSubscription = () => router.push({ name: 'SettingsSubscription' })
+const lockedFeatureNotice = computed(() => {
+  if (!license.enforced) return ''
+  const missing = []
+  if (!license.hasFeature('scanner_multi')) missing.push('多因子选币 / 动态白名单')
+  if (!license.hasFeature('hedge_group')) missing.push('网格多空对冲组')
+  return missing.length ? `当前套餐未解锁：${missing.join('、')}（保存相关配置会被拒绝）` : ''
+})
 const exchangeAccounts = computed(() =>
   modeStore.isSimulation.value
     ? allExchangeAccounts.value.filter(acc => acc.isSimulation)
