@@ -548,6 +548,7 @@ async def whitelist_status(bot_id: int, side: str = "long"):
     """多因子动态白名单运行态：有效白名单/是否扫描中/上次成功时间/最近一次扫描失败原因/
     每个白名单币未开仓原因（候选池 vs 开仓资格，便于前端解释为何白名单有币但未开仓）。"""
     import asyncio as _asyncio
+    import time as _time
     from app.services.grid_scanner import OPTIMAL_MIN_SCORE
     state = ConfigManager.get_bot_kv(_whitelist_state_key(bot_id, side))
     lock = ConfigManager.get_bot_kv(_whitelist_lock_key(bot_id, side))

@@ -105,7 +105,7 @@ _direction_cache = {
     "data": None,
 }
 
-RISK_API_URL = os.environ.get("DCATP_API_URL", "http://127.0.0.1:9000").rstrip("/") + "/api/risk/direction"
+RISK_API_URL = _os.environ.get("DCATP_API_URL", "http://127.0.0.1:9000").rstrip("/") + "/api/risk/direction"
 
 
 def pure_roi_target(levels, elapsed):
@@ -1980,10 +1980,9 @@ class DcaTpBotBase(IStrategy):
             existing_pairs = set(t.pair for t in open_trades if t.pair != closed_pair)
             logger.info(f"{PAIR_SWITCH_TAG} 当前持仓交易对: {list(existing_pairs)}")
 
-            import os
             import threading
 
-            api_base = os.environ.get('DCATP_API_URL', 'http://localhost:9000')
+            api_base = _os.environ.get('DCATP_API_URL', 'http://localhost:9000')
             direction = 'SHORT' if self._is_short else 'LONG'
             payload = {
                 'bot_id': self._bot_id,
@@ -1999,7 +1998,7 @@ class DcaTpBotBase(IStrategy):
             def async_scan():
                 try:
                     # 服务间密钥：策略进程无用户登录态，带 X-Service-Token 走双通道鉴权
-                    _svc = os.environ.get('DCATP_SERVICE_TOKEN', '')
+                    _svc = _os.environ.get('DCATP_SERVICE_TOKEN', '')
                     _headers = {"X-Service-Token": _svc} if _svc else {}
                     response = requests.post(
                         f"{api_base}/bots/{self._bot_id}/dynamic-whitelist-scan",

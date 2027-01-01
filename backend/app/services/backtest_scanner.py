@@ -761,7 +761,7 @@ def _scanner_worker_select(task: tuple[str, str]) -> tuple[str, object]:
             mcap_top_n=params["mcap_top_n"],
             mcap_supplies=params["mcap_supplies"],
             prepared=_SCANNER_WORKER_VIEWS,
-            keep=None if not hedge else params.get("score_keep"),
+            keep=None,
             min_atr_pct=params.get("min_atr_pct"),
             max_hurst=params.get("max_hurst"),
             max_adx=params.get("max_adx"),

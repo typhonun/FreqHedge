@@ -1628,10 +1628,9 @@ class GridBotBase(DcaTpBotBase):
                 return
             self._bounds_fetch_ts = now
 
-            import os
             import threading
             import requests
-            api_base = os.environ.get('DCATP_API_URL', 'http://localhost:9000')
+            api_base = _os.environ.get('DCATP_API_URL', 'http://localhost:9000')
             pairs = (self.config.get('exchange', {}) or {}).get('pair_whitelist', []) or []
             if not pairs:
                 return
@@ -1646,7 +1645,7 @@ class GridBotBase(DcaTpBotBase):
             def _fetch():
                 try:
                     # 服务间密钥：策略进程无用户登录态，带 X-Service-Token 走双通道鉴权
-                    _svc = os.environ.get('DCATP_SERVICE_TOKEN', '')
+                    _svc = _os.environ.get('DCATP_SERVICE_TOKEN', '')
                     _headers = {"X-Service-Token": _svc} if _svc else {}
                     r = requests.post(f"{api_base}/api/scanner/range/bot", json=payload, headers=_headers, timeout=60)
                     logger.info(f"{GRID_TAG} 网格区间预取完成 | status={r.status_code}")
@@ -4104,7 +4103,7 @@ class GridBotBase(DcaTpBotBase):
             state = {}
             self._pair_reject_state = state
         prev = state.get(pair)
-        now = _time.time()
+        now = time.time()
         changed = (not isinstance(prev, dict)) or prev.get("reason") != reason
         state[pair] = {"reason": reason, "at": now}
         if self._is_backtesting():
@@ -4134,7 +4133,7 @@ class GridBotBase(DcaTpBotBase):
             from core.config_manager import ConfigManager
             ConfigManager.set_bot_kv(
                 self._pair_status_key(),
-                {"pairs": dict(state), "updated_at": _time.time()},
+                {"pairs": dict(state), "updated_at": time.time()},
             )
         except Exception:
             pass
