@@ -364,6 +364,19 @@ FreqHedge/
     └── user_data/bots/{bot_id}/ # 实例配置、日志与交易数据库（运行时生成）
 ```
 
+## 许可证、来源与商标
+
+- **软件**：GNU GPL v3.0（见 `LICENSE`）。任何人可按 GPLv3 使用、修改与再分发。
+- **版权与来源清单**：见 `NOTICE.md`（自有代码、上游 Freqtrade、第三方依赖、素材）。
+- **贡献者授权**：见 `CONTRIBUTING.md` —— 提交即按 GPLv3 授权（inbound = outbound，DCO 签署 `git commit -s`）。
+- **名称与 Logo**：「FreqHedge」名称与项目 Logo **不在** GPLv3 授权范围内，详见 `TRADEMARK.md`。
+
+### 订阅授权层（可选，默认关闭）
+
+项目包含一个**可选**的订阅/授权层（`license-server/` + `LicenseService`），作为未来可能推出的托管（云）版的骨架保留。
+**自托管模式下默认不启用**（`FREQHEDGE_LICENSE_ENFORCE=false`）：全部功能可用、前端也不显示订阅入口。
+该层为守约型（honor-based），无法阻止 GPLv3 用户修改源码，不是 DRM。
+
 ## 免责声明
 
 FreqHedge 仅用于软件工程实践、量化研究和学习交流，不保证任何收益，也不构成投资建议。加密货币交易具有高风险，使用者应自行承担 API Key、资金、策略和交易风险。

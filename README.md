@@ -367,6 +367,20 @@ FreqHedge/
     └── user_data/bots/{bot_id}/ # per-instance configs, logs and trade databases (runtime-generated)
 ```
 
+## License, provenance & trademark
+
+- **Software**: GNU GPL v3.0 (see `LICENSE`). Anyone may use, modify and redistribute under GPLv3.
+- **Provenance / third-party inventory**: see `NOTICE.md` (own code, upstream Freqtrade, dependencies, assets).
+- **Contributions**: see `CONTRIBUTING.md` — inbound = outbound under GPLv3, DCO sign-off (`git commit -s`).
+- **Name & logo**: "FreqHedge" and the project logo are **not** covered by GPLv3; see `TRADEMARK.md`.
+
+### Subscription / license gating (optional, off by default)
+
+The project contains an **optional** subscription/licensing layer (`license-server/` + `LicenseService`) kept as a
+skeleton for a possible future hosted (cloud) edition. **In self-hosted mode it is disabled by default**
+(`FREQHEDGE_LICENSE_ENFORCE=false`): all features are available, and no subscription UI is shown. The layer is
+honor-based and cannot be enforced against GPLv3 users who modify the source — it is not a DRM system.
+
 ## Disclaimer
 
 FreqHedge is intended for software engineering practice, quantitative research, and learning exchange. It does not guarantee any returns and is not investment advice. Cryptocurrency trading carries high risk; users bear full responsibility for their API keys, funds, strategies, and trading outcomes.

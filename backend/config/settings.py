@@ -220,4 +220,5 @@ LICENSE_PUBLIC_KEY = os.getenv("FREQHEDGE_LICENSE_PUBLIC_KEY", "").strip()
 LICENSE_HEARTBEAT_SECONDS = _env_int("FREQHEDGE_LICENSE_HEARTBEAT_SECONDS", 6 * 3600)
 LICENSE_OFFLINE_GRACE_DAYS = _env_int("FREQHEDGE_LICENSE_OFFLINE_GRACE_DAYS", 7)
 # 默认 false：自托管版不启用门控（完整功能）。仅在部署云版时显式置 true。
+# 说明：本项目为 GPLv3 开源，该门控为守约型（honor-based），不是 DRM；仅用于未来托管/云版的可选控制。
 LICENSE_ENFORCE = _env_bool("FREQHEDGE_LICENSE_ENFORCE", False)
