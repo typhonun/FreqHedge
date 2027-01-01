@@ -6,7 +6,7 @@ from app.services.position_service import PositionService
 from pathlib import Path
 from fastapi import Depends
 from sqlalchemy.orm import Session
-from datetime import datetime, timedelta
+from datetime import datetime, timedelta, timezone
 from app.database import get_db
 from app.models.trade_event import TradeEvent
 from app.services.bot_manager import BotManager
@@ -229,7 +229,9 @@ def create_event(event: TradeEventCreate, db: Session = Depends(get_db)):
 
     # 退化为用 time 做 5 分钟窗口去重
     else:
-        time_threshold = datetime.now() - timedelta(minutes=5)
+        # 事件时间由策略以 UTC ISO 写入，这里必须用 UTC，不能依赖进程本地时区
+        # （Docker 容器是 UTC，Windows 宿主机是 UTC+8，用 now() 会差 8 小时导致去重失效）
+        time_threshold = datetime.now(timezone.utc) - timedelta(minutes=5)
         exists = db.query(TradeEvent).filter(
             TradeEvent.strategy == event.strategy,
             TradeEvent.pair == event.pair,

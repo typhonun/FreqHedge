@@ -27,6 +27,8 @@ services:
       FREQHEDGE_CORS_ORIGINS: ${FREQHEDGE_CORS_ORIGINS:-http://localhost:8080}
       FREQHEDGE_FRONTEND_URL: ${FREQHEDGE_FRONTEND_URL:-http://localhost:8080}
       FREQHEDGE_API_BASE_URL: http://backend:9000
+      # 固定容器时区为 UTC（代码内部一律按 UTC 处理时间），避免与宿主机本地时区不一致
+      TZ: UTC
     volumes:
       - backend-data:/app/backend/data
       - freqtrade-user-data:/opt/freqtrade-src/user_data
