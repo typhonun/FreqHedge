@@ -117,7 +117,7 @@
                     collapse-tags
                     collapse-tags-tooltip
                     :multiple-limit="Math.max(1, Number(botBaseInfo.maxOpenTrades) || 1)"
-                    placeholder="手选常驻交易对（占用槽位，不参与评分/换币）"
+                    :placeholder="`手选常驻交易对（${directionKey === 'short' ? '做空' : '做多'}·占用槽位，不参与评分/换币）`"
                   >
                     <el-option
                       v-for="p in pairOptions"
@@ -254,20 +254,25 @@ const pairSelectModeModel = computed({
   set: (v) => emit('update:pairSelectMode', v),
 })
 
+const directionKey = computed(() =>
+  String(botBaseInfo.value?.direction || 'long').toLowerCase()
+)
+const pinnedFieldKey = computed(() =>
+  directionKey.value === 'short' ? 'pinned_pairs_short' : 'pinned_pairs'
+)
 const showPinned = computed(() => {
   if (props.strategyType !== 'grid' || props.isHedgeMode) return false
-  const dir = String(botBaseInfo.value?.direction || 'long').toLowerCase()
-  return dir !== 'short'
+  return directionKey.value !== ''
 })
 const pinnedPairsModel = computed({
   get: () => {
-    const pairs = props.strategyConfig?.grid?.pinned_pairs
+    const pairs = props.strategyConfig?.grid?.[pinnedFieldKey.value]
     return Array.isArray(pairs) ? pairs : []
   },
   set: (v) => {
     const grid = props.strategyConfig?.grid
     if (!grid) return
-    grid.pinned_pairs = Array.isArray(v) ? v.filter(Boolean) : []
+    grid[pinnedFieldKey.value] = Array.isArray(v) ? v.filter(Boolean) : []
   },
 })
 

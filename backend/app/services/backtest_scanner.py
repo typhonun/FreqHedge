@@ -80,10 +80,11 @@ def _scanner_selection_identity(scanner) -> dict:
             return default
 
     pinned_pairs = []
-    for item in (scanner.get("pinned_pairs") or []):
-        name = item.get("name") if isinstance(item, dict) else item
-        if isinstance(name, str) and name and name not in pinned_pairs:
-            pinned_pairs.append(name)
+    for key in ("pinned_pairs", "pinned_pairs_short"):
+        for item in (scanner.get(key) or []):
+            name = item.get("name") if isinstance(item, dict) else item
+            if isinstance(name, str) and name and name not in pinned_pairs:
+                pinned_pairs.append(name)
 
     return {
         "hedge_mode": bool(scanner.get("hedge_mode", False)),
@@ -232,9 +233,10 @@ def _scanner_manifest_context(
     exchange_name = "binance"
     data_dir = _get_data_dir(exchange_name, trading_mode)
     scanner = _scanner_config(bot, side) or {}
-    if not bool(scanner.get("hedge_mode")) and str(side).lower() == "long":
+    if not bool(scanner.get("hedge_mode")):
+        pinned_key = "pinned_pairs_short" if str(side).lower() == "short" else "pinned_pairs"
         pinned_candidates = []
-        for item in (scanner.get("pinned_pairs") or []):
+        for item in (scanner.get(pinned_key) or []):
             name = item.get("name") if isinstance(item, dict) else item
             if isinstance(name, str) and name and name not in pinned_candidates:
                 pinned_candidates.append(name)
@@ -901,8 +903,9 @@ def _precompute_historical_scanner(
     hedge = bool(scanner.get("hedge_mode"))
     direction = "SHORT" if side == "short" else "LONG"
     pinned_pairs = []
-    if not hedge and side == "long":
-        for item in (scanner.get("pinned_pairs") or []):
+    if not hedge:
+        pinned_key = "pinned_pairs_short" if side == "short" else "pinned_pairs"
+        for item in (scanner.get(pinned_key) or []):
             name = item.get("name") if isinstance(item, dict) else item
             if isinstance(name, str) and name and name not in pinned_pairs:
                 pinned_pairs.append(name)

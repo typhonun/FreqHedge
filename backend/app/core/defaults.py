@@ -146,8 +146,9 @@ GRID_DEFAULTS = {
     #   本开关决定是否随即全池扫描补位（关=只移出，等信号/定向补扫自然补位）
     "close_swap_enabled": True,
     "scanner_enabled": False,
-    # 多因子模式手选常驻白名单（仅做多、非对冲）：恒占槽位、豁免评分/淘汰/换币/入场趋势 veto
+    # 多因子模式手选常驻白名单（非对冲，按方向区分）：恒占槽位、豁免评分/淘汰/换币/入场趋势 veto
     "pinned_pairs": [],
+    "pinned_pairs_short": [],
     "scanner_volume_top_n": 200,
     "scanner_mcap_top_n": 200,
     "scanner_accumulate": False,   # ★ 最优筛选：每轮全池取最高且达标 1 个逐步累积，cap=maxOpenTrades

@@ -3928,14 +3928,15 @@ class GridBotBase(DcaTpBotBase):
         return False
 
     def _pinned_pairs(self) -> list:
-        """多因子手选常驻白名单（仅做多、非对冲的多因子网格生效）。"""
+        """多因子手选常驻白名单（非对冲多因子网格，按方向取字段）。"""
         g = self._grid_cfg() or {}
-        if bool(g.get("hedge_mode")) or bool(getattr(self, "_is_short", False)):
+        if bool(g.get("hedge_mode")):
             return []
         if not (g.get("dynamic_whitelist") or g.get("scanner_enabled") or g.get("smart_range_mode")):
             return []
+        key = "pinned_pairs_short" if bool(getattr(self, "_is_short", False)) else "pinned_pairs"
         pairs = []
-        for item in (g.get("pinned_pairs") or []):
+        for item in (g.get(key) or []):
             name = item.get("name") if isinstance(item, dict) else item
             if isinstance(name, str) and name and name not in pairs:
                 pairs.append(name)

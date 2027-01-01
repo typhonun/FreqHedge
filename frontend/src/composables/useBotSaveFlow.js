@@ -191,16 +191,11 @@ export function useBotSaveFlow(deps) {
     if (strategyType.value === 'grid' && strategyConfig.grid) {
       const g = strategyConfig.grid
       const dir = String(botBaseInfo.value.direction || '').toLowerCase()
-      const keepPinned = (
-        pairSelectMode.value === 'scanner'
-        && dir !== 'short'
-        && !isHedgeMode.value
-      )
-      if (keepPinned) {
-        const raw = Array.isArray(g.pinned_pairs) ? g.pinned_pairs : []
+      const isScanner = pairSelectMode.value === 'scanner' && !isHedgeMode.value
+      const cleanPinned = (raw) => {
         const seen = new Set()
         const cleaned = []
-        for (const item of raw) {
+        for (const item of (Array.isArray(raw) ? raw : [])) {
           const name = typeof item === 'string' ? item : (item && item.name)
           if (name && !seen.has(name)) {
             seen.add(name)
@@ -208,9 +203,19 @@ export function useBotSaveFlow(deps) {
           }
         }
         const maxOpen = Math.max(1, Number(botBaseInfo.value.maxOpenTrades) || 1)
-        g.pinned_pairs = cleaned.slice(0, maxOpen)
+        return cleaned.slice(0, maxOpen)
+      }
+      const keepLong = isScanner && dir !== 'short'
+      const keepShort = isScanner && dir !== 'long'
+      if (keepLong) {
+        g.pinned_pairs = cleanPinned(g.pinned_pairs)
       } else {
         delete g.pinned_pairs
+      }
+      if (keepShort) {
+        g.pinned_pairs_short = cleanPinned(g.pinned_pairs_short)
+      } else {
+        delete g.pinned_pairs_short
       }
     }
 
@@ -488,14 +493,17 @@ export function useBotSaveFlow(deps) {
       strategyType.value === 'grid'
       && pairSelectMode.value === 'scanner'
       && !isHedgeMode.value
-      && botBaseInfo.value.direction !== 'short'
     ) {
-      const pinned = strategyConfig.grid?.pinned_pairs
-      const pinnedCount = Array.isArray(pinned) ? pinned.length : 0
-      if (pinnedCount > Number(botBaseInfo.value.maxOpenTrades)) {
-        ElMessage.warning(`手选常驻交易对数量（${pinnedCount}）不能超过最大持仓数（${botBaseInfo.value.maxOpenTrades}）`)
-        return false
+      const checkPinned = (list) => {
+        const count = Array.isArray(list) ? list.length : 0
+        if (count > Number(botBaseInfo.value.maxOpenTrades)) {
+          ElMessage.warning(`手选常驻交易对数量（${count}）不能超过最大持仓数（${botBaseInfo.value.maxOpenTrades}）`)
+          return false
+        }
+        return true
       }
+      if (!checkPinned(strategyConfig.grid?.pinned_pairs)) return false
+      if (!checkPinned(strategyConfig.grid?.pinned_pairs_short)) return false
     }
     if (!['long', 'short', 'both'].includes(botBaseInfo.value.direction)) {
       ElMessage.warning('请选择方向')

@@ -839,15 +839,16 @@ class DcaTpBotBase(IStrategy):
             logged.discard(key)
 
     def _historical_pinned_pairs(self) -> list:
-        """回测侧手选常驻白名单（做多非对冲多因子）。"""
+        """回测侧手选常驻白名单（非对冲多因子，按方向取字段）。"""
         try:
             config = self._historical_scanner_config() or {}
         except Exception:
             return []
-        if bool(config.get("hedge_mode")) or getattr(self, "_is_short", False):
+        if bool(config.get("hedge_mode")):
             return []
+        key = "pinned_pairs_short" if getattr(self, "_is_short", False) else "pinned_pairs"
         pairs = []
-        for item in (config.get("pinned_pairs") or []):
+        for item in (config.get(key) or []):
             name = item.get("name") if isinstance(item, dict) else item
             if isinstance(name, str) and name and name not in pairs:
                 pairs.append(name)

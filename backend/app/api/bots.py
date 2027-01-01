@@ -517,12 +517,11 @@ async def hedge_group_status(bot_id: int):
 
 
 def _grid_pinned_pairs(grid_cfg: dict, side: str = "long") -> list:
-    """多因子手选常驻白名单（仅做多非对冲网格生效）。"""
+    """多因子手选常驻白名单（非对冲网格按方向区分：做多 pinned_pairs / 做空 pinned_pairs_short）。"""
     if not isinstance(grid_cfg, dict) or bool(grid_cfg.get("hedge_mode")):
         return []
-    if side != "long":
-        return []
-    raw = grid_cfg.get("pinned_pairs")
+    key = "pinned_pairs_short" if side == "short" else "pinned_pairs"
+    raw = grid_cfg.get(key)
     pairs = []
     if isinstance(raw, (list, tuple)):
         for item in raw:
@@ -830,7 +829,7 @@ async def dynamic_whitelist_scan(bot_id: int, payload: DynamicWhitelistRequest):
             except Exception:
                 pass
 
-        # 手选常驻白名单（做多非对冲多因子）：恒在基线，不参与换币/淘汰
+        # 手选常驻白名单（非对冲多因子，按方向）：恒在基线，不参与换币/淘汰
         pinned_pairs = (
             _grid_pinned_pairs(grid_config, side)
             if strategy_type == "grid" and not is_hedge_grid

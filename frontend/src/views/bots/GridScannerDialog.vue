@@ -145,6 +145,7 @@
         全池最高分 {{ maxResultScore.toFixed(1) }} 低于当前准入最低分 {{ optimalMinScore }}，不会入选；
         请降低准入最低分（也可先保存启动，策略会继续按重试间隔扫描，有达标币时自动填入白名单）
       </div>
+      <div v-if="directionHint" class="filter-hint">{{ directionHint }}</div>
     </div>
 
     <el-table
@@ -448,10 +449,14 @@ const startScan = async () => {
 
     const { data } = await axios.get(`${API}/grid`, { params })
 
-    // 把多和空合并成一个列表方便展示
+    // 按当前机器人方向只展示该方向的候选
     const merged = []
-    data.longs.forEach(item => merged.push({ ...item, direction: 'LONG' }))
-    data.shorts.forEach(item => merged.push({ ...item, direction: 'SHORT' }))
+    if (showLong.value) {
+      data.longs.forEach(item => merged.push({ ...item, direction: 'LONG' }))
+    }
+    if (showShort.value) {
+      data.shorts.forEach(item => merged.push({ ...item, direction: 'SHORT' }))
+    }
 
     results.value = merged
     scanCompleted.value = true

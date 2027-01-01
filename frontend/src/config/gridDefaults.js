@@ -35,8 +35,9 @@ export const GRID_DEFAULTS = Object.freeze({
   // ★ 平仓换币（仅多因子模式）：平仓即移出该对白名单成员，本开关决定是否立即全池扫描补位
   close_swap_enabled: true,
   scanner_enabled: false,
-  // 多因子手选常驻白名单（仅做多非对冲）：恒占槽位、豁免评分/淘汰/换币/入场趋势 veto
+  // 多因子手选常驻白名单（非对冲，按方向）：恒占槽位、豁免评分/淘汰/换币/入场趋势 veto
   pinned_pairs: [],
+  pinned_pairs_short: [],
   scanner_volume_top_n: 200,
   scanner_mcap_top_n: 200,
   // ★ 最优筛选：每轮全池取最高且达标的 1 个逐步累积，白名单上限=最大持仓数

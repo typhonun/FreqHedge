@@ -114,19 +114,49 @@ def test_normalize_and_validate_pinned_pairs():
 
     data = _normalize_pinned_pairs(_payload())
     assert data["gridConfig"]["grid"]["pinned_pairs"] == ["ETH/USDT:USDT", "BTC/USDT:USDT"]
+    assert data["gridConfig"]["grid"]["pinned_pairs_short"] == []
     _validate_pinned_pairs(data)
 
-    # 做空网格清空 pinned（做空侧保持纯扫描）
-    short = _normalize_pinned_pairs(_payload(base={"enableLong": False, "enableShort": True}))
+    # 做空网格：做多字段清空，做空字段保留自己的常驻列表
+    short = _normalize_pinned_pairs(
+        _payload(
+            base={"enableLong": False, "enableShort": True},
+            grid={"pinned_pairs": [], "pinned_pairs_short": ["SOL/USDT:USDT"]},
+        )
+    )
     assert short["gridConfig"]["grid"]["pinned_pairs"] == []
+    assert short["gridConfig"]["grid"]["pinned_pairs_short"] == ["SOL/USDT:USDT"]
+    _validate_pinned_pairs(short)
+
+    # 双向（both）：两个方向各自保留
+    both = _normalize_pinned_pairs(
+        _payload(
+            base={"enableLong": True, "enableShort": True},
+            grid={"pinned_pairs": ["ETH/USDT:USDT"], "pinned_pairs_short": ["SOL/USDT:USDT"]},
+        )
+    )
+    assert both["gridConfig"]["grid"]["pinned_pairs"] == ["ETH/USDT:USDT"]
+    assert both["gridConfig"]["grid"]["pinned_pairs_short"] == ["SOL/USDT:USDT"]
 
     # 对冲模式清空 pinned
     hedge = _normalize_pinned_pairs(_payload(base={"pairSelectionMode": "hedge"}, grid={"hedge_mode": True}))
     assert hedge["gridConfig"]["grid"]["pinned_pairs"] == []
+    assert hedge["gridConfig"]["grid"]["pinned_pairs_short"] == []
 
     # 手动网格清空 pinned
     manual = _normalize_pinned_pairs(_payload(base={"pairSelectionMode": "manual"}, grid={"smart_range_mode": ""}))
     assert manual["gridConfig"]["grid"]["pinned_pairs"] == []
+    assert manual["gridConfig"]["grid"]["pinned_pairs_short"] == []
+
+    # 做空侧数量超过最大持仓数同样报错
+    short_too_many = _normalize_pinned_pairs(
+        _payload(
+            base={"enableLong": False, "enableShort": True, "maxOpenTrades": 1},
+            grid={"pinned_pairs_short": ["ETH/USDT:USDT", "BTC/USDT:USDT"]},
+        )
+    )
+    with pytest.raises(HTTPException):
+        _validate_pinned_pairs(short_too_many)
 
     # 数量超过最大持仓数报错
     too_many = _normalize_pinned_pairs(_payload(base={"maxOpenTrades": 1}))
@@ -146,10 +176,15 @@ def test_grid_pinned_pairs_helper():
     ns = {}
     exec(compile(ast.Module(body=nodes, type_ignores=[]), "bots.py", "exec"), ns)  # noqa: S102
     fn = ns["_grid_pinned_pairs"]
-    grid = {"pinned_pairs": ["ETH/USDT:USDT"], "hedge_mode": False}
+    grid = {
+        "pinned_pairs": ["ETH/USDT:USDT"],
+        "pinned_pairs_short": ["SOL/USDT:USDT"],
+        "hedge_mode": False,
+    }
     assert fn(grid, "long") == ["ETH/USDT:USDT"]
-    assert fn(grid, "short") == []
+    assert fn(grid, "short") == ["SOL/USDT:USDT"]
     assert fn({"pinned_pairs": ["ETH/USDT:USDT"], "hedge_mode": True}, "long") == []
+    assert fn({"pinned_pairs": ["ETH/USDT:USDT"]}, "short") == []
 
 
 def test_config_pair_whitelist_includes_pinned():
@@ -196,7 +231,7 @@ def test_config_pair_whitelist_includes_pinned():
     whitelist = cfg["exchange"]["pair_whitelist"]
     assert "ETH/USDT:USDT" in whitelist
 
-    # 做空侧不并入 pinned（保持纯扫描，仅 bootstrap 占位）
+    # 做空侧不并入做多的 pinned（按方向区分）
     cfg_short = ConfigService._build_config(
         bot_id=0,
         side="short",
@@ -207,3 +242,17 @@ def test_config_pair_whitelist_includes_pinned():
         port=8000,
     )
     assert "ETH/USDT:USDT" not in cfg_short["exchange"]["pair_whitelist"]
+
+    # 做空侧自己的 pinned_pairs_short 会并入 pair_whitelist
+    grid_payload_short = {"grid": dict(grid_payload["grid"], pinned_pairs_short=["SOL/USDT:USDT"])}
+    cfg_short2 = ConfigService._build_config(
+        bot_id=0,
+        side="short",
+        base=base,
+        strategy_params=grid_payload_short,
+        strategy_type="grid",
+        template=BASE_TEMPLATE,
+        port=8000,
+    )
+    assert "SOL/USDT:USDT" in cfg_short2["exchange"]["pair_whitelist"]
+    assert "ETH/USDT:USDT" not in cfg_short2["exchange"]["pair_whitelist"]
