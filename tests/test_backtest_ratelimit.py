@@ -18,6 +18,20 @@ def test_rate_limit_detection():
     assert is_rate_limit_error("ccxt.RateLimitExceeded: ...")
     assert not is_rate_limit_error("downloaded 100 candles successfully")
     assert not is_rate_limit_error("")
+    # 正常日志里的数字不能触发限频：K 线根数 / 毫秒时间戳
+    assert not is_rate_limit_error(
+        "Downloaded data for AT/USDT:USDT, 1d, futures with length 429."
+    )
+    assert not is_rate_limit_error(
+        "2027-01-01 12:06:01,429 - freqtrade.data.history.history_utils - INFO - Downloaded data"
+    )
+    assert not is_rate_limit_error(
+        "2027-01-01 12:10:40,418 - freqtrade.data.history.history_utils - INFO - Download history data"
+    )
+    # 真实 ccxt 限频文案
+    assert is_rate_limit_error("binance 429 Client Error: Too Many Requests for url: ...")
+    assert is_rate_limit_error("HTTP 418 I'm a teapot")
+    assert is_rate_limit_error("IP banned until 1798806000000")
 
 
 def test_retry_after_parsing():

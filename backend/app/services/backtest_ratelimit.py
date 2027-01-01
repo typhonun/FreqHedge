@@ -14,12 +14,20 @@ import threading
 import time
 
 # 限频错误特征（ccxt/freqtrade 常见文案）
+# 注意：429/418 只有在「错误上下文」中才算限频——freqtrade 正常日志里
+# 的 `length 429`（K 线根数）与 `12:06:01,429`（毫秒时间戳）都会被裸
+# `\b429\b` 误判，曾导致下载在无真实限频时被误杀。
 _RATE_LIMIT_PATTERNS = (
-    re.compile(r"\b429\b"),
-    re.compile(r"\b418\b"),
+    re.compile(
+        r"(?:\bHTTP\b|\bstatus(?:\s*code)?\b|\bcode\b|Client Error|Exception|Error)"
+        r"\s*[:=]?\s*(?:429|418)\b",
+        re.IGNORECASE,
+    ),
+    re.compile(r"\b(?:429|418)\b\s*(?:Client Error|Too Many|too many)", re.IGNORECASE),
     re.compile(r"Way too much request weight", re.IGNORECASE),
     re.compile(r"RateLimitExceeded", re.IGNORECASE),
     re.compile(r"too many requests", re.IGNORECASE),
+    re.compile(r"\bIP banned\b|\bbanned until\b", re.IGNORECASE),
 )
 _RETRY_AFTER_RE = re.compile(r"[Rr]etry-[Aa]fter[:\s]+(\d+)")
 
