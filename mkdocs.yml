@@ -1,0 +1,89 @@
+# FreqHedge 文档站（MkDocs Material）
+# 本地预览：mkdocs serve        （默认 http://127.0.0.1:8000）
+# 构建：    mkdocs build --strict
+# 站点语言：中文；后续可加 i18n 多语言
+#
+# 维护说明：docs/CORE_WORKFLOWS.md、docs/DATABASE_DESIGN.md、docs/NOTICE.md、
+# docs/TRADEMARK.md、docs/CONTRIBUTING.md 是仓库根目录同名文件的副本（仅为了 nav）。
+# 修改根目录文件后需同步这些副本（可在 CI 校验，或后续改为单源方案）。
+site_name: FreqHedge
+site_description: 用 Web 界面管理多个 Freqtrade 交易机器人（DCA / 网格 / 对冲）的开源量化管理平台
+site_url: https://typhonun.github.io/FreqHedge/
+repo_url: https://github.com/typhonun/FreqHedge
+repo_name: typhonun/FreqHedge
+edit_uri: edit/main/docs/
+
+docs_dir: docs
+site_dir: site
+
+theme:
+  name: material
+  language: zh
+  palette:
+    - scheme: default
+      primary: indigo
+      accent: indigo
+      toggle:
+        icon: material/brightness-7
+        name: 切换到深色模式
+    - scheme: slate
+      primary: indigo
+      accent: indigo
+      toggle:
+        icon: material/brightness-4
+        name: 切换到浅色模式
+  features:
+    - navigation.tabs
+    - navigation.sections
+    - navigation.top
+    - navigation.indexes
+    - search.highlight
+    - search.suggest
+    - content.code.copy
+    - content.action.edit
+    - toc.follow
+
+markdown_extensions:
+  - admonition
+  - attr_list
+  - def_list
+  - md_in_html
+  - tables
+  - toc:
+      permalink: true
+  - pymdownx.details
+  - pymdownx.highlight:
+      anchor_linenums: true
+  - pymdownx.inlinehilite
+  - pymdownx.superfences
+  - pymdownx.tabbed:
+      alternate_style: true
+  - pymdownx.tasklist:
+      custom_checkbox: true
+
+plugins:
+  - search
+
+nav:
+  - 首页: index.md
+  - 快速开始:
+      - 安装与部署: quickstart.md
+  - 功能:
+      - 功能总览: features.md
+      - DCA 机器人: dca.md
+      - 网格机器人: grid.md
+      - 多因子与最优筛选: scanner.md
+      - 网格对冲: hedge.md
+      - 回测: backtest.md
+  - 进阶:
+      - 安全与部署: security.md
+      - 工程质量与测试: engineering.md
+      - 架构与工作流: CORE_WORKFLOWS.md
+      - 数据库设计: DATABASE_DESIGN.md
+      - FAQ: faq.md
+  - 项目:
+      - 许可证: license.md
+      - 版权与来源: NOTICE.md
+      - 商标: TRADEMARK.md
+      - 贡献指南: CONTRIBUTING.md
+      - 免责声明: disclaimer.md

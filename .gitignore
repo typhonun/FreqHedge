@@ -153,3 +153,6 @@ desktop.ini
 .mypy_cache/
 .coverage
 htmlcov/
+
+# ========== 文档站构建产物 ==========
+site/
